@@ -647,3 +647,51 @@ class Transactions(unittest.TestCase):
         held, = self.codex.glob(".devbox-decision.md-*")
         self.assertIn(str(held), str(err.exception))
         self.assertEqual((path.read_bytes(), held.read_bytes()), (b"first edit", b"second edit"))
+
+
+class UnsupportedRenameFlags(unittest.TestCase):
+    # Docker Desktop's Windows bind mounts (drvfs over 9p) reject renameat2 flags with EINVAL.
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="toolkit rename ")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+
+        class Libc:
+            def renameat2(self, *args):
+                return -1
+
+        self.libc = patch.object(storage.ctypes, "CDLL", return_value=Libc())
+        self.errno = patch.object(storage.ctypes, "get_errno", return_value=errno.EINVAL)
+        self.libc.start()
+        self.errno.start()
+        self.addCleanup(self.libc.stop)
+        self.addCleanup(self.errno.stop)
+
+    def test_exchange_is_emulated(self):
+        source, target = self.root / "staged", self.root / "decision.md"
+        source.write_bytes(b"new")
+        target.write_bytes(b"old")
+        storage.rename_with_flags(source, target, storage.RENAME_EXCHANGE)
+        self.assertEqual((target.read_bytes(), source.read_bytes()), (b"new", b"old"))
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), ["decision.md", "staged"])
+
+    def test_noreplace_is_emulated(self):
+        source, target = self.root / "staged", self.root / "state.json"
+        source.write_bytes(b"new")
+        storage.rename_with_flags(source, target, storage.RENAME_NOREPLACE)
+        self.assertEqual(target.read_bytes(), b"new")
+        self.assertFalse(source.exists())
+
+    def test_noreplace_keeps_an_existing_target(self):
+        source, target = self.root / "staged", self.root / "state.json"
+        source.write_bytes(b"new")
+        target.write_bytes(b"old")
+        with self.assertRaises(FileExistsError):
+            storage.rename_with_flags(source, target, storage.RENAME_NOREPLACE)
+        self.assertEqual((target.read_bytes(), source.read_bytes()), (b"old", b"new"))
+
+    def test_other_errors_still_fail(self):
+        self.errno.stop()
+        with patch.object(storage.ctypes, "get_errno", return_value=errno.EACCES), self.assertRaises(PermissionError):
+            storage.rename_with_flags(self.root / "a", self.root / "b", storage.RENAME_EXCHANGE)
+        self.errno.start()

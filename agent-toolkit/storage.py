@@ -206,7 +206,32 @@ def rename_with_flags(source, destination, flags):
         raise OSError(errno.ENOTSUP, "Atomic guarded rename is unavailable", destination)
     if libc.renameat2(AT_FDCWD, os.fsencode(source), AT_FDCWD, os.fsencode(destination), flags) < 0:
         number = ctypes.get_errno()
+        if number in (errno.EINVAL, errno.ENOTSUP) and flags in (RENAME_EXCHANGE, RENAME_NOREPLACE):
+            # Windows bind mounts (Docker Desktop drvfs/9p) reject renameat2 flags
+            # but support hard links and plain rename. Emulate the flag with them.
+            # The emulation is not atomic against a concurrent writer.
+            emulate_rename(source, destination, flags)
+            return
         raise OSError(number, os.strerror(number), destination)
+
+
+def emulate_rename(source, destination, flags):
+    if flags == RENAME_NOREPLACE:
+        os.link(source, destination)  # FileExistsError keeps the NOREPLACE contract.
+        os.unlink(source)
+        return
+    destination = Path(destination)
+    fd, name = tempfile.mkstemp(prefix=f".devbox-swap-{destination.name[:32]}-", dir=destination.parent)
+    os.close(fd)
+    hold = Path(name)
+    hold.unlink()
+    os.link(destination, hold)          # Keep the previous entry.
+    try:
+        os.replace(source, destination)  # Destination is never absent.
+    except OSError:
+        hold.unlink()
+        raise
+    os.replace(hold, source)            # Source now holds the previous entry, as after an exchange.
 
 
 def regular_version(path):
