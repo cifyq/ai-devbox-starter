@@ -1,0 +1,7 @@
+{
+  "participant": "codex",
+  "candidate_id": "20261202T000456Z-ca8a85322c54/candidate-v1@sha256:9ba9b247decf477052503a60b406bd9d67cddd706764cf8354de8d42e960e932",
+  "verdict": "accept",
+  "reason": "Explicit opt-in gives users control over changes that survive container recreation. Compose persists `/root`, and the toolkit documents per-client selection, preview and uninstall (docker-compose.yml:21-24,47-48 and agent-toolkit/README.md:7-19). The nonblocking hint helps newcomers discover the roles while keeping setup optional. Prior selection of clients and the target home gives teams a sound basis for automatic provisioning. The proposed validation covers startup paths omitted from the evidence, discovery by a newcomer, and recovery after a user edit.",
+  "blocking_objections": []
+}

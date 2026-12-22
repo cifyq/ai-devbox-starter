@@ -1,0 +1,774 @@
+"""Private Studio API that starts fixed, isolated Docker jobs."""
+
+import argparse
+from contextlib import ExitStack, contextmanager
+import hashlib
+import hmac
+import json
+import os
+from pathlib import Path
+import re
+import select
+import signal
+import socket
+import stat
+import subprocess
+import tarfile
+import tempfile
+import threading
+import time
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from accounts import Accounts
+from common import (
+    CODEX_ONLY_COUNCIL, JOB_NODES, MCP_DEFAULT_TARGETS, MCP_PROVIDERS, NATIVE, PROFILE_NODES, REQUEST_LIMIT, RESULT_LIMIT,
+    SNAPSHOT_ID,
+    PLAN_BRIEF_BYTES, PLAN_BRIEF_LIMIT, PLAN_SECONDS, SOURCE_LIMIT, SOURCE_NODES, JobError, MissingConnection,
+    allowed_origins, codex_council_wait, connection, council_mode, device_grant, device_id, git_remote,
+    github_issue_reference, identifier, json_line, oauth_repository, object_value, origin, outcome, profile_servers, redact,
+    redaction_values, relative_parts, repair_context, string_value, verification_mode,
+)
+
+
+DOCKER = ("docker", "--host", "unix:///var/run/docker.sock")
+DIRECTORY = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
+SOURCE_FILE = os.O_NONBLOCK | os.O_NOFOLLOW | os.O_RDONLY
+UUID_TEXT = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+
+
+class JobCancelled(Exception):
+    pass
+
+
+class PlanRequestError(JobError):
+    pass
+
+
+class PlanTimeout(JobError):
+    pass
+
+
+def check_active(cancelled):
+    if cancelled():
+        raise JobCancelled
+
+
+@contextmanager
+def acquired(lock, cancelled):
+    while not lock.acquire(timeout=0.2):
+        check_active(cancelled)
+    try:
+        check_active(cancelled)
+        yield
+    finally:
+        lock.release()
+
+
+def archive_tree(directory, tar, path="", remaining=None, depth=0, cancelled=lambda: False):
+    if depth > 64:
+        raise JobError("The imported project exceeds the directory-depth limit.")
+    if remaining is None:
+        remaining = [SOURCE_LIMIT, 20_000]
+    for name in sorted(os.listdir(directory)):
+        check_active(cancelled)
+        if name.lower() == ".git":
+            continue
+        remaining[1] -= 1
+        if remaining[1] < 0:
+            raise JobError("The imported project exceeds the file-count limit.")
+        full_name = f"{path}/{name}" if path else name
+        if "\\" in name or any(ord(char) < 32 for char in name):
+            raise JobError("The imported project has an unsupported file name.")
+        info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+        if stat.S_ISDIR(info.st_mode):
+            child = os.open(name, DIRECTORY, dir_fd=directory)
+            try:
+                archive_tree(child, tar, full_name, remaining, depth + 1, cancelled)
+            finally:
+                os.close(child)
+        elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+            with os.fdopen(os.open(name, SOURCE_FILE, dir_fd=directory), "rb") as stream:
+                actual = os.fstat(stream.fileno())
+                if (not stat.S_ISREG(actual.st_mode) or actual.st_nlink != 1
+                        or (actual.st_dev, actual.st_ino) != (info.st_dev, info.st_ino)):
+                    raise JobError("An imported file changed during capture. Retry the import.")
+                remaining[0] -= actual.st_size
+                if remaining[0] < 0:
+                    raise JobError("The imported project exceeds the 64 MiB source limit.")
+                member = tarfile.TarInfo(full_name)
+                member.size = actual.st_size
+                member.mode = 0o755 if actual.st_mode & 0o111 else 0o644
+                tar.addfile(member, stream)
+        else:
+            raise JobError("Imports must contain only regular files and directories.")
+
+
+def export_local(root, location, destination, cancelled=lambda: False):
+    parts = relative_parts(location, "Local project path")
+    try:
+        directory = os.open(root, DIRECTORY)
+        try:
+            for part in parts:
+                child = os.open(part, DIRECTORY, dir_fd=directory)
+                os.close(directory)
+                directory = child
+            with tarfile.open(fileobj=destination, mode="w|") as tar:
+                archive_tree(directory, tar, cancelled=cancelled)
+        finally:
+            os.close(directory)
+    except OSError:
+        raise JobError("The registered local project cannot be read from the imports directory.") from None
+
+
+def docker(*args, check=True, timeout=30):
+    return subprocess.run([*DOCKER, *args], stdin=subprocess.DEVNULL, capture_output=True, check=check, timeout=timeout)
+
+
+def select_grants(node_type, config, items):
+    selected = []
+    if node_type == "council":
+        participants = ("codex",) if council_mode(config) == CODEX_ONLY_COUNCIL else ("codex", "claude")
+        bindings = object_value(config.get("connections", {}), "Council connections")
+        selected = [connection(items, bindings.get(cli), {cli}) for cli in participants]
+    elif node_type in PROFILE_NODES:
+        agent = config.get("agent")
+        if not isinstance(agent, str) or agent not in NATIVE:
+            raise JobError("Select Codex, Claude Code or Copilot CLI for this role.")
+        selected = [connection(items, config.get("connection"), {agent})]
+        for server in profile_servers(config):
+            grant = connection(items, server.get("connection"), MCP_PROVIDERS, optional=True)
+            if grant is not None and grant not in selected:
+                selected.append(grant)
+    elif node_type == "agent":
+        selected = [connection(items, config.get("connection"), {"openai", "anthropic"})]
+    elif node_type == "http":
+        selected = [connection(items, config.get("connection"), {"http"}, optional=True)]
+    elif node_type == "mcp-discover":
+        selected = [connection(items, config.get("connection"), MCP_PROVIDERS, optional=True)]
+    elif node_type == "deliver" and config.get("mode", "diff") in ("approved-pr", "draft-pr", "merge-pr"):
+        selected = [connection(items, config.get("connection"), {"github", "azure-devops"})]
+    return [item for item in selected if item is not None]
+
+
+def repository_oauth_grant(raw, source, purpose, required=False):
+    envelope = object_value(raw, "Repository OAuth grant")
+    if set(envelope) != {"location", "connection"} or source is None or source["kind"] != "git":
+        raise JobError("The repository OAuth grant requires a registered Git source.")
+    identity = oauth_repository(source["location"])
+    if oauth_repository(envelope["location"]) != identity:
+        raise JobError("The repository OAuth grant does not match the registered repository.")
+    if envelope["connection"] is None and not required:
+        return None
+    grant = object_value(envelope["connection"], "Repository OAuth credential")
+    if (grant.get("provider") != identity[0] or grant.get("authMode") != "oauth" or grant.get("endpoint") is not None
+            or grant.get("scope") not in ("project", "personal") or grant.get("name") != "repository-" + purpose):
+        raise JobError("The OAuth credential does not authorize this repository operation.")
+    device_id(grant.get("id"))
+    secret = string_value(grant.get("secret"), "Repository access token")
+    if any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in secret):
+        raise JobError("The repository access token is invalid.")
+    return dict(grant, repositoryLocation=envelope["location"], repositoryPurpose=purpose)
+
+
+class Broker:
+    def __init__(self):
+        token_file = os.environ.get("STUDIO_RUNNER_TOKEN_FILE")
+        self.token = Path(token_file).read_text().strip() if token_file else os.environ["STUDIO_RUNNER_TOKEN"]
+        if len(self.token) < 32:
+            raise ValueError("Studio runner token must contain at least 32 characters.")
+        self.image = docker("image", "inspect", "--format", "{{.Id}}", os.environ["STUDIO_JOB_IMAGE"]).stdout.decode().strip()
+        if not re.fullmatch(r"sha256:[0-9a-f]{64}", self.image):
+            raise RuntimeError("The Studio job image must be available in the local Docker daemon.")
+        self.imports = os.environ.get("STUDIO_LOCAL_SOURCE_ROOT", "/imports")
+        self.git_origins = allowed_origins(os.environ.get("STUDIO_GIT_TARGETS", "https://github.com,https://dev.azure.com"))
+        self.http_origins = allowed_origins(os.environ.get("STUDIO_HTTP_TARGETS", ""))
+        self.mcp_origins = self.http_origins | allowed_origins(os.environ.get("STUDIO_MCP_TARGETS", MCP_DEFAULT_TARGETS))
+        self.timeout = int(os.environ.get("STUDIO_JOB_TIMEOUT_SECONDS", "1200"))
+        if not 10 <= self.timeout <= 3600:
+            raise ValueError("Studio job timeout must be between 10 and 3600 seconds.")
+        self.locks = [threading.Lock() for _ in range(64)]
+        self.slots = threading.BoundedSemaphore(4)
+        default_namespace = hashlib.sha256(self.token.encode()).hexdigest()[:32]
+        self.namespace = identifier(os.environ.get("STUDIO_JOB_NAMESPACE", default_namespace), "job namespace")
+        self.stopping = threading.Event()
+        self.accounts = Accounts(docker, DOCKER, self.image, self.namespace)
+        self.reconcile()
+        self.accounts.reconcile()
+
+    def reconcile(self):
+        matches = docker("container", "ls", "--all", "--quiet", "--filter", "label=devbox.studio.job=true",
+                         "--filter", f"label=devbox.studio.deployment={self.namespace}").stdout.decode().split()
+        for container in matches:
+            if re.fullmatch(r"[0-9a-f]{12,64}", container):
+                docker("container", "rm", "--force", container, check=False)
+
+    def storage_key(self, project, run):
+        return hashlib.sha256(f"{self.namespace}\0{project}\0{run}".encode()).hexdigest()
+
+    def volume_name(self, project, run):
+        return f"studio-run-{self.storage_key(project, run)[:48]}"
+
+    def volume_lock(self, project, run):
+        digest = self.storage_key(project, run)
+        return self.locks[int(digest[:2], 16) % len(self.locks)]
+
+    @staticmethod
+    def staging_storage_run(run, cycle):
+        return f"{run}\0staging\0{cycle}"
+
+    def run_volume_exists(self, volume):
+        existing = docker("volume", "inspect", "--format", "{{json .Labels}}", volume, check=False, timeout=10)
+        if existing.returncode:
+            if existing.stderr.strip().endswith(f"get {volume}: no such volume".encode()):
+                return False
+            existing.check_returncode()
+        labels = json.loads(existing.stdout)
+        if (not isinstance(labels, dict) or labels.get("devbox.studio.run") != "true" or
+                labels.get("devbox.studio.deployment") != self.namespace):
+            raise JobError("The run volume does not belong to this deployment.")
+        return True
+
+    def release_run_volumes(self, request, disconnected=lambda: False):
+        request = object_value(request, "Run volume release")
+        if (set(request) != {"projectId", "runId"} or
+                not all(isinstance(value, str) and UUID_TEXT.fullmatch(value) for value in request.values())):
+            raise JobError("Specify the project and run UUIDs for volume release.")
+        project, run = request["projectId"], request["runId"]
+        cancelled = lambda: self.stopping.is_set() or disconnected()
+        for storage_run in (run, self.staging_storage_run(run, 1), self.staging_storage_run(run, 2)):
+            with acquired(self.volume_lock(project, storage_run), cancelled):
+                volume = self.volume_name(project, storage_run)
+                if not self.run_volume_exists(volume):
+                    continue
+                check_active(cancelled)
+                # Docker refuses to remove a volume referenced by a container, including one from another broker process.
+                docker("volume", "rm", volume, timeout=10)
+
+    def authorize(self, header):
+        return hmac.compare_digest(header.encode(), b"Bearer " + self.token.encode())
+
+    def plan(self, request, disconnected=lambda: False):
+        deadline = time.monotonic() + min(self.timeout, PLAN_SECONDS)
+
+        def cancelled():
+            if time.monotonic() >= deadline:
+                raise PlanTimeout("The workflow planning request timed out.")
+            return self.stopping.is_set() or disconnected()
+
+        try:
+            request = object_value(request, "Planning request")
+            project = device_id(request.get("projectId"))
+            brief = string_value(request.get("brief"), "Planning brief", PLAN_BRIEF_LIMIT).strip()
+            if len(brief.encode()) > PLAN_BRIEF_BYTES:
+                raise JobError("The planning brief exceeds the UTF-8 size limit.")
+            context = request.get("context")
+            if context is not None:
+                context = object_value(context, "Planning catalog")
+                if len(json_line(context)) > 96 * 1024:
+                    raise JobError("The planning catalog is too large.")
+            model = request.get("model")
+            if model is not None:
+                model = string_value(model, "CLI model", 160).strip()
+            grant = object_value(request.get("connection"), "Planning connection")
+            provider = grant.get("provider")
+            if not isinstance(provider, str) or provider not in NATIVE:
+                raise JobError("Choose a Codex, Claude Code or Copilot connection.")
+            if grant.get("scope") not in ("personal", "project") or grant.get("authMode") not in ("key", "device"):
+                raise JobError("Select an available planning connection.")
+            device_id(grant.get("id"))
+            selected = connection([grant], string_value(grant.get("name"), "Connection name", 160), {provider})
+            limited = {field: selected.get(field) for field in ("id", "name", "provider", "scope", "secret", "authMode", "endpoint")}
+            device = device_grant(limited)
+        except UnicodeError:
+            raise PlanRequestError("The planning brief must be valid UTF-8.") from None
+        except MissingConnection:
+            raise
+        except JobError as exc:
+            raise PlanRequestError(str(exc)) from None
+
+        payload = {"operation": "plan", "brief": brief, "model": model,
+                   "connections": [limited], "httpOrigins": sorted(self.http_origins)}
+        if context is not None:
+            payload["context"] = context
+        with acquired(self.slots, cancelled), ExitStack() as account_lease:
+            mount = None
+            if device:
+                key = self.accounts.key(project, device, provider)
+                account_lease.enter_context(acquired(self.accounts.usage_lock(key), cancelled))
+                mount = self.accounts.job_mount(project, limited)
+            result = self.job(payload, account_mount=mount, cancelled=cancelled, deadline=deadline)
+            check_active(cancelled)
+        if result["status"] == "waiting_connection":
+            raise MissingConnection("The selected model connection was rejected. Reconnect it or choose a different connection.")
+        if result["status"] != "succeeded":
+            raise JobError(result["output"]["summary"])
+        plan = result["output"].get("plan")
+        if not isinstance(plan, dict):
+            raise JobError("The isolated planner did not return a draft workflow.")
+        return plan
+
+    def execute(self, request, disconnected=lambda: False):
+        cancelled = lambda: self.stopping.is_set() or disconnected()
+        check_active(cancelled)
+        project = identifier(request.get("projectId"), "project ID")
+        run = identifier(request.get("runId"), "run ID")
+        node = object_value(request.get("node"), "Node")
+        identifier(node.get("id"), "node ID")
+        node_type = node.get("type")
+        if not isinstance(node_type, str) or node_type not in JOB_NODES:
+            raise JobError("Unsupported isolated node type.")
+        config = object_value(node.get("config", {}), "Node configuration")
+        repair = repair_context(request["repair"], node) if "repair" in request else None
+        items = request.get("connections", [])
+        if not isinstance(items, list) or len(items) > 10:
+            raise JobError("Invalid connection grants.")
+        for item in items:
+            object_value(item, "Connection grant")
+            if item.get("authMode") == "oauth":
+                raise JobError("Repository OAuth credentials must use dedicated Git operation grants.")
+        merge_delivery = node_type == "deliver" and config.get("mode") == "merge-pr"
+        recheck_merge = request.get("recheckMerge") is True
+        if "recheckMerge" in request and (not recheck_merge or not merge_delivery):
+            raise JobError("Merge polling requires an existing merge-pr delivery.")
+        source = self.source(request.get("source")) if node_type in SOURCE_NODES else None
+        reuse_local_source = request.get("reuseLocalSource") is True
+        if "reuseLocalSource" in request and (not reuse_local_source or source is None or source["kind"] != "local"):
+            raise JobError("Reusing a captured checkout requires a local project source.")
+        expected_local_revision = request.get("expectedLocalSourceRevision")
+        if "expectedLocalSourceRevision" in request and (not reuse_local_source or
+                not isinstance(expected_local_revision, str) or not SNAPSHOT_ID.fullmatch(expected_local_revision)):
+            raise JobError("A recorded checkout revision requires reuse of the local source and a valid snapshot.")
+        expected_retained_snapshot = request.get("expectedRetainedSnapshot")
+        if "expectedRetainedSnapshot" in request and (node_type not in ("coder", "test", "reviewer")
+                or repair is not None or "stagingCorrection" in request
+                or not isinstance(expected_retained_snapshot, str) or not SNAPSHOT_ID.fullmatch(expected_retained_snapshot)):
+            raise JobError("A retained checkout retry requires a coder, test, or reviewer step and a valid snapshot.")
+        pull_request = node_type == "deliver" and config.get("mode") in ("draft-pr", "approved-pr", "merge-pr")
+        if pull_request:
+            if source["kind"] != "git":
+                raise JobError("Pull request delivery requires a registered HTTPS Git repository.")
+        checkout = None
+        if "repositoryCheckout" in request:
+            if source is None or config.get("sourceConnection") or request.get("githubSource") is not None:
+                raise JobError("A repository OAuth checkout cannot be combined with another checkout connection.")
+            checkout = {"connection": repository_oauth_grant(request["repositoryCheckout"], source, "checkout")}
+        named_delivery = "repositoryDelivery" in request
+        if named_delivery:
+            if not pull_request:
+                raise JobError("Repository OAuth publication requires a pull-request delivery step.")
+            write_required = config.get("mode") != "approved-pr" or request.get("approved") is True
+            writer = repository_oauth_grant(request["repositoryDelivery"], source, "pull-request", required=write_required)
+            if writer is not None and not write_required:
+                raise JobError("Approve this pull request before sending a write credential.")
+
+        profile_role = node_type in {"coder", "reviewer", "staff"} and "profile" in config
+        if node_type == "staff" and not profile_role:
+            raise JobError("Select a saved staff profile and publish the workflow.")
+        solo_council = node_type == "council" and council_mode(config) == CODEX_ONLY_COUNCIL
+        try:
+            grants = ([writer] if writer is not None else []) if named_delivery else select_grants(node_type, config, items)
+        except MissingConnection as error:
+            if profile_role:
+                return outcome("waiting_connection", str(error), connectionScope="profile")
+            if solo_council:
+                return codex_council_wait(str(error), config.get("connections", {}).get("codex") or "codex")
+            raise
+        if node_type == "council":
+            grants = [dict(grant, version=self.grant_version(grant)) for grant in grants]
+        device = next((grant for grant in grants if device_grant(grant)), None)
+        if device and node_type not in {"council", "coder", "reviewer", "staff"}:
+            raise JobError("Personal device sign-in is available in Council and native workflow role steps.")
+        payload = {"node": {"id": node["id"], "type": node_type, "config": config}, "runId": run,
+                   "input": request.get("input"), "approved": request.get("approved") is True,
+                   "previous": object_value(request.get("previous", {}), "Previous results"),
+                   "connections": grants, "httpOrigins": sorted(self.http_origins), "mcpOrigins": sorted(self.mcp_origins)}
+        if "githubIssue" in request and (node_type in ("coder", "reviewer")
+                                         or pull_request and config.get("mode") == "draft-pr"):
+            owner, repo, number = github_issue_reference(request["githubIssue"], source)
+            payload["githubIssue"] = {"repository": f"{owner}/{repo}", "issueNumber": number}
+        if repair is not None:
+            payload["repair"] = repair
+        if expected_local_revision is not None:
+            payload["expectedLocalSourceRevision"] = expected_local_revision
+        if expected_retained_snapshot is not None:
+            payload["expectedRetainedSnapshot"] = expected_retained_snapshot
+        if "verificationMode" in request:
+            payload["verificationMode"] = verification_mode(request["verificationMode"], node_type)
+        if node_type == "coder" and "staffInputs" in request:
+            payload["staffInputs"] = object_value(request["staffInputs"], "Staff handoffs")
+        if recheck_merge:
+            payload["recheckMerge"] = True
+        staging = request.get("stagingCorrection")
+        storage_run = run
+        if "stagingCorrection" in request:
+            staging = object_value(staging, "Staging correction")
+            if (set(staging) != {"cycle", "baseSnapshot"} or type(staging["cycle"]) is not int
+                    or staging["cycle"] not in (1, 2) or not isinstance(staging["baseSnapshot"], str)
+                    or not SNAPSHOT_ID.fullmatch(staging["baseSnapshot"]) or source is None or source["kind"] != "git"
+                    or source["ref"] != staging["baseSnapshot"]
+                    or (not merge_delivery and (node_type not in ("coder", "test", "reviewer") or repair is None
+                        or repair["round"] != staging["cycle"] or "mergeConflict" in repair))
+                    or (node_type == "coder" and repair["expectedSnapshot"] != staging["baseSnapshot"])):
+                raise JobError("Staging correction requires a pinned merged Git snapshot and matching workflow stage.")
+            storage_run = self.staging_storage_run(run, staging["cycle"])
+            payload["stagingCorrection"] = staging
+        ordinary_correction = repair is not None and staging is None and "mergeConflict" not in repair
+        retain_checkout = ordinary_correction or expected_retained_snapshot is not None
+        with acquired(self.slots, cancelled), ExitStack() as leases:
+            if source is not None:
+                payload["source"] = source
+                volume = self.volume_name(project, storage_run)
+                leases.enter_context(acquired(self.volume_lock(project, storage_run), cancelled))
+                if retain_checkout and not self.run_volume_exists(volume):
+                    summary = ("The saved correction checkout is unavailable. Start a new run." if ordinary_correction
+                               else "The retained checkout for this retry is unavailable. Start a new run.")
+                    return outcome("failed", summary)
+            mount = None
+            if device:
+                key = self.accounts.key(project, device["id"], device["provider"])
+                leases.enter_context(acquired(self.accounts.usage_lock(key), cancelled))
+                try:
+                    mount = self.accounts.job_mount(project, device)
+                except MissingConnection as error:
+                    if solo_council:
+                        return codex_council_wait(str(error), device["name"])
+                    if profile_role:
+                        return outcome("waiting_connection", str(error), connectionScope="profile")
+                    raise
+            if source is None:
+                result = self.job(payload, account_mount=mount, cancelled=cancelled)
+            else:
+                if retain_checkout:
+                    initialized = None
+                elif reuse_local_source or recheck_merge or (staging is not None and node_type != "coder"):
+                    initialized = self.ensure_source(volume, source, config, items, cancelled, allow_create=False)
+                elif checkout is not None:
+                    initialized = self.ensure_source(volume, source, config, items, cancelled, oauth_checkout=checkout)
+                else:
+                    initialized = self.ensure_source(volume, source, config, items, cancelled, request.get("githubSource"))
+                if initialized is not None:
+                    return initialized
+                offline_test = node_type == "test" and config.get("recipe") == "project"
+                result = self.job(payload, volume=volume, writable=merge_delivery and not recheck_merge or node_type in {"council", "coder", "reviewer"},
+                                  account_mount=mount, network="none" if offline_test else "bridge", cancelled=cancelled)
+                if node_type == "test" and config.get("recipe") == "weatherforecast" and result["status"] == "succeeded":
+                    result = self.supplement_weatherforecast(result, payload, volume, cancelled)
+            if profile_role and result["status"] == "waiting_connection":
+                result["output"]["connectionScope"] = "profile"
+            if node_type == "test" and result["status"] in {"succeeded", "failed"} and result["output"].get("snapshot"):
+                checkpoint = self.job({"operation": "record_test", "source": source, "nodeId": node["id"],
+                                       "snapshot": result["output"]["snapshot"], "status": result["status"], "connections": []},
+                                      volume=volume, writable=True, network="none", cancelled=cancelled)
+                if checkpoint["status"] != "succeeded":
+                    return outcome("failed", "The runner could not record the test outcome for this snapshot.")
+            return result
+
+    def supplement_weatherforecast(self, baseline, payload, volume, cancelled):
+        initial = baseline["output"]
+        revision = initial.get("snapshot")
+        if not isinstance(revision, str) or not SNAPSHOT_ID.fullmatch(revision):
+            return outcome("failed", "The WeatherForecast check did not identify its Git snapshot.")
+        supplemental = self.job(dict(payload, operation="supplement_weatherforecast"),
+                                volume=volume, network="none", cancelled=cancelled)
+        extra = supplemental["output"]
+        if extra.get("snapshot") != revision:
+            return outcome("failed", "The supplemental WeatherForecast test did not verify the same Git snapshot.")
+        if supplemental["status"] == "succeeded" and "verification" not in extra:
+            return baseline
+        result = dict(initial, **extra)
+        result["summary"] = initial["summary"] + " " + extra["summary"]
+        result["artifacts"] = initial["artifacts"] + extra["artifacts"]
+        return {"status": supplemental["status"], "output": result}
+
+    def grant_version(self, grant):
+        fields = [grant.get(key) for key in ("id", "name", "provider", "endpoint", "secret")]
+        if device_grant(grant):
+            fields.append("device")
+        return hmac.new(self.token.encode(), json_line(fields), hashlib.sha256).hexdigest()
+
+    def source(self, source):
+        source = object_value(source, "Registered project source")
+        kind = source.get("kind")
+        location = source.get("location")
+        if kind == "local":
+            relative_parts(location, "Local project path")
+            return {"kind": kind, "location": location}
+        if kind == "empty":
+            if location != "" or source.get("ref") is not None:
+                raise JobError("An empty project does not use a folder, repository URL or reference.")
+            return {"kind": "empty", "location": ""}
+        if kind != "git":
+            raise JobError("Choose a registered Git or local project source.")
+        location = git_remote(location, self.git_origins)
+        ref = source.get("ref") or "HEAD"
+        string_value(ref, "Git reference", 256)
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9/._-]*", ref) or ".." in ref:
+            raise JobError("Use a Git branch, tag or full commit SHA.")
+        return {"kind": kind, "location": location, "ref": ref}
+
+    def ensure_source(self, volume, source, config, items, cancelled, github_source=None, *, allow_create=True, oauth_checkout=None):
+        if self.run_volume_exists(volume):
+            return None
+        if not allow_create:
+            if source["kind"] == "local":
+                return outcome("failed", "The captured local checkout is unavailable. Start a new run to import the source again.")
+            return outcome("failed", "The run-local checkout is absent. Check the submitted pull request in its provider.",
+                           mergeState="blocked")
+        github_repository = source["kind"] == "git" and origin(source["location"]) == "https://github.com"
+        grants = []
+        source_alias = config.get("sourceConnection")
+        if isinstance(source_alias, str) and not source_alias.strip():
+            source_alias = None
+        if source["kind"] == "git" and source_alias is not None:
+            provider = "azure-devops" if source["location"].startswith("https://dev.azure.com/") else "github"
+            grants = [connection(items, source_alias, {provider})]
+        elif oauth_checkout is not None:
+            if oauth_checkout["connection"] is None:
+                return outcome("failed", "The saved OAuth checkout is missing. Start a fresh run with the authorized repository grant.",
+                               errorCode="git_access_denied", source=source, repoAccess="revoked")
+            grants = [oauth_checkout["connection"]]
+        elif github_source is not None:
+            if not github_repository:
+                raise JobError("A GitHub checkout connection requires a github.com repository.")
+            checkout = object_value(github_source, "GitHub source grant").get("connection")
+            try:
+                if not isinstance(checkout, dict) or checkout.get("endpoint") is not None or checkout.get("authMode") != "key":
+                    raise MissingConnection("The saved GitHub connection is unavailable.")
+                grants = [connection([checkout], None, {"github"})]
+            except MissingConnection:
+                return outcome("failed", "The saved GitHub source connection is unavailable. Select a GitHub read connection and start a new run.",
+                               errorCode="git_access_denied", source=source, repoAccess="revoked")
+        with tempfile.TemporaryFile() as transfer:
+            transfer.write(json_line({"operation": "source", "source": source, "connections": grants}))
+            if source["kind"] == "local":
+                try:
+                    export_local(self.imports, source["location"], transfer, cancelled)
+                except JobError as exc:
+                    return outcome("failed", str(exc), errorCode="source_initialization_failed")
+            transfer.seek(0)
+            check_active(cancelled)
+            docker("volume", "create", "--driver", "local", "--label", "devbox.studio.run=true",
+                   "--label", f"devbox.studio.deployment={self.namespace}", volume)
+            try:
+                result = self.job(None, volume=volume, writable=True, transfer=transfer,
+                                  network="bridge" if source["kind"] == "git" else "none", cancelled=cancelled)
+            except BaseException:
+                docker("volume", "rm", volume, check=False)
+                raise
+            if result["status"] != "succeeded":
+                removed = docker("volume", "rm", volume, check=False)
+                if result["status"] == "failed" and removed.returncode == 0:
+                    result["output"].setdefault("errorCode", "source_initialization_failed")
+                if github_repository and result["output"].get("errorCode") in {
+                        "git_access_denied", "git_ref_not_found", "git_unavailable", "git_fetch_failed"}:
+                    result["output"]["repoAccess"] = "connection" if grants else "anonymous"
+                return redact(result, redaction_values(grants))
+        return None
+
+    def job(self, payload, *, volume=None, writable=False, transfer=None, network="bridge",
+            account_mount=None, cancelled=lambda: False, deadline=None):
+        if transfer is None:
+            with tempfile.TemporaryFile() as source:
+                source.write(json_line(payload))
+                source.seek(0)
+                result = self.job(payload, volume=volume, writable=writable, transfer=source, network=network,
+                                  account_mount=account_mount, cancelled=cancelled, deadline=deadline)
+            return redact(result, redaction_values(payload["connections"]))
+
+        name = f"studio-job-{uuid.uuid4().hex}"
+        args = ["create", "--rm", "--interactive", "--init", "--name", name, "--network", network,
+                "--security-opt", "no-new-privileges", "--cap-drop", "ALL", "--user", "10001:10001", "--read-only",
+                "--pids-limit", "256", "--cpus", "2", "--memory", "3g", "--memory-swap", "3g", "--log-driver", "none",
+                "--tmpfs", "/tmp:rw,nosuid,nodev,exec,size=2g,mode=1777", "--label", "devbox.studio.job=true",
+                "--label", f"devbox.studio.deployment={self.namespace}"]
+        if volume:
+            args.extend(("--mount", f"type=volume,source={volume},target=/state" + ("" if writable else ",readonly")))
+        if account_mount:
+            args.extend(("--mount", account_mount))
+        try:
+            check_active(cancelled)
+            if deadline is None:
+                docker(*args, self.image)
+            else:
+                docker(*args, self.image, timeout=min(30, max(0.01, deadline - time.monotonic())))
+            check_active(cancelled)
+            raw = self.collect(name, transfer, cancelled)
+            if not raw:
+                raise JobError("The isolated job terminated without a bounded result.")
+            decoded = json.loads(raw)
+            if not isinstance(decoded, dict) or decoded.get("status") not in {
+                "succeeded", "failed", "waiting_connection", "waiting_approval",
+            } or not isinstance(decoded.get("output"), dict):
+                raise JobError("The isolated job returned an invalid result.")
+            return decoded
+        except (json.JSONDecodeError, UnicodeError):
+            raise JobError("The isolated job returned an invalid result.") from None
+        except subprocess.TimeoutExpired:
+            if deadline is not None and time.monotonic() >= deadline:
+                raise PlanTimeout("The workflow planning request timed out.") from None
+            raise JobError("The isolated job exceeded its configured time limit.") from None
+        finally:
+            docker("container", "rm", "--force", name, check=False)
+
+    def collect(self, name, transfer, cancelled):
+        deadline = time.monotonic() + self.timeout
+        output = bytearray()
+        with subprocess.Popen([*DOCKER, "start", "--attach", "--interactive", name], stdin=transfer,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as child:
+            try:
+                while True:
+                    check_active(cancelled)
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise subprocess.TimeoutExpired(child.args, self.timeout)
+                    if not select.select([child.stdout], [], [], min(remaining, 0.2))[0]:
+                        continue
+                    chunk = os.read(child.stdout.fileno(), 64 * 1024)
+                    if not chunk:
+                        break
+                    output.extend(chunk)
+                    if len(output) > RESULT_LIMIT:
+                        raise JobError("The isolated job exceeded its output limit.")
+                while child.poll() is None:
+                    check_active(cancelled)
+                    if time.monotonic() >= deadline:
+                        raise subprocess.TimeoutExpired(child.args, self.timeout)
+                    time.sleep(0.05)
+                if child.returncode:
+                    raise JobError("The isolated job terminated without a bounded result.")
+            finally:
+                if child.poll() is None:
+                    child.kill()
+        return output
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "StudioRunner"
+
+    def log_message(self, *_args):
+        # Requests contain credentials. Never expose request lines or headers in logs.
+        pass
+
+    def respond(self, status, payload, *, ensure_ascii=True):
+        data = json_line(payload, ensure_ascii=ensure_ascii)
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def disconnected(self):
+        try:
+            return (bool(select.select([self.connection], [], [], 0)[0])
+                    and not self.connection.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT))
+        except BlockingIOError:
+            return False
+        except OSError:
+            return True
+
+    def do_GET(self):
+        if self.path == "/health":
+            self.respond(200, {"status": "ok"})
+        else:
+            self.respond(404, {"error": "Unknown endpoint."})
+
+    def do_POST(self):
+        received_at = time.monotonic()
+        account_operations = {"/accounts/start": "start", "/accounts/status": "status", "/accounts/forget": "forget"}
+        operation = account_operations.get(self.path)
+        planning = self.path == "/plans"
+        releasing = self.path == "/run-volumes/release"
+        if self.path != "/execute" and operation is None and not planning and not releasing:
+            self.respond(404, {"error": "Unknown endpoint."})
+            return
+        if not self.server.broker.authorize(self.headers.get("Authorization", "")):
+            self.respond(401, {"error": "Unauthorized."})
+            return
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+            limit = 4096 if operation or releasing else 128 * 1024 if planning else REQUEST_LIMIT
+            if not 0 < size <= limit or self.headers.get("Transfer-Encoding"):
+                raise ValueError
+            self.connection.settimeout(15)
+            request = json.loads(self.rfile.read(size))
+        except (ValueError, OSError, RecursionError):
+            self.respond(400, {"error": "Invalid or oversized request."})
+            return
+        if releasing:
+            try:
+                self.server.broker.release_run_volumes(request, self.disconnected)
+            except JobCancelled:
+                return
+            except JobError as exc:
+                self.respond(409, {"error": str(exc)})
+            except (OSError, ValueError, subprocess.SubprocessError):
+                self.respond(503, {"error": "The runner could not release the run volumes."})
+            else:
+                self.send_response(204)
+                self.end_headers()
+            return
+        if operation:
+            try:
+                result = self.server.broker.accounts.request(operation, object_value(request, "Device connection"),
+                                                             received_at=received_at)
+            except JobError as exc:
+                self.respond(409, {"status": "failed", "error": str(exc)})
+            except (OSError, ValueError, subprocess.SubprocessError):
+                self.respond(503, {"status": "failed", "error": "The isolated login service could not complete the request."})
+            else:
+                self.respond(200, result)
+            return
+        if planning:
+            try:
+                result = self.server.broker.plan(request, self.disconnected)
+            except JobCancelled:
+                return
+            except PlanRequestError as exc:
+                self.respond(400, {"error": str(exc)})
+            except MissingConnection as exc:
+                self.respond(422, {"error": str(exc)})
+            except PlanTimeout as exc:
+                self.respond(504, {"error": str(exc)})
+            except JobError as exc:
+                self.respond(502, {"error": str(exc)})
+            except (OSError, subprocess.SubprocessError):
+                self.respond(502, {"error": "The isolated planner could not complete the request."})
+            else:
+                self.respond(200, result, ensure_ascii=False)
+            return
+        try:
+            result = self.server.broker.execute(object_value(request, "Execution request"), self.disconnected)
+        except JobCancelled:
+            return
+        except MissingConnection as exc:
+            result = outcome("waiting_connection", str(exc))
+        except JobError as exc:
+            result = outcome("failed", str(exc))
+        except (OSError, subprocess.SubprocessError):
+            result = outcome("failed", "The isolated Docker runner could not complete this job.")
+        self.respond(200, result)
+
+
+def main():
+    cli = argparse.ArgumentParser()
+    cli.add_argument("--port", type=int, default=8090)
+    args = cli.parse_args()
+    broker = Broker()
+    with ThreadingHTTPServer(("0.0.0.0", args.port), Handler) as server:
+        server.daemon_threads = False
+        server.broker = broker
+        def stop(*_args):
+            broker.stopping.set()
+            threading.Thread(target=server.shutdown).start()
+
+        signal.signal(signal.SIGINT, stop)
+        signal.signal(signal.SIGTERM, stop)
+        try:
+            server.serve_forever()
+        finally:
+            broker.accounts.close()
+
+
+if __name__ == "__main__":
+    main()

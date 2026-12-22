@@ -1,0 +1,738 @@
+import { useEffect, useState } from 'react'
+import { Activity, ArrowDownToLine, ArrowLeft, ArrowRight, Check, CircleDot, ExternalLink, History, Play, RotateCcw, Search, Square, X } from 'lucide-react'
+import { Button } from '@/components/ui/button'
+import { usesGitHubIssueTask, workflowRepository } from '@/lib/workflow-source'
+import type { Artifact, Bindings, Connection, CorrectionRecovery, Flow, GraphNode, Operation, Project, RepairEntry, Run, RunStatus, RunSummary, Source, Step, User } from './api'
+import { ApiError, defaultCorrectionRoundLimit, displayDate, message, projectPath, readObject, request } from './api'
+import { nodeCatalog, providerNames } from './catalog'
+import { BindingFields, textValue } from './NodeSettings'
+import { ConnectionDialog } from './Settings'
+import { RunConfiguration } from './RunConfiguration'
+import { identifyGitFailure, RunFailure, safeRunEvidence } from './RunFailure'
+import { describeRun, missingGrantMessage } from './run-setup'
+import type { PublishedLaunchFlow } from './run-setup'
+import { activeRunStatuses as active, awaitingCorrection as isAwaitingCorrection, correctionFormatError, deliveryPullRequest, directPullRequest, outputRecord, pullRequestStates, runDelivery, runRepair, reviewCorrectionLimitReached, unsuccessfulManualCorrection } from './run-result'
+import { Empty, Feedback, Loading, Modal, PageTitle, useAction, useResource } from './ui'
+import './run-history.css'
+
+const statuses: Record<string, string> = {
+  queued: 'Sırada', running: 'Çalışıyor', waiting_approval: 'Onay bekliyor', waiting_connection: 'Bağlantı bekliyor',
+  waiting_external: 'Sağlayıcı bekleniyor',
+  succeeded: 'Tamamlandı', failed: 'Başarısız', canceled: 'İptal edildi', interrupted: 'Kesintiye uğradı',
+  pending: 'Bekliyor', skipped: 'Atlandı', rejected: 'Reddedildi', repairing: 'Düzeltiliyor', awaiting_confirmation: 'Düzeltme bekliyor',
+}
+const runStatuses = ['queued', 'running', 'waiting_approval', 'awaiting_confirmation', 'waiting_connection', 'waiting_external', 'succeeded', 'failed', 'canceled', 'interrupted'] as const
+const operationStates: Record<string, string> = {
+  ready: 'Hazır', dispatching: 'Gönderiliyor', pending: 'Sağlayıcı bekleniyor', succeeded: 'Tamamlandı',
+  failed: 'Başarısız', blocked: 'Engellendi', uncertain: 'Sağlayıcı sonucu belirsiz',
+}
+const emptyGraph = { nodes: [], edges: [] }
+type CorrectionAction = 'continue-correction' | 'continue-correction-automatic' | 'retry-correction-step'
+
+function changedBindings(defaults: Bindings | undefined, next: Bindings) {
+  return Object.fromEntries(Object.entries(next).filter(([alias, id]) => defaults?.[alias] !== id))
+}
+
+function Status({ status }: { status: string }) {
+  return <span className={`status-badge status-${status}`}><CircleDot size={13} aria-hidden="true" />{statuses[status] ?? status}</span>
+}
+
+export type StartRunDraft = { title: string; description: string; input: string; bindings: Bindings }
+export const staleLaunchMessage = 'Yayımlanan akış değişti. Akış düzenleyicisine dönüp çalıştıracağınız sürümü tekrar seçin.'
+
+type StartRunProps = {
+  project: Project; flow: Flow; connections?: Connection[]; connectionsError?: string
+  expectedVersion?: number; startDraft: StartRunDraft; refreshVersion: number; busy: boolean; submitError?: string
+  onDraftChange: (change: (current: StartRunDraft) => StartRunDraft) => void
+  onClose: () => void; onSubmit: (launch: () => Promise<Run>) => void; onTriggers: () => void; onConnections?: () => void
+  onSettings?: () => void; onResources?: () => void; onWorkflow?: (nodeId?: string) => void
+}
+
+export function StartRun({ project, flow, expectedVersion, refreshVersion, onTriggers, ...formProps }: StartRunProps) {
+  const published = useResource<PublishedLaunchFlow>(projectPath(project.id, `/flows/${flow.id}/published`), String(refreshVersion))
+  const versionChanged = expectedVersion !== undefined && !!published.value && published.value.version !== expectedVersion
+  const snapshot = published.pending || versionChanged ? undefined : published.value
+  if (snapshot && usesGitHubIssueTask(snapshot.graph.nodes)) return <Modal title={flow.name} onClose={formProps.onClose}>
+    <p className="muted">Akış, bağlı depoda yeni bir GitHub görevi açıldığında başlar.</p>
+    <button type="button" className="button primary" onClick={onTriggers}>Tetikleyicileri aç</button>
+  </Modal>
+  return <StartRunForm {...formProps} project={project} flow={flow} snapshot={snapshot} launchVersion={expectedVersion ?? published.value?.version}
+    versionChanged={versionChanged} loading={published.pending} loadError={versionChanged ? staleLaunchMessage : published.error} />
+}
+
+function StartRunForm({ project, flow, startDraft: form, onDraftChange, connections, connectionsError, onClose, onSubmit, onConnections, onSettings,
+  onResources, onWorkflow, snapshot, launchVersion, versionChanged, loading, loadError, busy, submitError }:
+  Omit<StartRunProps, 'onTriggers' | 'expectedVersion' | 'refreshVersion'> & {
+    snapshot?: PublishedLaunchFlow; launchVersion?: number; versionChanged: boolean; loading: boolean; loadError?: string
+  }) {
+  const { bindings } = form
+  const edit = (values: Partial<StartRunDraft>) => onDraftChange(current => ({ ...current, ...values }))
+  const setup = snapshot && describeRun(snapshot, project, bindings, connections)
+  const disabled = busy || versionChanged
+
+  return <Modal title="Görevi çalıştır" onClose={onClose} canClose={!busy}>
+    <p className="muted">{flow.name}{launchVersion ? ` · Yayımlanan v${launchVersion} sürümü` : ''}</p>
+    <Feedback error={loadError} />
+    {loading && <Loading />}
+    <form aria-busy={busy} onSubmit={event => {
+      event.preventDefault()
+      if (!snapshot || !setup || setup.blocked || busy) return
+      onSubmit(async () => {
+        const input = { ...readObject(form.input), title: form.title.trim(), description: form.description.trim() }
+        return request<Run>(projectPath(project.id, '/runs'), 'POST', { flowId: flow.id, input, connectionIds: bindings, expectedVersion: snapshot.version })
+      })
+    }}>
+      <label>Görev başlığı<input required maxLength={200} disabled={disabled} value={form.title} onChange={event => edit({ title: event.target.value })} /></label>
+      <label>Görev açıklaması<textarea rows={3} disabled={disabled} placeholder="Beklenen davranışı ve doğrulanacak durumları yazın." value={form.description} onChange={event => edit({ description: event.target.value })} /></label>
+      <details>
+        <summary>Ek görev girdisi (JSON)</summary>
+        <textarea aria-label="Ek görev girdisi (JSON)" className="code-input" rows={3} placeholder={'{"send": true}'}
+          disabled={disabled} value={form.input} onChange={event => edit({ input: event.target.value })} />
+      </details>
+      <Feedback error={versionChanged ? undefined : submitError || (setup?.choices.length ? connectionsError : undefined)} />
+      {setup && snapshot ? <RunConfiguration key={snapshot.version} setup={setup} project={project} busy={busy}
+        onConnections={onConnections} onSettings={onSettings} onResources={onResources} onWorkflow={onWorkflow}
+        onChange={(alias, id) => onDraftChange(current => {
+          const next = { ...current.bindings, [alias]: id }
+          if (!id || id === snapshot.connectionIds[alias]) delete next[alias]
+          return { ...current, bindings: next }
+        })} /> : <button type="submit" className="button primary" disabled><Play size={16} aria-hidden="true" /> {busy ? 'Başlatılıyor…' : 'Çalıştır'}</button>}
+    </form>
+  </Modal>
+}
+
+const outcomeReasons = {
+  approval: 'Adım onayı gerekiyor', repositoryGrant: 'Depo izni gerekiyor', connection: 'Bağlantı seçilmeli',
+  provider: 'Sağlayıcı sonucu bekleniyor', failed: 'Başarısız adım', interrupted: 'Kesilen adım', correction: 'Düzeltme kararı gerekiyor',
+}
+function runOutcome({ outcome }: RunSummary, pullRequest?: string) {
+  if (!outcome) return
+  if (outcome.reason && (outcome.stepLabel || !['failed', 'interrupted'].includes(outcome.reason))) {
+    const reason = outcomeReasons[outcome.reason]
+    return outcome.stepLabel ? `${reason} · ${outcome.stepLabel}` : reason
+  }
+  if (outcome.pullRequestState && pullRequest) return pullRequestStates[outcome.pullRequestState]
+  if (outcome.hasDiff) return 'Kod farkı hazır'
+}
+
+function summaryStatus(run: RunSummary) {
+  return run.status === 'failed' && run.outcome?.reason === 'correction' ? 'awaiting_confirmation' : run.status
+}
+
+export function RunList({ project, flows, onRun, onFlows }: { project: Project; flows: Flow[]; onRun: (id: string) => void; onFlows: () => void }) {
+  const resource = useResource<RunSummary[]>(projectPath(project.id, '/runs'))
+  const [query, setQuery] = useState('')
+  const [status, setStatus] = useState('')
+  const flowNames = new Map(flows.map(flow => [flow.id, flow.name]))
+  const terms = query.trim().toLocaleLowerCase('tr').split(/\s+/).filter(Boolean)
+  const rows = (resource.value ?? []).filter(run => {
+    if (status && summaryStatus(run) !== status) return false
+    const issue = run.trigger?.githubIssue
+    const text = [run.taskTitle, flowNames.get(run.flowId), run.id, issue?.repository, issue && `#${issue.issueNumber}`]
+      .filter(Boolean).join(' ').toLocaleLowerCase('tr')
+    return terms.every(term => text.includes(term))
+  })
+  return <div className="page">
+    <PageTitle title="Çalıştırmalar" detail="Son 100 çalıştırmayı ve teslimat sonuçlarını inceleyin."
+      action={<Button type="button" variant="outline" onClick={resource.reload} disabled={resource.pending}>
+        <RotateCcw aria-hidden="true" /> {resource.error ? 'Tekrar dene' : 'Yenile'}
+      </Button>} />
+    <Feedback error={resource.error} />
+    {resource.value?.length ? <>
+      <div className="run-list-filters">
+        <label>Geçmişte ara<span className="run-list-search"><Search size={17} aria-hidden="true" />
+          <input type="search" value={query} onChange={event => setQuery(event.target.value)} placeholder="Görev, akış veya çalıştırma kimliği" />
+        </span></label>
+        <label>Çalıştırma durumu<select className="run-list-status" value={status} onChange={event => setStatus(event.target.value)}>
+          <option value="">Tüm durumlar</option>
+          {runStatuses.map(value => <option key={value} value={value}>{statuses[value]}</option>)}
+        </select></label>
+      </div>
+      <p className="run-list-count" role="status">{rows.length} çalıştırma</p>
+      {rows.length ? <div className="studio-list" aria-busy={resource.pending}>
+        <div className="studio-list-head" aria-hidden="true"><span>Görev / Akış</span><span>Durum ve sonuç</span><span>Başlangıç</span></div>
+        <ul aria-label="Çalıştırma geçmişi">{rows.map(run => {
+          const id = run.id.slice(0, 8)
+          const name = flowNames.get(run.flowId)
+          const suffix = run.trigger?.githubIssue?.issueNumber ? ` · GitHub #${run.trigger.githubIssue.issueNumber}` : ''
+          const pullRequest = directPullRequest(run.outcome?.pullRequestUrl)
+          const pullRequestNumber = pullRequest?.split('/').at(-1)
+          const result = runOutcome(run, pullRequest)
+          return <li key={run.id}>
+            <Button type="button" variant="ghost" className="studio-list-open" onClick={() => onRun(run.id)}>
+              <span className="studio-list-name">
+                <span className="studio-list-icon"><Activity size={17} aria-hidden="true" /></span>
+                <span className="min-w-0"><strong>{run.taskTitle || name || `Çalıştırma ${id}`}</strong>
+                  <small>{run.taskTitle && name ? `${name} · ` : ''}v{run.version}{suffix}{name && !suffix ? ` · ${id}` : ''}</small></span>
+              </span>
+              <span className="run-list-result"><Status status={summaryStatus(run)} />{result && <small>{result}</small>}</span>
+              <time className="studio-list-date" dateTime={run.createdAt}>{displayDate(run.createdAt)}</time>
+              <ArrowRight className="studio-list-arrow" size={17} aria-hidden="true" />
+            </Button>
+            {pullRequest && <div className="run-list-link"><a href={pullRequest} target="_blank" rel="noreferrer" className="text-button"
+              aria-label={`${run.taskTitle || name || id} · Çekme isteğini aç · #${pullRequestNumber}`}>
+              Çekme isteğini aç · #{pullRequestNumber} <ExternalLink size={14} aria-hidden="true" /></a></div>}
+          </li>
+        })}</ul>
+      </div> : <Empty icon={<Search size={24} />} title="Eşleşen çalıştırma yok"
+        action={<Button type="button" variant="outline" onClick={() => { setQuery(''); setStatus('') }}>Filtreleri temizle</Button>}>Aramayı değiştirin veya başka bir durum seçin.</Empty>}
+    </> : resource.value ? <Empty icon={<History size={24} />} title="Henüz çalıştırma yok"
+      action={<Button type="button" onClick={onFlows}>Akışlara git</Button>}>Yayımlanmış bir akıştan görev başlattığınızda çalışma geçmişi burada görünür.</Empty>
+    : !resource.error && <Loading label="Çalıştırmalar yükleniyor…" />}
+  </div>
+}
+
+type RunDetailProps = {
+  project: Project; user: User; runId: string; flows: Flow[]; connections: Connection[]; onConnection: () => void
+  onRun: (id: string) => void; onBack: () => void; onSourceSettings: () => void; onGitHubSettings: () => void; onConnections: () => void
+  onFreshRun: (flow: Flow) => void; onWorkflow: (flowId: string, nodeId?: string) => void
+}
+
+function nextRunAction(status: RunStatus, canAct: boolean, grantRequired: boolean, repairing: boolean, hasRetry: boolean, deliveryPending: boolean) {
+  const decisionMaker = 'Bu çalıştırmayı başlatan kullanıcı veya proje sahibi'
+  switch (status) {
+    case 'queued': return repairing ? 'Sıradaki düzeltme adımı çalıştırıcıyı bekliyor.' : 'Çalıştırıcı sıradaki adımı aldığında görev ilerler.'
+    case 'running': return repairing ? 'Düzeltme adımı sonuçlandığında kanıtlar güncellenir.' : 'Adım sonucu kaydedildiğinde kanıtlar güncellenir.'
+    case 'waiting_approval': return canAct ? 'Devam etmesi için bekleyen adıma karar verin.' : `${decisionMaker} karar verebilir.`
+    case 'waiting_connection':
+      if (grantRequired) return canAct ? 'Gerekli depo izni verildiğinde izni yeniden denetleyin.' : `${decisionMaker} izni yeniden denetleyebilir.`
+      return canAct ? 'Bekleyen adım için bir bağlantı seçin.' : `${decisionMaker} bağlantıyı seçebilir.`
+    case 'waiting_external': return 'Sağlayıcı sonucu doğruladığında durum güncellenir.'
+    case 'failed': return hasRetry ? 'Aşağıdaki seçenekle adımı yeniden denetleyin veya deneyin.' : 'Yeniden çalıştırmadan önce hata ayrıntılarını inceleyin.'
+    case 'interrupted': return 'Devam etmeden önce kayıtlı adımları ve sağlayıcıdaki sonucu kontrol edin.'
+    case 'canceled': return 'Tamamlanan adımları ve varsa teslimat kaydını inceleyebilirsiniz.'
+    case 'succeeded': return deliveryPending ? 'Birleştirme durumunu sağlayıcıdan takip edin.' : undefined
+  }
+}
+
+export function RunDetail({ project, user, runId, flows, connections, onConnection, onRun, onBack, onSourceSettings, onGitHubSettings,
+  onConnections, onFreshRun, onWorkflow }: RunDetailProps) {
+  const [run, setRun] = useState<Run>()
+  const [error, setError] = useState<string>()
+  const [refresh, setRefresh] = useState(0)
+  const [addConnection, setAddConnection] = useState(false)
+  const [approvalNote, setApprovalNote] = useState('')
+  const [overrides, setOverrides] = useState<Record<string, string>>({})
+  const [cancelDialog, setCancelDialog] = useState(false)
+  const action = useAction()
+  const path = projectPath(project.id, `/runs/${runId}`)
+
+  useEffect(() => {
+    const controller = new AbortController()
+    let timer: number | undefined
+    async function poll() {
+      try {
+        const current = await request<Run>(path, 'GET', undefined, controller.signal)
+        if (controller.signal.aborted) return
+        setRun(current)
+        setError(undefined)
+        if (active.has(current.status)) timer = window.setTimeout(poll, 1800)
+      } catch (failure) {
+        if (!controller.signal.aborted) setError(message(failure))
+      }
+    }
+    void poll()
+    return () => { controller.abort(); window.clearTimeout(timer) }
+  }, [path, refresh])
+
+  async function update(operation: string, body?: unknown) {
+    try {
+      const updated = await request<Run>(`${path}/${operation}`, 'POST', body)
+      if (updated.id !== runId) onRun(updated.id)
+      else {
+        setRun(current => ({ ...updated, taskTitle: updated.taskTitle ?? current?.taskTitle,
+          graph: updated.graph ?? current?.graph, operations: updated.operations ?? current?.operations,
+          capabilities: updated.capabilities ?? (current?.capabilities && { canRestart: false, retryableNodeIds: [] }) }))
+        setRefresh(previous => previous + 1)
+      }
+    } catch (failure) {
+      if (failure instanceof ApiError && failure.status === 409 && operation === 'approve') {
+        setApprovalNote('')
+        setRefresh(previous => previous + 1)
+        throw new Error('Bekleyen adım değişti. Güncel adımı kontrol edip tekrar karar verin.')
+      }
+      throw failure
+    }
+  }
+
+  async function restart() {
+    const key = `studio-restart:${user.id}:${runId}`
+    const requestId = sessionStorage.getItem(key) || crypto.randomUUID()
+    sessionStorage.setItem(key, requestId)
+    await update('restart', { requestId })
+    sessionStorage.removeItem(key)
+  }
+
+  async function retryStep(nodeId: string) {
+    const key = `studio-retry:${user.id}:${runId}:${nodeId}`
+    const requestId = sessionStorage.getItem(key) || crypto.randomUUID()
+    sessionStorage.setItem(key, requestId)
+    await update('retry', { nodeId, requestId })
+    sessionStorage.removeItem(key)
+  }
+
+  async function recoverCorrection(recovery: CorrectionRecovery, mode: CorrectionAction, connectionId?: string) {
+    const { ownerId: nodeId, historyLength } = recovery
+    const key = `studio-correction:${JSON.stringify([user.id, runId, nodeId, historyLength, mode, connectionId])}`
+    const requestId = sessionStorage.getItem(key) || crypto.randomUUID()
+    sessionStorage.setItem(key, requestId)
+    try {
+      await update('retry', { nodeId, requestId, mode, historyLength, connectionId })
+      sessionStorage.removeItem(key)
+    } catch (failure) {
+      if (failure instanceof ApiError && failure.status === 409) {
+        setRun(current => current?.capabilities ? { ...current, capabilities: { ...current.capabilities, correction: undefined, correctionAvailable: false } } : current)
+        setRefresh(previous => previous + 1)
+        throw new Error('Düzeltme işlemi uygulanamadı. Güncel çalıştırma bilgilerini ve seçenekleri kontrol edin.')
+      }
+      throw failure
+    }
+  }
+
+  const flow = flows.find(item => item.id === run?.flowId)
+  const graph = run?.graph ?? flow?.graph ?? emptyGraph
+  const steps = run?.steps ?? {}
+  const pending = graph.nodes.find(node => node.id === run?.pendingNodeId)
+  const stagingHistory = Object.values(steps).find(step => step.repairKind === 'staging' && step.repairState === 'active')?.repairHistory
+  const waitingRepair = run?.status === 'waiting_connection' ? Object.values(steps)
+    .filter(step => step.repairState === 'active')
+    .map(step => step.repairHistory?.at(-1))
+    .find(entry => entry?.nodeId === run.pendingNodeId && entry?.status === 'waiting_connection') : undefined
+  const originalOutput = run?.pendingNodeId ? steps[run.pendingNodeId]?.output : undefined
+  const gate = outputRecord(originalOutput)
+  const pinnedGrantProblem = gate?.errorCode === 'delivery_grant_required'
+  const gateToken = textValue(gate?.gateToken)
+  const correctionCycle = typeof gate?.stagingCorrectionCycle === 'number' ? gate.stagingCorrectionCycle : undefined
+  const repair = run && runRepair(steps, run.status, run.pendingNodeId)
+  const correctionRecovery = run?.capabilities?.correction
+  const aliases = outputRecord(waitingRepair?.output ?? originalOutput)?.aliases
+  const missingAliases = Array.isArray(aliases) ? aliases.filter((name): name is string => typeof name === 'string') : undefined
+  const currentBindings = { ...run?.connectionIds, ...overrides }
+  const nodeIds = new Set(graph.nodes.map(node => node.id))
+  const canAct = Boolean(run && (project.role === 'owner' || run.requestedBy === user.id))
+  const canRecover = canAct && (correctionRecovery?.canContinue || correctionRecovery?.canRetryStep) &&
+    (run?.status === 'failed' || run?.status === 'interrupted') ? correctionRecovery : undefined
+  const failedRepairEntry = canRecover && steps[canRecover.ownerId]?.repairHistory?.findLast(entry =>
+    entry.nodeId === canRecover.failedNodeId && entry.status === 'failed')
+  const failedRepairOutput = outputRecord(failedRepairEntry?.output)
+  const failedRepairMessage = correctionFormatError(failedRepairOutput?.errorCode, failedRepairOutput?.summary ?? run?.error)
+  const correctionExhausted = canRecover && steps[canRecover.ownerId]?.repairState === 'exhausted'
+  const awaitingCorrection = Boolean(run && isAwaitingCorrection(run))
+  const correctionPaused = run?.status === 'failed' && Object.values(steps).some(step => step.repairState === 'awaiting_confirmation')
+  const manualCorrectionFailed = run?.error === unsuccessfulManualCorrection
+  const hardCorrectionLimitReached = run?.error === reviewCorrectionLimitReached
+  const failedRepairNode = canRecover && graph.nodes.find(node => node.id === canRecover.failedNodeId)
+  const focus = failedRepairNode ?? pending ?? (run?.status === 'failed' || run?.status === 'interrupted' ? graph.nodes.findLast(node =>
+    ['failed', 'interrupted', 'rejected'].includes(steps[node.id]?.status)) : run?.status === 'running' ?
+    graph.nodes.find(node => steps[node.id]?.status === 'running') : undefined)
+  const failedRepairType = failedRepairEntry?.type ?? failedRepairNode?.type
+  const correctionConnections = canRecover?.canSwitchCoder ? connections.filter(connection => canRecover.replacementConnectionIds?.includes(connection.id) &&
+    (connection.scope === 'project' || run?.requestedBy === user.id)) : []
+  const correctionRoundLimit = run?.graph?.correctionRoundLimit ?? defaultCorrectionRoundLimit
+  const gitFailure = run && identifyGitFailure(run)
+  const hasReceipts = Boolean(run?.operations?.length) || graph.nodes.some(node => {
+    const output = outputRecord(steps[node.id]?.output)
+    return node.type === 'subflow' && typeof output?.runId === 'string' || node.type === 'deliver' && typeof output?.mergePolls === 'number'
+  })
+  const canRestart = run?.capabilities?.canRestart ?? !hasReceipts
+  function approve(approved: boolean) {
+    if (correctionCycle && !gateToken) return
+    void action.act(async () => {
+      await update('approve', { nodeId: run?.pendingNodeId, approved, gateToken: gateToken || undefined,
+        input: approvalNote ? { note: approvalNote } : undefined })
+      setApprovalNote('')
+    })
+  }
+  function retryLabel(node: GraphNode) {
+    if (!canAct || !run) return undefined
+    const step = steps[node.id]
+    const staged = run.pendingNodeId === node.id ? stagingHistory?.findLast(item => item.nodeId === node.id) : undefined
+    const output = outputRecord(staged?.output ?? step?.output)
+    const legacy = (run.status === 'failed' || run.status === 'interrupted') && run.pendingNodeId === node.id && output?.retryable === true
+    if (!(run.capabilities?.retryableNodeIds.includes(node.id) ?? legacy)) return undefined
+    if (node.type === 'staff') return 'Ajan adımını yeniden dene'
+    if (node.type === 'coder') return 'Kodlayıcı adımını yeniden dene'
+    if (node.type === 'test') return 'Test adımını yeniden dene'
+    if (node.type === 'reviewer') return 'İnceleme adımını yeniden dene'
+    if (node.type === 'deliver' || node.type === 'subflow' || output?.actionState === 'uncertain' || staged?.status === 'interrupted')
+      return 'Sağlayıcı durumunu yeniden kontrol et'
+    return 'Bu eylemi yeniden dene'
+  }
+  const retryNode = focus && retryLabel(focus) ? focus : graph.nodes.find(node => retryLabel(node))
+  const summaryRetry = retryNode && retryLabel(retryNode)
+  const delivery = run && runDelivery(run, graph)
+  const repairRound = correctionCycle ?? repair?.round
+  const repairing = Boolean(repair || run?.status === 'waiting_approval' && correctionCycle)
+  const runState = awaitingCorrection ? 'awaiting_confirmation' : run && repairing && (run.status === 'queued' || run.status === 'running') ? 'repairing' : run?.status
+  const next = run && !canRecover && (awaitingCorrection && !canAct
+    ? 'Bu çalıştırmayı başlatan kullanıcı veya proje sahibi bir sonraki düzeltme turunu başlatabilir.'
+    : correctionPaused ? 'Kayıtlı düzeltme bulgularını ve test sonuçlarını inceleyin.'
+    : nextRunAction(run.status, canAct, pinnedGrantProblem, repairing, Boolean(summaryRetry), delivery?.state === 'pending'))
+  const repairOwner = graph.nodes.find(node => node.id === repair?.ownerId)
+  const completed = !delivery && run?.status === 'succeeded' ? graph.nodes.findLast(node => steps[node.id]?.status === 'succeeded') : undefined
+
+  return <div className="page run-page">
+    <button type="button" className="text-button back-link" onClick={onBack}><ArrowLeft size={17} /> Çalıştırmalara dön</button>
+    <Feedback error={error} />
+    {!run && !error && <Loading />}
+    {error && <button type="button" className="button secondary" onClick={() => setRefresh(previous => previous + 1)}><RotateCcw size={16} /> Yeniden bağlan</button>}
+    {run && runState && <>
+      <PageTitle title={run.taskTitle || flow?.name || `Çalıştırma ${run.id.slice(0, 8)}`}
+        detail={`${run.taskTitle && flow ? `${flow.name} · ` : ''}v${run.version} · ${displayDate(run.createdAt)}`} action={<div className="button-row">
+        {canAct && (active.has(run.status) ? <button type="button" className="button secondary" disabled={action.busy} onClick={() => setCancelDialog(true)}><Square size={15} /> İptal et</button>
+          : !gitFailure && canRestart && <button type="button" className="button secondary" disabled={action.busy} onClick={() => void action.act(restart)}><RotateCcw size={16} /> {correctionRecovery ? 'Baştan çalıştır' : 'Yeniden çalıştır'}</button>)}
+      </div>} />
+      <section className="run-summary" aria-label={delivery ? 'Görev durumu ve teslimat' : 'Görev durumu'}>
+        <div className="run-summary-progress">
+          <div role="status" aria-atomic="true" className="run-summary-status">
+            <h2 className={`run-state-title run-state-${runState}`}><CircleDot size={19} aria-hidden="true" />{statuses[runState]}</h2>
+            {repairing && (runState !== 'repairing' || repairRound) && <p className="run-repair-note">
+              {runState !== 'repairing' && 'Düzeltiliyor'}{runState !== 'repairing' && repairRound ? ' · ' : ''}{repairRound && `Düzeltme turu ${repairRound}`}
+            </p>}
+            {awaitingCorrection && <p className="run-repair-note">Mevcut kod ve kanıtlar saklandı.</p>}
+            {correctionPaused && !awaitingCorrection && <p className="run-repair-note">Yeni bir düzeltme turu başlatılamıyor.</p>}
+            {correctionExhausted && <p className="run-repair-note">{hardCorrectionLimitReached ? 'Toplam düzeltme sınırına ulaşıldı (10 tur).' : manualCorrectionFailed ? 'Elle başlatılan düzeltme turu başarısız oldu.' :
+              `Otomatik düzeltme sınırına ulaşıldı (${correctionRoundLimit} tur).`}</p>}
+            {focus && !canRecover && <p className="run-summary-step">{focus.label || focus.id}</p>}
+            {!focus && repairOwner && <p className="run-summary-step">Düzeltme kaydı · {repairOwner.label || repairOwner.id}</p>}
+            {completed && <p className="run-summary-step">Tamamlanan adım · {completed.label || completed.id}</p>}
+          </div>
+          {next && <p className="run-summary-next">{next}</p>}
+          {canRecover && <CorrectionActions key={`${runId}/${canRecover.ownerId}/${canRecover.historyLength}`} recovery={canRecover}
+            failedType={failedRepairType} failedLabel={failedRepairNode?.label} failureMessage={failedRepairMessage}
+            awaitingCorrection={awaitingCorrection} correctionRoundLimit={correctionRoundLimit} connections={correctionConnections} busy={action.busy}
+            onRecover={(mode, id) => void action.act(() => recoverCorrection(canRecover, mode, id))} />}
+          {summaryRetry && retryNode && <button type="button" className="button secondary" disabled={action.busy}
+            onClick={() => void action.act(() => retryStep(retryNode.id))}>{summaryRetry}</button>}
+        </div>
+        {delivery && <div className="run-summary-delivery">
+          <h2>Teslimat</h2>
+          <p role="status" aria-atomic="true">{delivery.title}</p>
+          {delivery.href && <a href={delivery.href} target="_blank" rel="noreferrer" className="text-button">
+            Çekme isteğini aç · #{delivery.href.split('/').at(-1)} <ExternalLink size={15} aria-hidden="true" />
+          </a>}
+          {delivery.evidence && <a href={delivery.evidence} className="text-button">Kod farkı kanıtını aç</a>}
+        </div>}
+      </section>
+      <Feedback error={action.error || (run.status !== 'failed' && run.status !== 'interrupted' ? correctionFormatError(undefined, run.error) ?? run.error : undefined)} />
+      {(!canRecover && !correctionPaused || gitFailure) && <RunFailure run={run} graph={graph} gitFailure={gitFailure} project={project} user={user}
+        onSourceSettings={onSourceSettings} onGitHubSettings={onGitHubSettings} onConnections={onConnections}
+        onWorkflow={flow ? nodeId => onWorkflow(flow.id, nodeId) : undefined}
+        onFreshRun={flow?.publishedVersion && !usesGitHubIssueTask(flow.graph.nodes) ? () => onFreshRun(flow) : undefined}
+        onRetrySame={canAct && canRestart ? () => void action.act(restart) : undefined} busy={action.busy} />}
+      {run.status === 'waiting_approval' && <section className="panel pending-panel"><h2>Onay gerekiyor</h2>
+        {textValue(pending?.config.prompt) && <p>{textValue(pending?.config.prompt)}</p>}
+        {correctionCycle && <p className="wrap-anywhere">Düzeltme turu {correctionCycle} · Git sürümü <code>{textValue(gate?.snapshot)}</code></p>}
+        {canAct && <ApprovalControls note={approvalNote} onNote={setApprovalNote} onDecide={approve}
+          disabled={action.busy || !run.pendingNodeId || Boolean(correctionCycle && !gateToken)} />}
+      </section>}
+      {run.status === 'waiting_connection' && pinnedGrantProblem && <section className="panel pending-panel">
+        <h2>Depo izni gerekiyor</h2>
+        <p>{missingGrantMessage(gate?.purpose)}</p>
+        {canAct && <div className="button-row">
+          <button type="button" className="button primary" disabled={action.busy} onClick={() => void action.act(() => update('resume', {}))}>İzni yeniden denetle</button>
+          {flow && project.role === 'owner' && user.isAdmin && <button type="button" className="button secondary" onClick={() => onWorkflow(flow.id)}>Akışı düzenle</button>}
+        </div>}
+      </section>}
+      {run.status === 'waiting_connection' && !pinnedGrantProblem && <section className="panel pending-panel"><h2>Bağlantı gerekiyor</h2>
+        {canAct && <div className="stack-compact"><BindingFields graph={pending ? { nodes: [pending], edges: [] } : emptyGraph}
+          source={run.source ?? workflowRepository(graph.nodes) ?? project.source}
+          connections={connections.filter(item => item.scope === 'project' || run.requestedBy === user.id)} bindings={currentBindings}
+          onChange={next => setOverrides(changedBindings(run.connectionIds, next))} requiredAliases={missingAliases} /><div className="button-row"><button type="button" className="button primary" disabled={action.busy || missingAliases?.some(alias => !currentBindings[alias])} onClick={() => void action.act(() => update('resume', { connectionIds: overrides }))}>Çalıştırmayı sürdür</button><button type="button" className="button secondary" onClick={() => setAddConnection(true)}>Bağlantı ekle</button></div></div>}
+      </section>}
+      <div className="run-layout"><section className="timeline" id="run-evidence"><h2>Adımlar ve kanıtlar</h2>
+        {graph.nodes.map(node => <RunStep key={node.id} id={node.id} node={node} step={steps[node.id]} runStatus={run.status} source={run.source}
+          pending={run.pendingNodeId === node.id ? run.status : undefined} operations={run.operations?.filter(operation => operation.nodeId === node.id)}
+          repairing={repair?.historicalFailures.has(node.id)} retryLabel={node.id === retryNode?.id ? undefined : retryLabel(node)}
+          correctionRoundLimit={correctionRoundLimit} manualCorrectionFailed={manualCorrectionFailed} hardCorrectionLimitReached={hardCorrectionLimitReached}
+          awaitingCorrection={awaitingCorrection} retryBusy={action.busy} onRetry={() => void action.act(() => retryStep(node.id))}
+          onChildRun={node.type === 'subflow' ? onRun : undefined} />)}
+        {Object.entries(steps).filter(([id]) => !nodeIds.has(id)).map(([id, step]) => <RunStep key={id} id={id} step={step}
+          runStatus={run.status} source={run.source} correctionRoundLimit={correctionRoundLimit}
+          manualCorrectionFailed={manualCorrectionFailed} hardCorrectionLimitReached={hardCorrectionLimitReached} awaitingCorrection={awaitingCorrection} repairing={repair?.historicalFailures.has(id)} />)}
+        {!graph.nodes.length && !Object.keys(steps).length && <p className="muted">Adım kayıtları henüz oluşmadı.</p>}
+      </section><aside className="run-context panel"><h2>Çalıştırma bilgileri</h2><dl className="metadata">
+        <div><dt>Kimlik</dt><dd className="wrap-anywhere">{run.id}</dd></div><div><dt>Son güncelleme</dt><dd>{displayDate(run.updatedAt)}</dd></div><div><dt>Tetikleyici</dt><dd>{providerNames[run.trigger?.provider ?? ''] ?? 'Panel'}</dd></div>
+        {run.trigger?.eventId && <div><dt>Olay kimliği</dt><dd className="wrap-anywhere">{run.trigger.eventId}</dd></div>}
+        {run.trigger?.taskIdentity && <div><dt>Görev kimliği</dt><dd className="wrap-anywhere">{run.trigger.taskIdentity.taskId}</dd></div>}
+        {run.parentRunId && <div><dt>Önceki çalıştırma</dt><dd><button type="button" className="text-button" onClick={() => onRun(run.parentRunId!)}>{run.parentRunId.slice(0, 8)}</button></dd></div>}
+      </dl><details><summary>Görev girdisi</summary><pre>{formatOutput(run.input)}</pre></details></aside></div>
+    </>}
+    {addConnection && <ConnectionDialog project={project} onClose={() => setAddConnection(false)} onAdded={() => { setAddConnection(false); onConnection() }} />}
+    {cancelDialog && <Modal title="Çalıştırmayı iptal et" onClose={() => setCancelDialog(false)}><p>Akışın ilerlemesi durur. Daha önce tamamlanmış adımlar geçmişte kalır.</p><Feedback error={action.error} /><button type="button" className="button danger" disabled={action.busy} onClick={() => void action.act(async () => { await update('cancel'); setCancelDialog(false) })}>Çalıştırmayı iptal et</button></Modal>}
+  </div>
+}
+
+function CorrectionActions({ recovery, failedType, failedLabel, failureMessage, awaitingCorrection, correctionRoundLimit, connections, busy, onRecover }: {
+  recovery: CorrectionRecovery
+  failedType?: GraphNode['type']
+  failedLabel?: string
+  failureMessage?: string
+  awaitingCorrection: boolean
+  correctionRoundLimit: number
+  connections: Connection[]
+  busy: boolean
+  onRecover: (mode: CorrectionAction, connectionId?: string) => void
+}) {
+  const [connectionId, setConnectionId] = useState('')
+  const selected = connections.find(connection => connection.id === connectionId)?.id
+  const canSwitchForRetry = recovery.canRetryStep && failedType === 'coder'
+  const failedRole = failedType && nodeCatalog[failedType].title
+  const remainingAutomatic = recovery.canContinueAutomatically && recovery.nextRound !== undefined
+    ? Math.max(0, correctionRoundLimit - recovery.nextRound + 1) : 0
+
+  return <div className="correction-actions">
+    {failedRole && <p className="run-summary-next">{awaitingCorrection ? 'Düzeltme gereken adım' : 'Başarısız adım'} · <strong>{failedRole}{failedLabel && failedLabel !== failedRole ? ` · ${failedLabel}` : ''}</strong></p>}
+    {failureMessage && <p className="run-summary-next">{failureMessage}</p>}
+    {recovery.canContinue && <p className="run-summary-next">Düzeltmeye devam et seçeneği saklanan kodla {recovery.nextRound === 1 ? 'ilk düzeltme turunu' : 'tek bir yeni turu'} başlatır. Kodlayıcı çalışır. Testler geçerse inceleyici sonucu değerlendirir.</p>}
+    {remainingAutomatic > 0 && <p className="run-summary-next">Otomatik devam ederseniz yayımlanmış sınır ({correctionRoundLimit} tur) içinde en fazla {remainingAutomatic} düzeltme turu daha çalışır.</p>}
+    {recovery.canRetryStep && <p className="run-summary-next">Başarısız adım aynı turda yeniden çağrılır. Adım başarılı olursa akış ilerler.</p>}
+    {connections.length > 0 && (recovery.canContinue || canSwitchForRetry) && <label>Kodlayıcı bağlantısı (isteğe bağlı)
+      <select value={selected ?? ''} disabled={busy} onChange={event => setConnectionId(event.target.value)}>
+        <option value="">Mevcut kodlayıcıyı kullan</option>
+        {connections.map(connection => <option key={connection.id} value={connection.id}>{connection.name} · {providerNames[connection.provider]} · {connection.scope === 'project' ? 'Proje' : 'Kişisel'}</option>)}
+      </select>
+      {recovery.canRetryStep && !canSwitchForRetry && <span className="muted text-sm">Bu seçim yeni düzeltme turunun kodlayıcısına uygulanır.</span>}
+    </label>}
+    <div className="button-row">
+      {recovery.canContinue && <button type="button" className="button primary" disabled={busy}
+        onClick={() => onRecover('continue-correction', selected)}>Düzeltmeye devam et</button>}
+      {remainingAutomatic > 0 && <button type="button" className="button secondary" disabled={busy}
+        onClick={() => onRecover('continue-correction-automatic', selected)}>Otomatik devam et</button>}
+      {recovery.canRetryStep && <button type="button" className={`button ${recovery.canContinue ? 'secondary' : 'primary'}`} disabled={busy}
+        onClick={() => onRecover('retry-correction-step', canSwitchForRetry ? selected : undefined)}>Başarısız adımı yeniden dene</button>}
+    </div>
+    <p className="run-summary-next">Ek çağrılar sağlayıcı kullanımını artırabilir. Teslimat için testlerin ve incelemenin başarılı olması gerekir.</p>
+    <a className="text-button" href={`#run-step-${encodeURIComponent(recovery.ownerId)}`}>Düzeltme geçmişini incele</a>
+  </div>
+}
+
+function ApprovalControls({ note, onNote, onDecide, disabled }: {
+  note: string; onNote: (value: string) => void; onDecide: (approved: boolean) => void; disabled: boolean
+}) {
+  return <div className="stack-compact">
+    <label>Karar notu (isteğe bağlı)<textarea rows={2} value={note} onChange={event => onNote(event.target.value)} /></label>
+    <div className="button-row">
+      <button type="button" className="button primary" disabled={disabled} onClick={() => onDecide(true)}><Check size={17} /> Onayla</button>
+      <button type="button" className="button secondary" disabled={disabled} onClick={() => onDecide(false)}><X size={17} /> Reddet</button>
+    </div>
+  </div>
+}
+
+function formatOutput(value: unknown) { return typeof value === 'string' ? value : JSON.stringify(value, null, 2) ?? '—' }
+
+function RunStep({ id, node, step, runStatus, pending, source, repairing, operations, correctionRoundLimit, manualCorrectionFailed, hardCorrectionLimitReached, awaitingCorrection, retryLabel, retryBusy, onRetry, onChildRun }: {
+  id: string
+  node?: GraphNode
+  step?: Step
+  runStatus: RunStatus
+  pending?: string
+  awaitingCorrection: boolean
+  source?: Source
+  repairing?: boolean
+  operations?: Operation[]
+  correctionRoundLimit: number
+  manualCorrectionFailed: boolean
+  hardCorrectionLimitReached: boolean
+  retryLabel?: string
+  retryBusy?: boolean
+  onRetry?: () => void
+  onChildRun?: (id: string) => void
+}) {
+  const catalog = node ? nodeCatalog[node.type] : undefined
+  const childRunId = onChildRun && textValue(outputRecord(step?.output)?.runId)
+  const state = step?.repairState === 'awaiting_confirmation' && !awaitingCorrection ? 'stopped' : step?.repairState
+  const status = state === 'awaiting_confirmation' ? 'awaiting_confirmation' : pending || (repairing && (!step || step.status === 'failed' || step.status === 'pending') ? 'repairing' : step?.status) || 'pending'
+  return <article className="timeline-step" id={`run-step-${id}`}>
+    <span className={`node-icon ${catalog?.tone ?? 'blue'}`}>{catalog ? <catalog.icon size={17} aria-hidden="true" /> : <CircleDot size={16} aria-hidden="true" />}</span>
+    <div className="step-content"><header><h3>{node?.label || id}</h3><Status status={status} /></header>
+      {(step?.actor || step?.actedAt) && <p className="muted">{[step.actor, step.actedAt ? displayDate(step.actedAt) : undefined].filter(Boolean).join(' · ')}</p>}
+      {step?.repairHistory?.length
+        ? <RepairHistory entries={step.repairHistory} state={state} mode={step.repairMode} kind={step.repairKind} runStatus={runStatus}
+          correctionRoundLimit={correctionRoundLimit} manualCorrectionFailed={manualCorrectionFailed} hardCorrectionLimitReached={hardCorrectionLimitReached} source={source} />
+        : step?.output !== undefined && step.output !== null && <Evidence output={step.output} delivery={node?.type === 'deliver'} source={source} />}
+      {childRunId && <button type="button" className="text-button" onClick={() => onChildRun?.(childRunId)}>Alt çalıştırmayı aç</button>}
+      {!!operations?.length && <details><summary>Sağlayıcı işlem geçmişi</summary><ol className="stack-compact mt-2">
+        {operations.map(operation => <li key={operation.operationId}>
+          <strong>Deneme {operation.attempt} · {operationStates[operation.state] ?? operation.state}</strong>
+          <p className="muted wrap-anywhere">{operation.operationId} · {displayDate(operation.updatedAt)}</p>
+          {operation.output !== undefined && operation.output !== null && <Evidence output={operation.output} source={source} />}
+        </li>)}
+      </ol></details>}
+      {retryLabel && <button type="button" className="button secondary" disabled={retryBusy} onClick={onRetry}>{retryLabel}</button>}
+    </div>
+  </article>
+}
+
+function repairMessage(state: Step['repairState'], runStatus: RunStatus, kind: Step['repairKind'], mode: Step['repairMode'], limit: number, manualCorrectionFailed: boolean, hardCorrectionLimitReached: boolean) {
+  if (kind === 'merge-conflict' || kind === 'staging') {
+    const merge = kind === 'merge-conflict'
+    if (state === 'approved') return 'Düzeltilen sürüm test ve incelemeden geçti.'
+    if (state === 'active' && active.has(runStatus)) return runStatus === 'waiting_connection'
+      ? 'Düzeltme turu bağlantı bekliyor.' : `${merge ? 'Birleştirme' : 'Ortam doğrulama'} düzeltmesi sürüyor. En fazla iki ek tur çalıştırılır.`
+    if (state === 'exhausted') return 'Bu çalıştırmanın iki düzeltme hakkı kullanıldı.'
+    return `${merge ? 'Birleştirme' : 'Ortam doğrulama'} düzeltmesi durdu. Adım kanıtlarını inceleyin.`
+  }
+  if (state === 'awaiting_confirmation') return 'Yeni bir düzeltme turu için kararınız bekleniyor.'
+  if (state === 'exhausted' && hardCorrectionLimitReached) return 'Bu çalıştırmanın toplam düzeltme sınırına ulaşıldı (10 tur).'
+  if (state === 'exhausted') return manualCorrectionFailed ? 'Elle başlatılan düzeltme turu başarısız oldu.' :
+    `Bu çalıştırmanın otomatik düzeltme sınırına ulaşıldı (${limit} tur).`
+  if (state === 'approved') return 'İnceleyici son sürümü onayladı.'
+  if (state === 'active' && active.has(runStatus)) {
+    if (runStatus === 'waiting_connection') return 'Düzeltme turu bağlantı bekliyor.'
+    return mode === 'manual' ? 'Manuel olarak başlatılan düzeltme turu sürüyor.' : `Düzeltme sürüyor. Otomatik düzeltme sınırı ${limit} tur.`
+  }
+  return 'Düzeltme turu durdu.'
+}
+
+function RepairHistory({ entries, state, kind, mode, runStatus, correctionRoundLimit, manualCorrectionFailed, hardCorrectionLimitReached, source }: {
+  entries: RepairEntry[]
+  state?: Step['repairState']
+  mode?: Step['repairMode']
+  kind?: Step['repairKind']
+  runStatus: RunStatus
+  correctionRoundLimit: number
+  manualCorrectionFailed: boolean
+  hardCorrectionLimitReached: boolean
+  source?: Source
+}) {
+  const rounds = new Map<number, RepairEntry[]>()
+  for (const entry of entries) {
+    const round = rounds.get(entry.round)
+    if (round) round.push(entry)
+    else rounds.set(entry.round, [entry])
+  }
+  return <section className="repair-history" aria-label={kind === 'merge-conflict' ? 'Birleştirme düzeltmesi geçmişi' : kind === 'staging' ? 'Ortam doğrulama düzeltmesi geçmişi' : mode === 'manual' ? 'Düzeltme geçmişi' : 'Otomatik düzeltme geçmişi'}>
+    <p className="repair-status" role="status" aria-atomic="true">{repairMessage(state, runStatus, kind, mode, correctionRoundLimit, manualCorrectionFailed, hardCorrectionLimitReached)}</p>
+    {[...rounds].map(([round, results]) => <section className="repair-round" key={round}>
+      <h4>{round > 0 ? `Düzeltme turu ${round}` : kind === 'merge-conflict' ? 'İlk teslimat' : kind === 'staging' ? 'İlk ortam doğrulaması' : results.some(result => result.type === 'reviewer') ? 'İlk uygulama ve inceleme' : 'İlk uygulama ve test'}</h4>
+      <ol>
+        {results.map(({ nodeId, type, status, output }, index) => <li className="repair-result" key={`${nodeId}-${index}`}>
+          <header><h5>{nodeCatalog[type].title}</h5><Status status={status} /></header>
+          {output !== undefined && output !== null ? <Evidence output={output} delivery={type === 'deliver'} source={source} /> : null}
+        </li>)}
+      </ol>
+    </section>)}
+  </section>
+}
+
+function Evidence({ output, delivery, source }: { output: unknown; delivery?: boolean; source?: Source }) {
+  const record = outputRecord(output)
+  const artifacts = Array.isArray(record?.artifacts) ? record.artifacts as Artifact[] : []
+  const summary = correctionFormatError(record?.errorCode, record?.summary) ?? textValue(record?.summary)
+  const findings = Array.isArray(record?.findings) ? record.findings.filter((item): item is string => typeof item === 'string' && Boolean(item.trim())) : []
+  const snapshot = textValue(record?.snapshot)
+  const deployed = textValue(record?.mergeSnapshot) || textValue(record?.revision)
+  const url = URL.canParse(textValue(record?.url)) ? new URL(textValue(record?.url)) : undefined
+  const providerLink = !delivery && url?.protocol === 'https:' && !url.username && !url.password ? url.href : undefined
+  const review = record?.verdict === 'request_changes' ? 'Değişiklik istendi' : record?.verdict === 'approve' ? 'Onay kararı' : undefined
+  const mergeState = record?.mergeState === 'merged' ? 'Birleştirildi'
+    : record?.mergeState === 'pending' ? 'Sağlayıcı denetimleri bekleniyor'
+    : record?.mergeState === 'blocked' ? 'Birleştirme engellendi' : undefined
+  const pullRequest = delivery ? deliveryPullRequest(output, source) : undefined
+  return <div className="evidence">
+    {review ? <strong className="review-verdict">{review}</strong> : null}
+    {mergeState && <strong className="review-verdict">{mergeState}</strong>}
+    {pullRequest && <a href={pullRequest} target="_blank" rel="noreferrer" className="text-button">Çekme isteğini aç <ExternalLink size={15} aria-hidden="true" /></a>}
+    {providerLink && providerLink !== pullRequest && <a href={providerLink} target="_blank" rel="noreferrer" className="text-button">Sağlayıcıda aç <ExternalLink size={15} aria-hidden="true" /></a>}
+    {summary ? <p className="wrap-anywhere">{summary}</p> : null}
+    {snapshot ? <p className="wrap-anywhere">Git sürümü <code>{snapshot}</code></p> : null}
+    {deployed && deployed !== snapshot && <p className="wrap-anywhere">Doğrulanan sürüm <code>{deployed}</code></p>}
+    {findings.length > 0 ? <ul className="review-findings" aria-label="İnceleyici bulguları">
+      {[...new Set(findings)].map(finding => <li key={finding}>{finding}</li>)}
+    </ul> : null}
+    {Array.isArray(record?.checks) ? <><HttpChecks checks={record.checks} /><ExternalChecks checks={record.checks} /></> : null}
+    {record?.errorCode === 'invalid_verification' ? <p>Proje testleri çalıştırılamadı. Kodlayıcının hazırladığı test tanımını ve dosyalarını kontrol edin.</p> : null}
+    {Array.isArray(record?.verification) ? <ProjectVerification checks={record.verification} /> : null}
+    {artifacts.filter(artifact => artifact && (!pullRequest || artifact.type !== 'link' || artifact.content !== pullRequest))
+      .map((artifact, index) => <ArtifactView key={`${artifact.name}-${index}`} artifact={artifact} delivery={delivery} source={source} />)}
+    <details><summary>Ham adım çıktısı</summary><pre>{formatOutput(safeRunEvidence(output))}</pre></details>
+  </div>
+}
+
+function ExternalChecks({ checks }: { checks: unknown[] }) {
+  const evidence = checks.flatMap(item => {
+    const check = outputRecord(item)
+    return typeof check?.id === 'string' ? [{ id: check.id, path: textValue(check.path), status: check.status,
+      passed: check.passed, summary: textValue(check.summary) }] : []
+  })
+  return evidence.length > 0 && <ul className="stack-compact" aria-label="Ortam doğrulama kontrolleri">
+    {evidence.map(check => <li key={check.id}>
+      <strong>{check.id}</strong> {check.path && <code>{check.path}</code>}
+      {typeof check.status === 'number' && <> · HTTP {check.status}</>}
+      {typeof check.passed === 'boolean' && <> · {check.passed ? 'Başarılı' : 'Başarısız'}</>}
+      {check.summary && <p>{check.summary}</p>}
+    </li>)}
+  </ul>
+}
+
+function ProjectVerification({ checks }: { checks: unknown[] }) {
+  const results = checks.flatMap(value => {
+    const check = outputRecord(value)
+    const id = textValue(check?.id)
+    const criterion = textValue(check?.criterion)
+    const path = textValue(check?.path)
+    if (!id || !criterion || !path || typeof check?.exitCode !== 'number' || typeof check.passed !== 'boolean') return []
+    return [{ id, criterion, path, exitCode: check.exitCode, passed: check.passed, detail: textValue(check.detail) }]
+  })
+  if (!results.length) return null
+
+  return <section className="grid gap-2" aria-label="Kabul testi sonuçları">
+    <strong className="text-sm">Kabul testi sonuçları</strong>
+    <ul className="grid gap-2">
+      {results.map(({ id, criterion, path, exitCode, passed, detail }) => <li key={id} className="grid min-w-0 gap-1 rounded-md bg-secondary px-2.5 py-2 text-sm">
+        <header><strong className="wrap-anywhere">{criterion}</strong><Status status={passed ? 'succeeded' : 'failed'} /></header>
+        <p className="muted wrap-anywhere"><code>{path}</code> · Çıkış kodu {exitCode}</p>
+        {detail ? <details><summary>Test çıktısı</summary><pre>{detail}</pre></details> : null}
+      </li>)}
+    </ul>
+  </section>
+}
+
+function HttpChecks({ checks }: { checks: unknown[] }) {
+  const requests = new Map<string, number>()
+  const observations = checks.flatMap(value => {
+    const check = outputRecord(value)
+    const method = textValue(check?.method)
+    const path = textValue(check?.path)
+    if (!method || !path || typeof check?.status !== 'number') return []
+    const request = `${method} ${path}`
+    const occurrence = (requests.get(request) ?? 0) + 1
+    requests.set(request, occurrence)
+    const allow = Array.isArray(check.allow) ? check.allow.filter(value => typeof value === 'string').join(', ') : ''
+    return [{ id: `${request}-${occurrence}`, request, status: check.status, contentType: textValue(check.contentType), allow }]
+  })
+  if (!observations.length) return null
+  return <ul className="http-checks" aria-label="HTTP doğrulama sonuçları">
+    {observations.map(({ id, request, status, contentType, allow }) => (
+      <li key={id}>
+        <code>{request}</code>
+        <span>HTTP {status}{contentType ? ` · ${contentType}` : ''}</span>
+        {allow ? <span>Allow <code>{allow}</code></span> : null}
+      </li>
+    ))}
+  </ul>
+}
+
+function ArtifactView({ artifact, delivery, source }: { artifact: Artifact; delivery?: boolean; source?: Source }) {
+  const name = artifact.name || 'Kanıt'
+  const content = formatOutput(artifact.content)
+  const pullRequest = delivery || name === 'pull-request' || name === 'superseded-pull-request'
+  const url = artifact.type === 'link' && URL.canParse(content) ? new URL(content) : undefined
+  const link = pullRequest ? source && artifact.type === 'link' && directPullRequest(content, source)
+    : url?.protocol === 'https:' && !url.username && !url.password ? url.href : undefined
+  return <details className="artifact"><summary>{name}</summary><div className="artifact-content">
+    {link && <a href={link} target="_blank" rel="noreferrer" className="text-button">
+      {pullRequest ? 'Çekme isteğini aç' : 'Sağlayıcıda aç'} <ExternalLink size={15} aria-hidden="true" />
+    </a>}
+    <pre>{content}</pre>
+    <button type="button" className="text-button" onClick={() => {
+      const url = URL.createObjectURL(new Blob([content], { type: 'text/plain;charset=utf-8' }))
+      const anchor = document.createElement('a')
+      anchor.href = url
+      anchor.download = name.replaceAll(/[\\/]/g, '-')
+      anchor.click()
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+    }}><ArrowDownToLine size={15} /> İndir</button>
+  </div></details>
+}

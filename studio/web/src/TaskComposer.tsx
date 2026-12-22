@@ -1,0 +1,73 @@
+import { useState } from 'react'
+import type { FormEventHandler, ReactNode } from 'react'
+import { ArrowRight, Bot, GitBranch, PackageCheck } from 'lucide-react'
+import { Button } from '@/components/ui/button'
+import type { Flow, Graph } from './api'
+import { Input } from '@/components/ui/input'
+import { Feedback } from './ui'
+
+export function isManualTask(graph: Graph) {
+  const types = ['trigger', 'coder', 'test', 'reviewer', 'deliver']
+  const steps = types.map(type => graph.nodes.find(node => node.type === type))
+  const [trigger, , , , delivery] = steps
+  return graph.nodes.length === steps.length && graph.edges.length === steps.length - 1 &&
+    Boolean(trigger && !trigger.config.githubIssueTask && delivery &&
+      ['draft-pr', 'diff'].includes(String(delivery.config.mode))) &&
+    steps.every((step, index) => step && (index === 0 || graph.edges.some(edge =>
+      edge.source === steps[index - 1]?.id && edge.target === step.id && !edge.when)))
+}
+
+export function TaskComposer({ title, description, onTaskChange, onSubmit, busy, disabled, action, detail, error,
+  repository, branch, agent, delivery, children, savedFlows, selectedId, onSelectFlow, draftName, onConnections, onReset, onRetry }: {
+  title: string; description: string; onTaskChange: (change: { title?: string; description?: string }) => void
+  onSubmit: FormEventHandler<HTMLFormElement>; busy: boolean; disabled: boolean; action: string; detail: string; error?: string
+  repository: string; branch?: string; agent: string; delivery: string; children?: ReactNode
+  savedFlows: Flow[]; selectedId: string; onSelectFlow: (id: string) => void; draftName?: string
+  onConnections?: () => void; onReset?: () => void; onRetry?: () => void
+}) {
+  const [settingsOpen, setSettingsOpen] = useState(false)
+  return <section className="task-composer" aria-labelledby="task-composer-title">
+    <h2 id="task-composer-title">Ne yapılmasını istiyorsunuz?</h2>
+    <form className="task-composer-form" aria-busy={busy} onSubmit={onSubmit}>
+      <div className="task-composer-inputs">
+        <label>Görev başlığı<Input required maxLength={120} placeholder="Sepet toplamını düzelt"
+          disabled={busy} value={title} onChange={event => onTaskChange({ title: event.target.value })} /></label>
+        <label>Görev açıklaması ve kabul ölçütleri<textarea required rows={3}
+          placeholder="Beklenen davranışı ve tamamlandığını nasıl doğrulayacağımızı yazın."
+          disabled={busy} value={description} onChange={event => onTaskChange({ description: event.target.value })} /></label>
+      </div>
+      <div className="task-composer-options">
+        <dl className="task-composer-summary" aria-label="Görev ayarları özeti">
+          <div><GitBranch aria-hidden="true" /><dt>Depo</dt><dd>{repository}{branch &&
+            <small><span className="sr-only"> Dal </span><span>{branch}</span></small>}</dd></div>
+          <div><Bot aria-hidden="true" /><dt>Ajan</dt><dd>{agent}
+            {onConnections && <small><button type="button" className="text-button" onClick={onConnections}>Bağlantıları aç</button></small>}
+          </dd></div>
+          <div><PackageCheck aria-hidden="true" /><dt>Teslimat</dt><dd>{delivery}</dd></div>
+        </dl>
+        {draftName ? <div className="task-draft-name">
+          <p className="muted">Görev akışı <strong>{draftName}</strong></p>
+          {onReset && <Button type="button" variant="ghost" size="sm" disabled={busy} onClick={onReset}>Başka görev hazırla</Button>}
+        </div> :
+          <details className="task-composer-settings" open={settingsOpen} onToggle={event => setSettingsOpen(event.currentTarget.open)}>
+            <summary>Ayarları değiştir</summary>
+            {settingsOpen && <div className="task-composer-fields">
+              {(savedFlows.length > 0 || selectedId) && <label>Görev akışı<select value={selectedId} disabled={busy}
+                onChange={event => onSelectFlow(event.target.value)}>
+                <option value="">Yeni görev akışı</option>
+                {selectedId && !savedFlows.some(flow => flow.id === selectedId) &&
+                  <option value={selectedId} disabled>Seçilen akış kullanılamıyor</option>}
+                {savedFlows.map(flow => <option value={flow.id} key={flow.id}>{flow.name} · v{flow.publishedVersion}</option>)}
+              </select></label>}
+              {children}
+            </div>}
+          </details>}
+      </div>
+      <div className="task-composer-footer">
+        <Feedback error={error} onRetry={onRetry} />
+        <p aria-live="polite" className="muted">{detail}</p>
+        <Button type="submit" size="lg" disabled={busy || disabled}>{action}<ArrowRight aria-hidden="true" /></Button>
+      </div>
+    </form>
+  </section>
+}

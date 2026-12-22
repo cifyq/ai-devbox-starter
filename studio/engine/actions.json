@@ -1,0 +1,54 @@
+{
+  "version": 1,
+  "actions": [
+    {
+      "id": "task.update", "version": 1, "label": "Görevi güncelle", "description": "Kayıtlı görev sistemindeki işin durumunu günceller.", "resourceKinds": ["task"],
+      "inputs": [
+        {"name":"taskId","label":"Görev kimliği","type":"string","required":true,"maxLength":200},
+        {"name":"status","label":"Durum","type":"string","required":true,"maxLength":120}
+      ],
+      "outputs": [{"name":"summary","label":"Özet","type":"string","required":true},{"name":"url","label":"Görev bağlantısı","type":"string","required":false},{"name":"taskId","label":"Görev kimliği","type":"string","required":false},{"name":"status","label":"Durum","type":"string","required":false}]
+    },
+    {
+      "id": "task.comment", "version": 1, "label": "Göreve sonuç ekle", "description": "Kayıtlı işin içine çalıştırma kanıtı ve test sonucu ekler.", "resourceKinds": ["task"],
+      "inputs": [
+        {"name":"taskId","label":"Görev kimliği","type":"string","required":true,"maxLength":200},
+        {"name":"text","label":"Açıklama","type":"string","required":false,"maxLength":4000},
+        {"name":"revision","label":"Git sürümü","type":"string","required":false,"maxLength":64},
+        {"name":"testSummary","label":"Test sonucu","type":"string","required":false,"maxLength":1200},
+        {"name":"pullRequestUrl","label":"Pull request bağlantısı","type":"string","required":false,"maxLength":600}
+      ],
+      "outputs": [{"name":"summary","label":"Özet","type":"string","required":true},{"name":"url","label":"Görev bağlantısı","type":"string","required":false},{"name":"taskId","label":"Görev kimliği","type":"string","required":false},{"name":"commentId","label":"Yorum kimliği","type":"string","required":false}]
+    },
+    {
+      "id": "pipeline.run", "version": 1, "label": "Pipeline çalıştır", "description": "Kayıtlı CI/CD pipeline’ını belirli bir Git sürümü için izler.", "resourceKinds": ["pipeline"],
+      "inputs": [{"name":"revision","label":"Git sürümü","type":"string","required":true,"maxLength":64},{"name":"ref","label":"Git dalı","type":"string","required":false,"maxLength":256}],
+      "outputs": [{"name":"summary","label":"Özet","type":"string","required":true},{"name":"url","label":"Pipeline bağlantısı","type":"string","required":false},{"name":"runId","label":"Çalıştırma kimliği","type":"number","required":false},{"name":"revision","label":"Git sürümü","type":"string","required":false},{"name":"conclusion","label":"Sonuç","type":"string","required":false}]
+    },
+    {
+      "id": "pipeline.propose", "version": 1, "label": "Dağıtım değişikliği öner", "description": "Dağıtım yapılandırması için incelemeye açık bir değişiklik önerir.", "resourceKinds": ["deployment"],
+      "inputs": [{"name":"baseRevision","label":"Temel Git sürümü","type":"string","required":true,"maxLength":64}],
+      "outputs": [{"name":"summary","label":"Özet","type":"string","required":true},{"name":"url","label":"Öneri bağlantısı","type":"string","required":false},{"name":"pullRequestUrl","label":"Pull request bağlantısı","type":"string","required":false}]
+    },
+    {
+      "id": "staging.verify", "version": 1, "label": "Staging’i doğrula", "description": "Kayıtlı staging hedefinin sağlık ve sürüm kanıtını toplar.", "resourceKinds": ["staging"],
+      "inputs": [
+        {"name":"revision","label":"Beklenen sürüm","type":"string","required":true,"maxLength":64},
+        {"name":"checks","label":"Göreve bağlı HTTP kontrolleri","type":"array","required":false},
+        {"name":"browserChecks","label":"Göreve bağlı tarayıcı senaryoları","type":"array","required":false}
+      ],
+      "outputs": [{"name":"summary","label":"Özet","type":"string","required":true},{"name":"url","label":"Staging bağlantısı","type":"string","required":false},{"name":"revision","label":"Doğrulanan sürüm","type":"string","required":false},{"name":"checks","label":"Kontroller","type":"array","required":false}]
+    },
+    {
+      "id": "notification.send", "version": 1, "label": "Bildirim gönder", "description": "Kayıtlı Teams veya Slack kanalına bildirim gönderir.", "resourceKinds": ["notification"],
+      "inputs": [
+        {"name":"text","label":"Mesaj","type":"string","required":true,"maxLength":4000},
+        {"name":"taskUrl","label":"Görev bağlantısı","type":"string","required":false,"maxLength":600},
+        {"name":"revision","label":"Git sürümü","type":"string","required":false,"maxLength":64},
+        {"name":"testSummary","label":"Test sonucu","type":"string","required":false,"maxLength":1200},
+        {"name":"pullRequestUrl","label":"Pull request bağlantısı","type":"string","required":false,"maxLength":600}
+      ],
+      "outputs": [{"name":"summary","label":"Özet","type":"string","required":true},{"name":"url","label":"Bildirim bağlantısı","type":"string","required":false},{"name":"messageId","label":"Mesaj kimliği","type":"string","required":false}]
+    }
+  ]
+}

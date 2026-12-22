@@ -1,0 +1,118 @@
+{
+  "version": 1,
+  "project": "/workspace/ai-devbox-starter",
+  "run_id": "20261202T000456Z-ca8a85322c54",
+  "participants": [
+    "codex",
+    "claude"
+  ],
+  "manual": [],
+  "max_calls": 6,
+  "used": 6,
+  "round": 3,
+  "status": "blocked",
+  "in_flight": "3-claude",
+  "inputs": {
+    "brief.md": "decisions/first-start-roles-current/brief.md",
+    "evidence/01-docker-compose.yml": "docker-compose.yml",
+    "evidence/02-README.md": "agent-toolkit/README.md",
+    "candidate-v1.md": "decisions/20261202T000456Z-ca8a85322c54/candidate-v1.md"
+  },
+  "probes": {
+    "codex": {
+      "available": true,
+      "version": "codex-cli 0.172.0",
+      "automatic": true,
+      "reason": ""
+    },
+    "claude": {
+      "available": true,
+      "version": "2.1.334 (Claude Code)",
+      "automatic": true,
+      "reason": ""
+    }
+  },
+  "calls": {
+    "1-codex": {
+      "packet": "packets/1-codex.txt",
+      "phase": "done",
+      "issued_ns": 1796169899248449096,
+      "diagnostics": "calls/1-codex",
+      "raw": "replies/1-codex.txt"
+    },
+    "1-claude": {
+      "packet": "packets/1-claude.txt",
+      "phase": "done",
+      "issued_ns": 1796169916912269882,
+      "diagnostics": "calls/1-claude",
+      "raw": "replies/1-claude.txt"
+    },
+    "2-codex": {
+      "packet": "packets/2-codex.txt",
+      "phase": "done",
+      "issued_ns": 1796169943987719714,
+      "diagnostics": "calls/2-codex",
+      "raw": "replies/2-codex.txt"
+    },
+    "2-claude": {
+      "packet": "packets/2-claude.txt",
+      "phase": "done",
+      "issued_ns": 1796169962360843334,
+      "diagnostics": "calls/2-claude",
+      "raw": "replies/2-claude.txt"
+    },
+    "3-codex": {
+      "packet": "packets/3-codex.txt",
+      "phase": "done",
+      "issued_ns": 1796170007478858799,
+      "diagnostics": "calls/3-codex",
+      "raw": "replies/3-codex.txt"
+    },
+    "3-claude": {
+      "packet": "packets/3-claude.txt",
+      "phase": "issued",
+      "issued_ns": 1796170015474681970,
+      "diagnostics": "calls/3-claude",
+      "raw": "replies/3-claude.txt"
+    }
+  },
+  "artifacts": {
+    "brief.md": "a4df9cca33acc0881a16898a4286059c05b1054ef4f4e9bc5f4ae539145b2f73",
+    "evidence/01-docker-compose.yml": "b15813be2776e43530984e86b3ec909e78abd38533ac0afb29d21dd4299447cf",
+    "evidence/02-README.md": "4705ec596041ac376d93421c747fd269920a3aa32930813812068b7242e0bdfd",
+    "decision.md": "c91784b3060364d92046a788d9b8eb17ee522c50866df196a228832309442ede",
+    "packets/1-codex.txt": "71bd6b24ea2b831db2f2e6738f3766eef999a348278a040ab1596dc88d6c5a46",
+    "packets/1-claude.txt": "3aeb5519e375ec780cae6f7e7ab774cab600eda92cd0771ca78945442fc95b01",
+    "replies/1-codex.txt": "30fd11b2dd94c46f18c1e5ad60ce0e13df2a39485941b647dd45e5693fa0563a",
+    "codex-round-1.md": "30fd11b2dd94c46f18c1e5ad60ce0e13df2a39485941b647dd45e5693fa0563a",
+    "replies/1-claude.txt": "aebdc688bbe252eb8815ba17cd34bc0d69a6a4354d63774cc6c7e76f2c5c5842",
+    "claude-round-1.md": "aebdc688bbe252eb8815ba17cd34bc0d69a6a4354d63774cc6c7e76f2c5c5842",
+    "packets/2-codex.txt": "dd47b18737b04c7d0655649c324230e53083f2eff73b8743005cf30c388c2b2f",
+    "packets/2-claude.txt": "e8d57f8423b7c666621538bc4d62b7deba9fa345a2a17db55740d7f80a2813f8",
+    "replies/2-codex.txt": "71a2134830be49ee643a31b26203bafeca8a8d369ed948c6eb9e7bdb0a6117cb",
+    "codex-round-2.md": "71a2134830be49ee643a31b26203bafeca8a8d369ed948c6eb9e7bdb0a6117cb",
+    "replies/2-claude.txt": "557c3ec20322c5dae4a23707c287cd6f93dadb753b75bb6441165d3f2eba496e",
+    "claude-round-2.md": "557c3ec20322c5dae4a23707c287cd6f93dadb753b75bb6441165d3f2eba496e",
+    "candidate-v1.md": "9ba9b247decf477052503a60b406bd9d67cddd706764cf8354de8d42e960e932",
+    "packets/3-codex.txt": "c52d9a5aef4fabe69e95fe14606ecd1265bb6e26e283e4ed0f9cb3a4698b942b",
+    "packets/3-claude.txt": "c00c9bb30ca226694506b19570dc973fcb9e5ea4538300efc8453ab54f66f5b2",
+    "replies/3-codex.txt": "6c792ae1d76eb48879051adbed99805beb3d1dd4afe9c0f5786eee1feed5d973",
+    "codex-vote.json": "4bcfc10bf933bc29fdff9532c63be38e6733424f5f2e37a939c011eaa901034b",
+    "replies/3-claude.txt": "e86977300078162d7d1754d20fc26af67d53c344a37ca678636215e9dc013c9f"
+  },
+  "transport_files": {
+    "calls/1-codex/stdout": "54ef1882bf151c0ae737e2c25508200b41763ef4f8e33f17e1b8469ef25d5d39",
+    "calls/1-codex/stderr": "5e37863741f1b288188d2ec6182ee32cb4e04fa68b77a1a1a24bd6d5773675a1",
+    "calls/1-claude/stdout": "25c83e3d2716878fd72ee7dc1cc9ff110c9e3f83d3b2583602a3754f7b3f2ac7",
+    "calls/1-claude/stderr": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "calls/2-codex/stdout": "545bc13f3723ee84be9cc1746b079c4cf01fd50e46dfb797f0572d7cf142ba89",
+    "calls/2-codex/stderr": "24890af4c7dc52517b8324b361ebae9316422561928f44efc330cb4601f3830c",
+    "calls/2-claude/stdout": "66478a6015b580fbc08313fc396d3a2be9a3db14be111db3f85013f4194baf46",
+    "calls/2-claude/stderr": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "calls/3-codex/stdout": "f147f1015b83d035d869019acf36b34d835455b6e7672b49e28b9ad8d25d5a05",
+    "calls/3-codex/stderr": "e64c6ad810ef37fc633b480dbdf16538b3bec5a62409659da4a90d4d83c43abe",
+    "calls/3-claude/stdout": "e979eb9fbe84ac8ed73d602e3b421da14f7496b42505e20a0014b4759689441d",
+    "calls/3-claude/stderr": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "reason": "RunError: Invalid JSON vote from claude: Expecting value: line 1 column 1 (char 0)"
+}

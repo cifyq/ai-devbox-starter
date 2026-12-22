@@ -1,0 +1,6 @@
+#!/bin/sh
+case "$1" in
+    Username*) printf '%s\n' 'x-access-token' ;;
+    Password*) printf '%s\n' "$STUDIO_GIT_PASSWORD" ;;
+    *) exit 1 ;;
+esac

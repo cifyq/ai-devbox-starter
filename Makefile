@@ -12,6 +12,7 @@ down: init
 	docker compose down
 
 build: init
+	docker compose pull --ignore-buildable
 	docker compose build --pull
 
 rebuild:

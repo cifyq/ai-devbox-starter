@@ -1,0 +1,66 @@
+{
+  "version": 1,
+  "project": "/workspace/ai-devbox-starter",
+  "run_id": "20261201T234002Z-d7a35a22061f",
+  "participants": [
+    "codex",
+    "claude"
+  ],
+  "manual": [
+    "codex"
+  ],
+  "max_calls": 6,
+  "used": 2,
+  "round": 1,
+  "status": "blocked",
+  "in_flight": null,
+  "inputs": {
+    "brief.md": "decisions/devbox-first-start-roles/brief.md",
+    "evidence/01-docker-compose.yml": "docker-compose.yml",
+    "evidence/02-README.md": "agent-toolkit/README.md"
+  },
+  "probes": {
+    "codex": {
+      "available": true,
+      "version": "codex-cli 0.172.0",
+      "automatic": false,
+      "reason": "Manual relay selected."
+    },
+    "claude": {
+      "available": true,
+      "version": "2.1.334 (Claude Code)",
+      "automatic": true,
+      "reason": ""
+    }
+  },
+  "calls": {
+    "1-codex": {
+      "packet": "packets/1-codex.txt",
+      "phase": "issued",
+      "issued_ns": 1796168427853869429,
+      "min_mtime_ns": 1796168427854597900
+    },
+    "1-claude": {
+      "packet": "packets/1-claude.txt",
+      "phase": "done",
+      "issued_ns": 1796168403943937668,
+      "diagnostics": "calls/1-claude",
+      "raw": "replies/1-claude.txt"
+    }
+  },
+  "artifacts": {
+    "brief.md": "279c383b11dbc6f2c3b7f1c38a383c1abc39f68daa7369bf9cff322e27f7fe02",
+    "evidence/01-docker-compose.yml": "b15813be2776e43530984e86b3ec909e78abd38533ac0afb29d21dd4299447cf",
+    "evidence/02-README.md": "c20d6351ac0150fb5a54c978ada0b607b180be3d3bcf0e6b5c7a4db9bee33b9e",
+    "decision.md": "51f851eeb1705098817205fad0c87b85751e911107e9d123904c5caea46d61d5",
+    "packets/1-codex.txt": "85aeeab8c041c0c1a5565596afb5c9a85cfa724a3e518419e8ff97491bf08d33",
+    "packets/1-claude.txt": "62c1c5204fb2a932812fc1e344cf4fd8e22c6e927d8dc2c22e84e098a4b4517b",
+    "replies/1-claude.txt": "9dcb7ee520165af5e5352718220b0af56501fd80fcdf49fe6cbff8c910bd96d4",
+    "claude-round-1.md": "9dcb7ee520165af5e5352718220b0af56501fd80fcdf49fe6cbff8c910bd96d4"
+  },
+  "transport_files": {
+    "calls/1-claude/stdout": "0aac09f1738c6c2ffe997ad7cc86a4648e52702ee19e1096817b0ca8809a06d6",
+    "calls/1-claude/stderr": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "reason": "RunError: Project input changed: agent-toolkit/README.md. Start a fresh council with updated evidence."
+}

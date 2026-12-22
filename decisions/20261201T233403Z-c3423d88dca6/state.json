@@ -1,0 +1,66 @@
+{
+  "version": 1,
+  "project": "/workspace/ai-devbox-starter",
+  "run_id": "20261201T233403Z-c3423d88dca6",
+  "participants": [
+    "codex",
+    "claude"
+  ],
+  "manual": [
+    "codex"
+  ],
+  "max_calls": 6,
+  "used": 2,
+  "round": 1,
+  "status": "blocked",
+  "in_flight": null,
+  "inputs": {
+    "brief.md": "decisions/devbox-first-start-roles/brief.md",
+    "evidence/01-docker-compose.yml": "docker-compose.yml",
+    "evidence/02-README.md": "agent-toolkit/README.md"
+  },
+  "probes": {
+    "codex": {
+      "available": true,
+      "version": "codex-cli 0.172.0",
+      "automatic": false,
+      "reason": "Manual relay selected."
+    },
+    "claude": {
+      "available": true,
+      "version": "2.1.334 (Claude Code)",
+      "automatic": true,
+      "reason": ""
+    }
+  },
+  "calls": {
+    "1-codex": {
+      "packet": "packets/1-codex.txt",
+      "phase": "issued",
+      "issued_ns": 1796168078263316003,
+      "min_mtime_ns": 1796168078264313003
+    },
+    "1-claude": {
+      "packet": "packets/1-claude.txt",
+      "phase": "done",
+      "issued_ns": 1796168044495235460,
+      "diagnostics": "calls/1-claude",
+      "raw": "replies/1-claude.txt"
+    }
+  },
+  "artifacts": {
+    "brief.md": "279c383b11dbc6f2c3b7f1c38a383c1abc39f68daa7369bf9cff322e27f7fe02",
+    "evidence/01-docker-compose.yml": "b15813be2776e43530984e86b3ec909e78abd38533ac0afb29d21dd4299447cf",
+    "evidence/02-README.md": "c20d6351ac0150fb5a54c978ada0b607b180be3d3bcf0e6b5c7a4db9bee33b9e",
+    "decision.md": "a21d5d769cac15906343a0e21752281c1f204958a4a5bfee6a36e55ef52d49f8",
+    "packets/1-codex.txt": "384b1303c7365fa1ea131e0b7326cc1e7ceb114010afca6ee46a96ba3d7bd527",
+    "packets/1-claude.txt": "3cb8158cf53f23797171ae342fa014aabf193264daf6d837cf8a656cfab37357",
+    "replies/1-claude.txt": "74539a299aa85c9b3a2b1dc8cb8d05c2281c8481f5c2a41a07676f4821a52789",
+    "claude-round-1.md": "74539a299aa85c9b3a2b1dc8cb8d05c2281c8481f5c2a41a07676f4821a52789"
+  },
+  "transport_files": {
+    "calls/1-claude/stdout": "a3c805ea41a92cb94f66330bc6d23a9a5136914a95d7eada6ddefae16e0bfd1c",
+    "calls/1-claude/stderr": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "reason": "RunError: Manual packet for codex timed out after 180 seconds."
+}

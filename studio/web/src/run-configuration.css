@@ -1,0 +1,36 @@
+.run-configuration {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-areas: 'overview submit' 'settings settings';
+  align-items: center;
+  column-gap: 14px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+
+.run-configuration-overview {
+  grid-area: overview;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  min-width: 0;
+}
+.run-configuration-summary { min-width: 0; color: var(--ink); font-size: 0.86rem; font-weight: 650; line-height: 1.45; overflow-wrap: anywhere; }
+.run-configuration-toggle { flex: none; min-height: 44px; }
+.run-configuration-submit { grid-area: submit; min-height: 44px; }
+
+.run-configuration-settings:not([hidden]) {
+  grid-area: settings;
+  display: grid;
+  gap: 10px;
+  margin-top: 8px;
+  padding: 12px;
+  background: var(--accent-quiet);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+
+.run-configuration-choice { min-width: 0; }
+.run-configuration-choice label { overflow-wrap: anywhere; }
+.run-configuration-problems .feedback { margin-block: 4px; }

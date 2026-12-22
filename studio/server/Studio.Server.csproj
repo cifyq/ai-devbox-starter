@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Npgsql" Version="10.0.2" />
+    <InternalsVisibleTo Include="Studio.ExternalFixtures" />
+    <ProjectReference Include="../engine/Studio.Engine.csproj" />
+    <EmbeddedResource Include="Schema.sql" />
+    <EmbeddedResource Include="ExternalSchema.sql" />
+    <EmbeddedResource Include="IntegrationSchema.sql" />
+  </ItemGroup>
+</Project>

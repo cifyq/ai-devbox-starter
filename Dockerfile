@@ -26,7 +26,7 @@ RUN set -eu; \
     cp -L /tmp/install/usr/local/lib/liblttng-ust.so.0 \
           /tmp/install/usr/local/lib/liblttng-ust-tracepoint.so.0 /compat/
 
-FROM ubuntu-apt-base
+FROM ubuntu-apt-base AS devbox-base
 
 ENV DEBIAN_FRONTEND=noninteractive \
     TZ=Europe/Istanbul \
@@ -438,3 +438,26 @@ EXPOSE 3000 3001 5173
 
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/devbox-entrypoint"]
 CMD ["/usr/local/bin/bash"]
+
+FROM devbox-base AS studio-job
+USER root
+WORKDIR /opt/studio
+# .NET P/Invoke for "sqlite3" needs the unversioned name for Ubuntu's runtime library.
+RUN sqlite_soname="$(dpkg-query -L "libsqlite3-0:$(dpkg --print-architecture)" | grep '/libsqlite3\.so\.0$')" \
+    && test -f "$sqlite_soname" \
+    && if [ ! -e "${sqlite_soname%.0}" ]; then ln -s libsqlite3.so.0 "${sqlite_soname%.0}"; fi
+
+COPY studio/runner/common.py studio/runner/connectors.py studio/runner/job.py studio/runner/mcp.py studio/runner/native.py studio/runner/plans.py studio/runner/repository.py studio/runner/roles.py studio/runner/account_login.py studio/runner/verification.py studio/runner/merge_delivery.py ./
+COPY studio/runner/staging.py studio/runner/staging-browser.cjs ./
+COPY --chmod=0555 studio/runner/askpass ./askpass
+RUN groupadd -g 10001 studio && useradd -u 10001 -g 10001 -d /tmp/home -M studio \
+    && install -d -m 0750 -o 10001 -g 10001 /state /run/studio-account \
+    && install -m 0444 -o 10001 -g 10001 /dev/null /state/.studio-volume \
+    && install -m 0444 -o 10001 -g 10001 /dev/null /run/studio-account/.studio-volume
+
+ENV HOME=/tmp/home
+USER 10001:10001
+ENTRYPOINT ["/usr/bin/python3", "-IB", "/opt/studio/job.py"]
+CMD []
+
+FROM devbox-base AS ai-devbox

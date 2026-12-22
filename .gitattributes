@@ -4,3 +4,4 @@ agent-toolkit/install.py text eol=lf
 agent-toolkit/council_cli.py text eol=lf
 agent-toolkit/workflow_cli.py text eol=lf
 Dockerfile text eol=lf
+studio/runner/askpass text eol=lf

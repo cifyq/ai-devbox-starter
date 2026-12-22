@@ -99,6 +99,12 @@ docker compose up --wait
 docker compose exec ai-devbox bash
 ```
 
+The same command starts [Devbox Studio](studio/README.md) at
+`http://localhost:8080`. Studio provides an invitation-only browser workspace
+for project workflows, team approvals, and run evidence. Bootstrap its first
+administrator with `docker compose exec studio dotnet Studio.Server.dll bootstrap admin`.
+For a terminal-only session, use `docker compose up --wait ai-devbox`.
+
 `docker compose up` uses the Compose project name as the container hostname by
 default. If the project name contains underscores or exceeds 63 characters,
 set a DNS-compatible hostname in the project's `.env`, for example

@@ -1,0 +1,48 @@
+services:
+  ai-devbox:
+    extends:
+      file: .devbox/identity.yaml
+      service: installation
+    pull_policy: build
+    build:
+      context: .
+      dockerfile: Dockerfile
+      pull: true
+      no_cache: ${DEVBOX_FRESH_BUILD:-true}
+    container_name: ai-devbox
+    privileged: true
+    security_opt:
+      - apparmor:unconfined
+      - seccomp:unconfined
+    ports:
+      - "3001:3001"
+      - "5173:5173"
+      - "3000:3000"
+    volumes:
+      - ./workspace:/workspace
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ai_devbox_home:/root
+    tmpfs:
+      - /run/devbox:mode=1777
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          test -d /run/devbox/ready &&
+          test ! -L /run/devbox/ready &&
+          /usr/bin/test -O /run/devbox/ready
+      interval: 3s
+      timeout: 2s
+      start_period: 2m
+      retries: 3
+    env_file:
+      - path: ./.devbox/credentials.env
+        format: raw
+    environment:
+      TZ: Europe/Istanbul
+    stdin_open: true
+    tty: true
+    restart: unless-stopped
+
+volumes:
+  ai_devbox_home:

@@ -1,0 +1,63 @@
+{
+  "version": 1,
+  "project": "/workspace/ai-devbox-starter",
+  "run_id": "20261202T001500Z-eca1ec428c06",
+  "participants": [
+    "codex",
+    "claude"
+  ],
+  "manual": [
+    "codex"
+  ],
+  "max_calls": 6,
+  "used": 1,
+  "round": 1,
+  "status": "round_1",
+  "in_flight": null,
+  "inputs": {
+    "brief.md": "decisions/first-start-roles-r5/brief.md",
+    "evidence/01-docker-compose.yml": "docker-compose.yml",
+    "evidence/02-README.md": "agent-toolkit/README.md"
+  },
+  "probes": {
+    "codex": {
+      "available": true,
+      "version": "codex-cli 0.172.0",
+      "automatic": false,
+      "reason": "Manual relay selected."
+    },
+    "claude": {
+      "available": true,
+      "version": "2.1.334 (Claude Code)",
+      "automatic": true,
+      "reason": ""
+    }
+  },
+  "calls": {
+    "1-codex": {
+      "packet": "packets/1-codex.txt",
+      "phase": "pending"
+    },
+    "1-claude": {
+      "packet": "packets/1-claude.txt",
+      "phase": "done",
+      "issued_ns": 1796170500990320875,
+      "diagnostics": "calls/1-claude",
+      "raw": "replies/1-claude.txt"
+    }
+  },
+  "artifacts": {
+    "brief.md": "65cb999e80e5790e366c489b9b6099270e051e0a5a6f2d1ef84e0550bb60f693",
+    "evidence/01-docker-compose.yml": "b15813be2776e43530984e86b3ec909e78abd38533ac0afb29d21dd4299447cf",
+    "evidence/02-README.md": "4705ec596041ac376d93421c747fd269920a3aa32930813812068b7242e0bdfd",
+    "decision.md": "1701380b5a23bf7dfa5ed909aeba50a6502edca94c454a452198cab88099e0c7",
+    "packets/1-codex.txt": "300a328112b99078daefeeb351ca5c8df2f313fd02245dfd1f949a48e63fc684",
+    "packets/1-claude.txt": "d9089ffa791ae3256894668eaf2c4c045244936d430272b82f0f56ccad274873",
+    "replies/1-claude.txt": "440195de4f76bc89e19248a96cc64c4a4ca90b7632fd59a3932ea22886eccba1",
+    "claude-round-1.md": "440195de4f76bc89e19248a96cc64c4a4ca90b7632fd59a3932ea22886eccba1"
+  },
+  "transport_files": {
+    "calls/1-claude/stdout": "b7eb9fe9ae5e775e5e8c204abcb96939b32111baad4744f3a4ae2efdbaf2cf80",
+    "calls/1-claude/stderr": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  }
+}

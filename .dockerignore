@@ -5,4 +5,10 @@
 !.env.example
 workspace
 .devbox/
+decisions/
+.devbox-workflow/
+**/node_modules
+**/bin
+**/obj
+**/dist
 **/__pycache__
