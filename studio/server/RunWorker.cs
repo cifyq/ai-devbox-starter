@@ -6,7 +6,7 @@ using Studio.Engine;
 namespace Studio.Server;
 
 internal sealed class RunWorker(RunQueue queue, ActionOperations actions, Subflows subflows, IHttpClientFactory clients, Settings settings,
-    ILogger<RunWorker> logger, RepositoryGrants repositoryGrants) : BackgroundService
+    ILogger<RunWorker> logger, RepositoryGrants repositoryGrants, Store store) : BackgroundService
 {
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -486,6 +486,19 @@ internal sealed class RunWorker(RunQueue queue, ActionOperations actions, Subflo
         var snapshotExists = retainedSnapshot is not null || staging is null && claim.Graph["nodes"]!.AsArray().Any(prior =>
             UsesCheckout(prior?["type"]?.GetValue<string>()) &&
             completed[prior!["id"]!.GetValue<string>()]?["status"]?.GetValue<string>() == "succeeded");
+        // Frozen at the first dispatch of an agent step; later steps and retries of this run reuse the same value.
+        // It is resolved before any repository credential is minted so an oversized record fails without side effects.
+        JsonObject? frozenContext = null;
+        if (type is "council" or "coder" or "reviewer" or "staff" or "agent")
+        {
+            frozenContext = await ProjectContext.Frozen(store, claim.Run.Id, claim.ProjectId, ct);
+            if (frozenContext is null)
+                return Result("failed", new JsonObject
+                {
+                    ["summary"] = "Proje bağlamı 16 KiB sınırını aşıyor. Proje bağlamını kısaltıp çalıştırmayı yeniden başlatın.",
+                    ["errorCode"] = "project_context_too_large"
+                });
+        }
         RepositoryGrants.Dispatch? repositoryCheckout = null;
         RepositoryGrants.Dispatch? repositoryDelivery = null;
         if (UsesCheckout(type) && source?.Kind == "git")
@@ -650,6 +663,8 @@ internal sealed class RunWorker(RunQueue queue, ActionOperations actions, Subflo
             body["githubIssue"] = issue.Identity();
         else if (tracker is not null && type == "deliver")
             body["trackerTask"] = tracker.Identity();
+        if (frozenContext is not null)
+            body["projectContext"] = frozenContext;
         if (type == "staff")
         {
             body.Remove("source");

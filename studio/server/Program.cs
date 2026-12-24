@@ -147,6 +147,7 @@ var authenticated = app.MapGroup("/api").AddEndpointFilter(async (invocation, ne
 });
 Accounts.Map(anonymous, authenticated);
 Projects.Map(authenticated);
+ProjectContext.Map(authenticated);
 DeviceLogins.Map(authenticated);
 AgentProfiles.Map(authenticated);
 ExternalResources.Map(authenticated);

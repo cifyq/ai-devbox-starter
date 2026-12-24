@@ -17,7 +17,7 @@ internal sealed class Store : IAsyncDisposable
         await using var db = await Open(ct);
         await using var tx = await db.BeginTransactionAsync(ct);
         await db.Execute("SELECT pg_advisory_xact_lock(812115244229011010)", ct);
-        foreach (var name in new[] { "Schema.sql", "ExternalSchema.sql", "IntegrationSchema.sql" })
+        foreach (var name in new[] { "Schema.sql", "ExternalSchema.sql", "IntegrationSchema.sql", "ProjectMemorySchema.sql" })
         {
             await using var stream = typeof(Store).Assembly.GetManifestResourceStream($"Studio.Server.{name}")!;
             using var reader = new StreamReader(stream);

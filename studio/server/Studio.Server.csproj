@@ -12,5 +12,6 @@
     <EmbeddedResource Include="Schema.sql" />
     <EmbeddedResource Include="ExternalSchema.sql" />
     <EmbeddedResource Include="IntegrationSchema.sql" />
+    <EmbeddedResource Include="ProjectMemorySchema.sql" />
   </ItemGroup>
 </Project>

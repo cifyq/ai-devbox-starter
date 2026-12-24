@@ -60,6 +60,7 @@ internal static class Projects
         await using var tx = await db.BeginTransactionAsync(ct);
         await db.Execute("INSERT INTO studio_projects(id,name,source) VALUES(@p0,@p1,@p2::jsonb)", ct, id, name, Api.Json(source));
         await db.Execute("INSERT INTO studio_members(project_id,user_id,role) VALUES(@p0,@p1,'owner')", ct, id, actor.Id);
+        await db.Execute("INSERT INTO studio_project_context(project_id) VALUES(@p0)", ct, id);
         var project = await Require(db, id, actor, ct);
         await tx.CommitAsync(ct);
         return Results.Created($"/api/projects/{id}", project);
