@@ -33,13 +33,14 @@ internal static class RunOverview
                 CASE WHEN r.status='failed' AND focus.repair_state='awaiting_confirmation' AND r.volume_cleanup_at IS NULL
                     AND r.updated_at > now() - {{RunVolumeCleanup.RecoveryWindow}} THEN NOT EXISTS (
                         {{Subflows.CanceledAncestorQuery("r.id")}}
-                    ) ELSE false END AS correction_available
+                    ) ELSE false END AS correction_available, focus.kind
             FROM recent r
             JOIN studio_versions v ON (v.project_id,v.flow_id,v.version)=(r.project_id,r.flow_id,r.version)
             CROSS JOIN LATERAL (SELECT {{TitleField}} AS value) title
             LEFT JOIN LATERAL (
                 SELECT left(node->>'label', 160) label, left(r.steps->(node->>'id')->'output'->>'errorCode', 48) code,
-                    r.steps->(node->>'id')->>'repairState' repair_state
+                    r.steps->(node->>'id')->>'repairState' repair_state,
+                    left(r.steps->(node->>'id')->'output'->>'kind', 24) kind
                 FROM jsonb_array_elements(v.graph->'nodes') WITH ORDINALITY AS nodes(node, sort)
                 WHERE node->>'id'=r.pending_node OR (r.status IN ('failed','interrupted') AND
                     r.steps->(node->>'id')->>'status' IN ('failed','interrupted','rejected'))
@@ -72,6 +73,7 @@ internal static class RunOverview
             .FirstOrDefault(candidate => candidate.Url is not null);
         var reason = status switch
         {
+            "waiting_approval" when row.OptionalString(18) == Clarifications.Kind => "clarification",
             "waiting_approval" => "approval",
             "waiting_connection" when row.OptionalString(12) == "delivery_grant_required" => "repositoryGrant",
             "waiting_connection" => "connection",

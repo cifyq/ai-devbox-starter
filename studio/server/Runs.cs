@@ -18,6 +18,7 @@ internal static class Runs
         JiraIssuePull.Map(api);
         runs.MapGet("/{runId:guid}", Get);
         runs.MapPost("/{runId:guid}/approve", Approve);
+        runs.MapPost("/{runId:guid}/answer", Clarifications.Answer);
         runs.MapPost("/{runId:guid}/resume", Resume);
         runs.MapPost("/{runId:guid}/restart", Restart);
         runs.MapPost("/{runId:guid}/retry", Retry);
@@ -78,7 +79,8 @@ internal static class Runs
         {
             Graph = AgentProfiles.ForDisplay(version.Graph, version.Profiles),
             Operations = await ActionOperations.History(db, run.Id, ct),
-            Capabilities = capabilities
+            Capabilities = capabilities,
+            Clarifications = await Clarifications.Views(db, run.Id, ct)
         };
         await tx.CommitAsync(ct);
         return run;
@@ -139,6 +141,8 @@ internal static class Runs
         var correction = StagingRepair.Pending(run.Steps);
         var correctionApproval = correction?.Stage is { NodeId: var stagedId, Type: "approval" } && stagedId == nodeId;
         var gate = run.Steps[nodeId]?["output"] as JsonObject;
+        if (ReadText(gate?["kind"]) == Clarifications.Kind)
+            throw ApiError.Conflict("This step is waiting for an answer to its question. Answer it or cancel the run.");
         var approvedSnapshot = correction?.MergeSnapshot ?? correction?.ExpectedSnapshot;
         if (correctionApproval && (correction is not { ApprovalRequested: true } ||
             ReadText(gate?["gateToken"]) is not { } token || token != body.GateToken ||
@@ -573,7 +577,7 @@ internal static class Runs
         return visible;
     }
 
-    private static async Task<Run> RequireAction(NpgsqlConnection db, Guid projectId, Guid runId, User actor, CancellationToken ct, bool ownerOnly = false)
+    internal static async Task<Run> RequireAction(NpgsqlConnection db, Guid projectId, Guid runId, User actor, CancellationToken ct, bool ownerOnly = false)
     {
         var project = await Projects.Require(db, projectId, actor, ct, owner: ownerOnly);
         var run = await Find(db, projectId, runId, ct, lockRow: true);
@@ -629,5 +633,6 @@ internal static class Runs
         DateTime UpdatedAt, string? PendingNodeId, Guid? ParentRunId, JsonObject ConnectionIds, string? Error, Guid? RequestedBy,
         JsonObject Approvals, JsonObject Source, JsonObject Trigger, JsonObject? Graph = null,
         [property: JsonIgnore] Guid? GitHubSourceConnectionId = null,
-        IReadOnlyList<ActionOperations.AttemptView>? Operations = null, RecoveryCapabilities? Capabilities = null, string? TaskTitle = null);
+        IReadOnlyList<ActionOperations.AttemptView>? Operations = null, RecoveryCapabilities? Capabilities = null, string? TaskTitle = null,
+        IReadOnlyList<Clarifications.ClarificationView>? Clarifications = null);
 }

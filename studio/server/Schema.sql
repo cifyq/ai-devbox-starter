@@ -296,3 +296,17 @@ CREATE TABLE IF NOT EXISTS studio_deliveries (
     UNIQUE (trigger_id,event_digest)
 );
 CREATE INDEX IF NOT EXISTS studio_deliveries_run ON studio_deliveries(run_id);
+
+CREATE TABLE IF NOT EXISTS studio_run_clarifications (
+    run_id uuid NOT NULL REFERENCES studio_runs(id) ON DELETE CASCADE,
+    node_id text NOT NULL,
+    round integer NOT NULL CHECK (round BETWEEN 1 AND 2),
+    request_id uuid NOT NULL,
+    gate_token uuid NOT NULL,
+    question jsonb NOT NULL,
+    answer jsonb NOT NULL,
+    answered_by uuid NOT NULL REFERENCES studio_users(id),
+    answered_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (run_id,node_id,round),
+    UNIQUE (run_id,request_id)
+);

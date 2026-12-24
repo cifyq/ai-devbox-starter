@@ -141,6 +141,11 @@ internal sealed class RunWorker(RunQueue queue, ActionOperations actions, Subflo
                     else
                         steps[nodeId] = Result(status, step["output"]);
                     var previousStep = claim.Run.Steps[nodeId];
+                    if (status == "waiting_approval" && executedNode?["type"]?.GetValue<string>() == "coder" &&
+                        Clarifications.KindOf(steps[nodeId]?["output"]) == Clarifications.Kind &&
+                        (ReviewRepair.Snapshot(steps[nodeId]!["output"] as JsonObject) ??
+                            ReviewRepair.Snapshot(previousStep as JsonObject, ReviewRepair.InitialRetrySnapshotField)) is { } paused)
+                        steps[nodeId]![ReviewRepair.InitialRetrySnapshotField] = paused;
                     if (status is ("waiting_connection" or "failed") && executedNode?["type"]?.GetValue<string>() is ("coder" or "test" or "reviewer") &&
                         (ReviewRepair.Snapshot(previousStep as JsonObject, ReviewRepair.InitialRetrySnapshotField) ??
                             PausedCheckoutRevision(previousStep)) is { } retained)
@@ -499,6 +504,8 @@ internal sealed class RunWorker(RunQueue queue, ActionOperations actions, Subflo
                     ["errorCode"] = "project_context_too_large"
                 });
         }
+        var clarification = type == "coder"
+            ? await Clarifications.Load(store, claim.Run.Id, nodeId, Clarifications.Eligible(claim, node, repair, staging), ct) : null;
         RepositoryGrants.Dispatch? repositoryCheckout = null;
         RepositoryGrants.Dispatch? repositoryDelivery = null;
         if (UsesCheckout(type) && source?.Kind == "git")
@@ -665,6 +672,8 @@ internal sealed class RunWorker(RunQueue queue, ActionOperations actions, Subflo
             body["trackerTask"] = tracker.Identity();
         if (frozenContext is not null)
             body["projectContext"] = frozenContext;
+        if (clarification is not null)
+            body["clarification"] = Clarifications.Payload(clarification);
         if (type == "staff")
         {
             body.Remove("source");
@@ -714,6 +723,14 @@ internal sealed class RunWorker(RunQueue queue, ActionOperations actions, Subflo
         if (status is not ("succeeded" or "failed" or "waiting_connection" or "waiting_approval"))
             throw new DispatchUncertain();
         var output = result!["output"];
+        if (status == "waiting_approval" && (type == "coder" || Clarifications.KindOf(output) == Clarifications.Kind))
+        {
+            // Only an eligible coder may ask, and only a valid question becomes a gate.
+            var gate = clarification is not null && output is JsonObject asked ? Clarifications.Gate(asked, clarification) : null;
+            if (gate is null)
+                return Result("failed", Clarifications.Invalid(output as JsonObject));
+            output = gate;
+        }
         if (retainedSnapshot is not null && type is ("test" or "reviewer") && status is ("succeeded" or "failed") &&
             (status == "succeeded" || ReviewRepair.Snapshot(output as JsonObject) is not null) &&
             ReviewRepair.Snapshot(output as JsonObject) != retainedSnapshot)
