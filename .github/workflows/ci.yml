@@ -19,6 +19,21 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      # The devbox image provides these; the suites run against the system interpreter and the image's paths.
+      - name: Install the image's Python packages and tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-tomlkit python3-yaml
+          # Tests exec /usr/bin/rtk, /usr/local/bin/node and /usr/local/bin/corepack.
+          sudo scripts/install-rtk.sh
+          sudo ln -sf "$(command -v node)" /usr/local/bin/node
+          sudo "$(command -v npm)" install --global corepack
+          sudo ln -sf "$(npm prefix -g)/bin/corepack" /usr/local/bin/corepack
+          # The runner image imports the toolkit from its installed location.
+          sudo ln -sfn "$PWD/agent-toolkit" /usr/local/share/devbox-agent-toolkit
       # The Dockerfile runs these suites with the system interpreter.
       - name: Agent toolkit tests
         run: /usr/bin/python3 -B -m unittest discover -s agent-toolkit/tests
