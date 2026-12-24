@@ -5,11 +5,15 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tarfile
+import time
+import unicodedata
 from urllib.parse import urlsplit
 
-from common import ARTIFACT_LIMIT, SNAPSHOT_ID, JobError, oauth_repository, origin, relative_parts
+from common import (ARTIFACT_LIMIT, SNAPSHOT_ID, JobError, oauth_repository, origin, redact, redaction_values,
+                    relative_parts)
 
 
 STATE = Path("/state")
@@ -17,6 +21,7 @@ BARE = STATE / "repository.git"
 BASE = "refs/studio/base"
 HEAD = "refs/heads/studio"
 CONFLICT_REFS = "refs/studio/merge-conflicts"
+REMOTE_PROTOCOLS = ("-c", "protocol.allow=never", "-c", "protocol.https.allow=always")
 GIT_ENV = {
     "PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": "/tmp/home", "LC_ALL": "C.UTF-8",
     "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_TERMINAL_PROMPT": "0",
@@ -101,7 +106,7 @@ def fetch_source(source, conn):
     except JobError:
         raise GitFetchError("git_access_denied", source) from None
     try:
-        bare("-c", "protocol.allow=never", "-c", "protocol.https.allow=always", "fetch", "--no-tags", "--depth=1",
+        bare(*REMOTE_PROTOCOLS, "fetch", "--no-tags", "--depth=1",
              "--", remote, source["ref"], extra_env=env, timeout=240,
              failure=lambda stderr: GitFetchError(fetch_code(stderr), source))
     except subprocess.TimeoutExpired:
@@ -139,6 +144,8 @@ def capture_source(payload, transfer, work):
     temporary = manifest.with_suffix(".tmp")
     temporary.write_text(json.dumps(source))
     temporary.replace(manifest)
+    if source["kind"] == "git":
+        discover_branches(source, next(iter(payload["connections"]), None), payload["connections"], snapshot())
     return snapshot()
 
 
@@ -536,3 +543,213 @@ def read_snapshot_texts(revision, names, limit=65_536):
     except (JobError, OSError, ValueError, subprocess.SubprocessError):
         return {}
     return texts
+
+
+# Other-branch inventory. Discovery runs once in the source job (the only job with a Git
+# credential), is best-effort and never fails the capture. Later reads are local only.
+BRANCH_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9/._-]{0,99}\Z")
+HEADS_LIMIT, KEPT_BRANCHES, PATH_LIMIT, POOL_LIMIT = 50, 10, 300, 64 * 1024 * 1024
+BLOB_LIMIT = 12_000
+
+
+DISCOVERY_SECONDS = 90  # Total cap: the job cannot see the broker's job timeout, so discovery bounds itself.
+
+
+def cut_bytes(text, limit):
+    """Longest prefix of text that encodes to at most limit bytes (ends on a character boundary)."""
+    return text.encode()[:max(limit, 0)].decode("utf-8", errors="ignore")
+
+
+class BranchesTooLarge(JobError):
+    pass
+
+
+def inventory_git(*args, **kwargs):
+    """Read from branches.git. The remote URL is unset, so a missing filtered blob cannot be fetched."""
+    env = {"GIT_NO_LAZY_FETCH": "1"} | kwargs.pop("extra_env", {})
+    return git("--git-dir", STATE / "branches.git", "-c", "protocol.allow=never", *args, extra_env=env, **kwargs)
+
+
+def write_json(path, value):
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(value))
+    temporary.replace(path)
+
+
+def tree_blobs(git_call, revision):
+    """Map path to blob id for the regular files of a revision; paths are not trusted."""
+    entries = {}
+    for line in git_call("ls-tree", "-r", "-z", revision).stdout.decode("utf-8", errors="replace").split("\0"):
+        if "\t" in line:
+            attrs, path = line.split("\t", 1)
+            mode, kind, oid = attrs.split()
+            if kind == "blob" and mode in {"100644", "100755"}:
+                entries[path] = oid
+    return entries
+
+
+def shown_path(path):
+    return (safe_context_file(path) and not any(unicodedata.category(char) in ("Cc", "Cf") for char in path)
+            and "\ufffd" not in path)
+
+
+def differing_paths(branch, target):
+    return sorted(path for path, oid in branch.items() if target.get(path) != oid and shown_path(path))
+
+
+def valid_branch_name(name):
+    return bool(BRANCH_NAME.match(name)) and ".." not in name and not name.endswith(".lock")
+
+
+def scan_branches(source, env, revision, deadline):
+    """Return (heads, truncated, kept) with kept as unnumbered branch records."""
+    remote = source["location"]
+
+    def left(cap):
+        remaining = deadline - time.monotonic()
+        if remaining < 1:
+            raise subprocess.TimeoutExpired("git", DISCOVERY_SECONDS)
+        return min(cap, remaining)
+
+    listing = bare(*REMOTE_PROTOCOLS, "ls-remote", "--heads", "--", remote, extra_env=env, timeout=left(30)).stdout
+    target_name = source["ref"].removeprefix("refs/heads/")
+    heads = {}
+    for line in listing.decode("utf-8", errors="replace").splitlines():
+        sha, _, ref = line.partition("\t")
+        name = ref.removeprefix("refs/heads/")
+        if (ref.startswith("refs/heads/") and SNAPSHOT_ID.fullmatch(sha) and valid_branch_name(name)
+                and name != target_name and sha != revision):
+            heads[name] = sha
+    names = sorted(heads)
+    truncated = len(names) > HEADS_LIMIT
+    names = names[:HEADS_LIMIT]
+    if not names:
+        return truncated, []
+    shutil.rmtree(STATE / "branches.git", ignore_errors=True)
+    git("init", "--bare", STATE / "branches.git")
+    for key, value in (("core.repositoryformatversion", "1"), ("extensions.partialClone", "origin"),
+                       ("remote.origin.url", remote), ("remote.origin.promisor", "true"), ("gc.auto", "0")):
+        inventory_git("config", key, value)
+    refspecs = [f"+refs/heads/{name}:refs/inventory/c{index}" for index, name in enumerate(names)]
+    inventory_git(*REMOTE_PROTOCOLS, "fetch", "--no-tags", "--depth=1", f"--filter=blob:limit={BLOB_LIMIT}",
+                  "origin", *refspecs, extra_env=env, timeout=left(60))
+    inventory_git("config", "--unset-all", "remote.origin.url")
+    counts = dict(line.split(": ", 1) for line in inventory_git("count-objects", "-v").stdout.decode().splitlines())
+    if (int(counts["size-pack"]) + int(counts["size"])) * 1024 > POOL_LIMIT:
+        raise BranchesTooLarge("The other branches are too large to inventory.")
+    left(1)
+    target = tree_blobs(bare, revision)
+    kept = []
+    for index, name in enumerate(names):
+        left(1)
+        ref = f"refs/inventory/c{index}"
+        tip = inventory_git("for-each-ref", "--format=%(objectname) %(committerdate:unix) %(committerdate:iso-strict)",
+                            ref).stdout.decode().split()
+        paths = differing_paths(tree_blobs(inventory_git, ref), target)
+        if tip and paths:
+            kept.append({"name": name, "revision": tip[0], "committedAt": tip[2], "_time": int(tip[1]),
+                         "differing": len(paths), "paths": paths[:PATH_LIMIT]})
+    kept.sort(key=lambda item: (-item.pop("_time"), item["name"]))
+    return truncated, kept[:KEPT_BRANCHES]
+
+
+def discover_branches(source, connection, connections, revision):
+    target = source["ref"].removeprefix("refs/heads/")
+    record = {"version": 1, "status": "unavailable", "reason": "git_error", "target": target[:100],
+              "truncated": False, "branches": []}
+    try:
+        try:
+            truncated, kept = scan_branches(source, credential_environment(source["location"], connection), revision,
+                                         time.monotonic() + DISCOVERY_SECONDS)
+            for number, item in enumerate(kept, 1):
+                item["id"] = f"branch-{number}"
+            record |= {"status": "ok" if kept else "none", "reason": None, "truncated": truncated,
+                       "branches": [{"id": item.pop("id")} | item for item in kept]}
+        except subprocess.TimeoutExpired:
+            record["reason"] = "timeout"
+        except BranchesTooLarge:
+            record["reason"] = "too_large"
+        if record["status"] != "ok":
+            shutil.rmtree(STATE / "branches.git", ignore_errors=True)
+        write_json(STATE / "branches.json", redact(record, redaction_values(connections)))
+    except (JobError, OSError, ValueError, KeyError, IndexError, subprocess.SubprocessError):
+        shutil.rmtree(STATE / "branches.git", ignore_errors=True)
+        try:
+            write_json(STATE / "branches.json", record | {"status": "unavailable", "branches": []})
+        except OSError:
+            pass
+
+
+def branch_inventory():
+    try:
+        value = json.loads((STATE / "branches.json").read_text())
+        if isinstance(value, dict) and value.get("version") == 1 and value.get("status") in ("ok", "none", "unavailable"):
+            return value
+    except (OSError, ValueError):
+        pass
+    return {"version": 1, "status": "absent"}
+
+
+def reference_context(branch_id, budget, target):
+    """Read-only text of one inventoried branch, from branches.git alone (no network)."""
+    inventory = branch_inventory()
+    match = [item for item in inventory.get("branches", []) if item.get("id") == branch_id]
+    if inventory["status"] != "ok" or len(match) != 1 or not (STATE / "branches.git").is_dir():
+        raise JobError("The reference branch is not in the run's branch inventory.")
+    item = match[0]
+    revision = item["revision"]
+    if not SNAPSHOT_ID.fullmatch(revision):
+        raise JobError("The reference branch inventory is invalid.")
+    entries = {path: oid for path, oid in tree_blobs(inventory_git, revision).items() if shown_path(path)}
+    changed = set(differing_paths(entries, tree_blobs(bare, target)))
+    order = sorted(changed, key=context_priority) + sorted(set(entries) - changed, key=context_priority)
+    order = order[:PATH_LIMIT]
+    present = {}
+    batch = "".join(entries[path] + "\n" for path in order).encode()
+    for oid, *info in (line.split() for line in inventory_git("cat-file", "--batch-check", data=batch).stdout.decode().splitlines()):
+        if info[:1] == ["blob"] and int(info[1]) <= BLOB_LIMIT:
+            present[oid] = None
+    listing = cut_bytes("\n".join(sorted(order)), min(8000, budget // 4))
+    text = f"Reference branch {item['name']} at {revision}.\n\nFiles (up to {PATH_LIMIT}):\n{listing}\n"
+    for path in order:
+        if len(text.encode()) >= budget - 500:
+            break
+        oid = entries[path]
+        content = None
+        if oid in present:
+            blob = inventory_git("cat-file", "blob", oid).stdout
+            if b"\0" not in blob:
+                try:
+                    content = blob.decode()
+                except UnicodeError:
+                    pass
+            if content is None:
+                continue
+        elif path not in changed:
+            continue
+        section = (f"\n--- Reference file {path} ---\n{content}\n" if content is not None
+                   else f"\n--- Reference file {path} (not fetched: >12 KB) ---\n")
+        if len(text.encode()) + len(section.encode()) <= budget:
+            text += section
+    return {"id": item["id"], "name": item["name"], "revision": revision}, cut_bytes(text, budget)
+
+
+def reference_map():
+    try:
+        value = json.loads((STATE / "reference-branches.json").read_text())
+    except (OSError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def record_reference(node_id, entry):
+    write_json(STATE / "reference-branches.json", reference_map() | {node_id: entry})
+
+
+def recorded_reference(node_id):
+    entry = reference_map().get(node_id)
+    return entry if isinstance(entry, dict) else None
+
+
+def recorded_references():
+    return [entry for entry in reference_map().values() if isinstance(entry, dict)]

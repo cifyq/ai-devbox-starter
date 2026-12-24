@@ -21,6 +21,7 @@ QUESTION = {"question": "Depoda Python kodu yok. Nasıl ilerleyeyim?",
 ASKED = {"allowed": True, "round": 1, "maxRounds": 2, "answers": []}
 ANSWER = {"round": 1, "question": "Nasıl ilerleyeyim?", "options": [{"id": "a", "label": "A"}],
           "answer": {"optionId": "a", "label": "A", "text": "ve testleri de ekle"}}
+CANNOT = '{"cannot_implement":"Python kodu yok.\\nDepo boş."}'
 DIFF = "diff --git a/new.txt b/new.txt\nnew file mode 100644\n--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1 @@\n+hello\n"
 
 
@@ -41,8 +42,9 @@ class Dispatch(unittest.TestCase):
     def dispatch(self, text, clarification=ASKED, config=None, node_id="build", **extra):
         payload = {"node": {"id": node_id, "type": "coder", "config": config or self.config},
                    "source": self.source, "previous": {}, "clarification": clarification} | extra
+        replies = [(item, []) for item in text] if isinstance(text, list) else None
         with tempfile.TemporaryDirectory(dir=self.work) as directory, \
-                patch.object(roles, "invoke_role", return_value=(text, [])) as invoke:
+                patch.object(roles, "invoke_role", side_effect=replies, return_value=(text, [])) as invoke:
             return job.dispatch(payload, io.BytesIO(), Path(directory)), invoke
 
     def test_valid_question_pauses_the_step_when_allowed(self):
@@ -143,6 +145,68 @@ class Dispatch(unittest.TestCase):
         _, invoke = self.dispatch(DIFF, dict(ASKED, round=2, answers=[ANSWER]), node_id="second")
         self.assertNotIn(roles.NO_MORE_QUESTIONS, invoke.call_args.args[1])
         self.assertIn("If, and only if,", invoke.call_args.args[1])
+
+    def test_cannot_implement_is_not_offered_while_asking_is_allowed(self):
+        _, invoke = self.dispatch(DIFF)
+        asking = invoke.call_args.args[1]
+        self.assertNotIn("refers to code that does not exist here", asking)
+        self.assertIn("Do not return cannot_implement. If you cannot implement the task as stated", asking)
+        for clarification, config in ((dict(ASKED, allowed=False), None), (ASKED, dict(self.config, profile={"skills": []}))):
+            result, invoke = self.dispatch(CANNOT, clarification, config, node_id="closed")
+            self.assertIn("refers to code that does not exist here", invoke.call_args.args[1])
+            self.assertNotIn("Do not return cannot_implement", invoke.call_args.args[1])
+            self.assertEqual((invoke.call_count, result["output"]["errorCode"]), (1, "coder_cannot_implement"))
+
+    def test_cannot_implement_is_nudged_then_converted_to_the_fixed_question(self):
+        result, invoke = self.dispatch([CANNOT, reply()])
+        self.assertEqual((result["status"], invoke.call_count), ("waiting_approval", 2))
+        self.assertIn("asking the owner is available: return needs_input with options", invoke.call_args.args[1])
+        self.assertNotIn("questionSource", result["output"])
+        for replies in ([CANNOT, CANNOT], ["prose", CANNOT]):
+            result, invoke = self.dispatch(replies, node_id="converted")
+            output = result["output"]
+            self.assertEqual((result["status"], invoke.call_count), ("waiting_approval", 2))
+            self.assertEqual((output["kind"], output["questionSource"], output["changed"]), ("clarification", "cannot_implement", False))
+            self.assertEqual(output["reason"], "Python kodu yok.\nDepo boş.")
+            self.assertEqual(output["clarification"], {
+                "question": "Kodlayıcı görevi bu haliyle uygulayamadı: Python kodu yok. Depo boş. Nasıl ilerleyelim?",
+                "options": [
+                    {"id": "show-code", "label": "Kodun yerini göstereceğim",
+                     "description": "Kodun bulunduğu dalı, klasörü veya depoyu yanıt metnine yazın."},
+                    {"id": "start-fresh", "label": "Sıfırdan oluştur",
+                     "description": "Eksik kodu beklemeden görevi depodaki bilgilere göre baştan uygula."}],
+                "allowFreeText": True})
+        self.assertEqual(roles.visible("a\ud800b\u200bc\x07d"), "abcd")
+        # A junk retry after a cannot_implement reply still reaches the owner with the reason already held.
+        result, invoke = self.dispatch([CANNOT, "prose only"], node_id="junk")
+        self.assertEqual((result["status"], invoke.call_count, result["output"]["questionSource"]),
+                         ("waiting_approval", 2, "cannot_implement"))
+        repair = {"round": 1, "coderId": "build", "reviewerId": "r", "expectedSnapshot": repository.snapshot(), "findings": ["x"]}
+        for name, extra, expected in (
+                ("repair", {"repair": repair}, "coder_cannot_implement"),
+                ("staging", {"stagingCorrection": {"cycle": 1, "baseSnapshot": repository.snapshot()}}, None)):
+            result, invoke = self.dispatch(CANNOT, ASKED, node_id="build" if name == "repair" else "stage", **extra)
+            self.assertEqual((result["status"], invoke.call_count, result["output"].get("errorCode")), ("failed", 1, expected))
+            self.assertNotIn("questionSource", result["output"])
+        hostile = roles.cannot_implement_question("x\u202e\x07" + "y" * 3000)
+        self.assertLessEqual(len(hostile["question"]), 1000)
+        self.assertIn("x" + "y" * 899 + ". Nas", hostile["question"] + ". Nas")
+        self.assertNotIn("y" * 900, hostile["question"])
+        secret = "sk-secret-123456"
+        result, _ = self.dispatch(['{"cannot_implement":"needs %s"}' % secret] * 2, node_id="leak",
+                                  connections=[{"provider": "codex", "name": "m", "secret": secret}])
+        self.assertNotIn(secret, json.dumps(result))
+
+    def test_reserved_answers_add_fixed_guidance_for_the_next_prompt(self):
+        for option, line in (("start-fresh", "do not wait for the missing code"), ("show-code", "The owner described where the code is in ownerAnswer.text.")):
+            answers = [dict(ANSWER, answer={"optionId": option, "label": "x", "text": "dal python-src"})]
+            _, invoke = self.dispatch(DIFF, dict(ASKED, round=2, answers=answers), node_id=option)
+            self.assertIn(line, invoke.call_args.args[1])
+            self.assertLess(invoke.call_args.args[1].index(roles.CLARIFICATION_FRAME), invoke.call_args.args[1].index(line))
+            self.assertNotIn("reply use_branch", invoke.call_args.args[1])  # No branch list is shown here.
+        _, invoke = self.dispatch(DIFF, dict(ASKED, round=2, answers=[ANSWER]), node_id="plain")
+        self.assertNotIn("The owner chose", invoke.call_args.args[1])
+        self.assertNotIn("reply use_branch", invoke.call_args.args[1])
 
 
 class BrokerForwarding(unittest.TestCase):

@@ -41,8 +41,12 @@ class ReplyParser(unittest.TestCase):
         self.assertEqual(parse('{"cannot_implement":"No Python code exists."}'), ("cannot_implement", "No Python code exists."))
         self.assertEqual(parse('```json\n{"cannot_implement":"r"}\n```'), ("cannot_implement", "r"))
         self.assertEqual(parse('{"no_code_change":"retest"}', allow_no_change=True), ("no_code_change", "retest"))
-        # Recognised only once clarification is enabled, and that branch is still a stub.
         self.assertEqual(parse('{"needs_input":{}}', allow_needs_input=True)[0], "invalid")
+        self.assertEqual(parse('{"use_branch":"branch-2"}', branches={"branch-1", "branch-2"}), ("use_branch", "branch-2"))
+        for reply, branches in (('{"use_branch":"branch-2"}', None), ('{"use_branch":"branch-3"}', {"branch-2"}),
+                                ('{"use_branch":"main"}', {"main"}), ('{"use_branch":2}', {"branch-2"}),
+                                ('{"use_branch":"branch-2","cannot_implement":"x"}', {"branch-2"})):
+            self.assertEqual(parse(reply, branches=branches)[0], "invalid")
 
     def test_saved_reply_is_redacted_bounded_and_clean(self):
         body = f"token {SECRET}\x00\x07ok\n" + "x" * 20_000 + "TAIL-END"
