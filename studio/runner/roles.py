@@ -11,9 +11,9 @@ import unicodedata
 import project_context
 import repository
 from common import (
-    ARTIFACT_LIMIT, CODEX_ONLY_COUNCIL, JobError, MissingConnection, artifact, codex_council_wait, connection,
-    council_mode, device_grant, json_line, object_value, outcome, profile_servers, redact, redaction_values,
-    solo_recommendation, string_value, strip_fence, unique_fields,
+    ARTIFACT_LIMIT, CODEX_ONLY_COUNCIL, JobError, MissingConnection, artifact, bounded_reply_artifact,
+    codex_council_wait, connection, council_mode, device_grant, json_line, object_value, outcome, profile_servers,
+    redact, redaction_values, solo_recommendation, string_value, strip_fence, unique_fields,
 )
 from connectors import endpoint_for
 from mcp import McpClient, ProfileTools, decode_json
@@ -306,6 +306,144 @@ def no_code_change(reply):
         raise JobError("Provide a bounded Git diff or an explicit evidence-only correction reason.") from None
 
 
+FENCE = re.compile(r"^```[ \t]*([A-Za-z0-9_+-]*)[ \t]*$")
+DIFF_LABELS = {"", "diff", "patch"}
+CODER_KINDS = ("no_code_change", "cannot_implement", "needs_input")
+
+
+def fenced_blocks(text):
+    """Fenced blocks as (label, body) in order, whether any fence line (even unclosed) exists, and the outside text."""
+    blocks, lines, label, body, outside = [], text.split("\n"), None, [], []
+    found = False
+    for line in lines:
+        match = FENCE.match(line.rstrip("\r"))
+        if match and label is None:
+            found, label, body = True, match[1].lower(), []
+        elif line.rstrip("\r").rstrip() == "```" and label is not None:
+            blocks.append((label, "\n".join(body)))
+            label = None
+        elif label is not None:
+            body.append(line)
+        else:
+            outside.append(line)
+            found = found or line.startswith("```")
+    return blocks, found or label is not None, "\n".join(outside)
+
+
+def reply_json(source):
+    """A tagged JSON reply as (kind, value), or ("invalid", reason)."""
+    try:
+        value = json.loads(source, object_pairs_hook=unique_fields)
+    except (ValueError, RecursionError):
+        return "invalid", "the JSON object could not be read or repeats a field"
+    if not isinstance(value, dict) or len(value) != 1 or next(iter(value)) not in CODER_KINDS:
+        return "invalid", "the JSON object is not one of the allowed replies"
+    kind, content = next(iter(value.items()))
+    if kind == "needs_input":
+        # NEEDS-INPUT is not enabled in the runner yet; its parser branch drops in here.
+        return "invalid", "asking the user is not available for this step"
+    try:
+        return kind, string_value(content, "Coder reason", 2000)
+    except JobError:
+        return "invalid", "the reason must be nonempty text of at most 2000 characters"
+
+
+def parse_coder_reply(reply, *, allow_no_change=False, allow_needs_input=False):
+    """Classify a coder reply as (kind, value): diff | no_code_change | cannot_implement | needs_input | invalid.
+
+    For invalid replies the value is a short reason. ``needs_input`` is reserved for the clarification step.
+    """
+    text = reply.strip("\r\n")
+    stripped = text.strip()
+    kind, value = _classify(text, stripped)
+    if kind == "no_code_change" and not allow_no_change:
+        return "invalid", "an evidence-only reply is not allowed for this step"
+    if kind == "needs_input" and not allow_needs_input:
+        return "invalid", "asking the user is not available for this step"
+    if kind == "diff":
+        try:
+            validate_coder_diff(value)
+        except JobError as exc:
+            return "invalid", str(exc).rstrip(".").lower()
+    return kind, value
+
+
+def _classify(text, stripped):
+    if stripped.startswith("{"):
+        return reply_json(stripped)
+    blocks, fenced, outside = fenced_blocks(text)
+    json_blocks = [body for label, body in blocks if label == "json"]
+    diff_blocks = [body for label, body in blocks
+                   if label in DIFF_LABELS and body.lstrip("\n").startswith("diff --git ")]
+    if json_blocks and (diff_blocks or len(json_blocks) > 1):
+        return "invalid", "the reply is ambiguous: it holds several replies"
+    if json_blocks:
+        return reply_json(json_blocks[0].strip())
+    if len(diff_blocks) > 1:
+        return "invalid", "the reply is ambiguous: it holds several fenced diffs"
+    if diff_blocks:
+        if any(line.startswith("diff --git ") for line in outside.split("\n")):
+            return "invalid", "the reply is ambiguous: it holds a fenced diff and a separate diff"
+        return "diff", diff_blocks[0].lstrip("\n").rstrip("\n")
+    if fenced:
+        return "invalid", "the reply has a fence but no single fenced diff"
+    index = 0 if text.startswith("diff --git ") else text.find("\ndiff --git ") + 1
+    if index > 0 or text.startswith("diff --git "):
+        return trim_patch(text[index:])
+    return "invalid", "the reply contains no unified Git diff"
+
+
+HEADER_PREFIXES = ("diff --git ", "index ", "new file mode", "deleted file mode", "old mode", "new mode",
+                   "similarity index", "dissimilarity index", "rename from", "rename to", "copy from", "copy to",
+                   "--- ", "+++ ")
+HUNK = re.compile(r"@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@")
+
+
+def trim_patch(text):
+    """Cut an unfenced diff where its contiguous diff lines end.
+
+    The hunk header counts decide where each hunk is complete; diff-like lines that directly continue the last hunk
+    (an undercounted header) stay in the patch because Git recounts them. The patch ends at the first blank or prose line.
+
+    A patch that ends inside a hunk, or has no hunk, is passed on whole for Git to diagnose. Prose after the patch is dropped. Diff-like lines (+, -, a space or @@) after that
+    separator make the reply invalid, because they might be real changes cut off from the patch.
+    """
+    if "GIT binary patch" in text or "\nBinary files " in text:
+        return "diff", text
+    lines = text.split("\n")
+    old = new = end = hunks = 0
+    for index, line in enumerate(lines):
+        if old > 0 or new > 0:
+            if line.startswith("\\"):
+                pass
+            elif line.startswith("+") and new > 0:
+                new -= 1
+            elif line.startswith("-") and old > 0:
+                old -= 1
+            elif line.startswith(" ") and old > 0 and new > 0 or line == "" and old > 0 and new > 0:
+                old, new = old - 1, new - 1
+            else:
+                break
+        elif match := HUNK.match(line):
+            hunks += 1
+            old = int(match[1]) if match[1] is not None else 1
+            new = int(match[2]) if match[2] is not None else 1
+        elif line.startswith(HEADER_PREFIXES) or line.startswith("\\"):
+            pass
+        elif hunks and line.startswith(("+", "-", " ")):
+            pass  # Models miscount hunks and git apply --recount accepts it: contiguous diff lines stay in the patch.
+        else:
+            break
+        end = index + 1
+    if end < len(lines) and (old > 0 or new > 0 or not hunks):
+        # A hunk that stops short of its counts, or no hunk at all: leave the text for Git to diagnose.
+        return "diff", text
+    leftover = lines[end:]
+    if any(line.startswith(("+", "-", " ", "@@", *HEADER_PREFIXES)) for line in leftover):
+        return "invalid", "the diff has lines beyond its hunk counts"
+    return "diff", "\n".join(lines[:end]).rstrip("\n")
+
+
 def validate_coder_diff(diff):
     try:
         if diff.startswith("diff --git ") and len(diff.encode()) <= ARTIFACT_LIMIT:
@@ -336,6 +474,8 @@ def coder(payload, work):
                                             priority_paths=paths, **project_context.context_arguments(assembly))
         task = string_value(config.get("prompt"), "Coder prompt")
         response = "Return one complete unified Git diff with diff --git headers and standard a/ and b/ prefixes. "
+        response += ('If the task cannot be done on this snapshot (for example it refers to code that does not exist here), '
+                     'return {"cannot_implement":"short reason"} instead of a diff, with no other text. ')
         if standard_correction:
             response += ('If the code already meets the task and the approved test step can supply the missing evidence, '
                          'return {"no_code_change":"reason the current code can go directly to retesting"} instead. ')
@@ -384,29 +524,52 @@ def coder(payload, work):
                 f"response cannot resolve this correction.\n\nPreviously reviewed diff:\n{original_patch}"
             )
         prompt += "\n\n" + assembly["block"] + ctx
+        secrets = redaction_values(payload.get("connections", []))
         reply, calls = invoke_role(payload, prompt)
-        patch = strip_fence(reply, "diff")
-        is_diff = patch.startswith("diff --git ")
+        replies = [reply]
+        allow = {"allow_no_change": standard_correction,
+                 "allow_needs_input": isinstance(payload.get("clarification"), dict)
+                 and payload["clarification"].get("allowed") is True}
+        kind, value = parse_coder_reply(reply, **allow)
+        if kind == "invalid" and repair is None and staging is None and not calls:
+            retry = (prompt + f"\n\nYour previous reply could not be used ({value}). "
+                     "Reply with only one of the allowed forms, without narration.")
+            reply, calls = invoke_role(payload, retry)
+            replies.append(reply)
+            kind, value = parse_coder_reply(reply, **allow)
+        note = ""
+        if kind == "cannot_implement":
+            reason = bounded_text(redact(value, secrets), 2000)
+            line = " ".join(reason.split())[:300]
+            if not target_conflict and staging is None:
+                return outcome("failed", f"The coder could not implement the task: {line}",
+                               errorCode="coder_cannot_implement", reason=reason,
+                               snapshot=current, cli=cli, changed=False)
+            note = f" The coder reported: {line}"
+        is_diff = kind == "diff"
+        patch = value if is_diff else ""
         if target_conflict and not is_diff:
-            return outcome("failed", "Resolving the changed target requires a new diff based on its current snapshot.",
+            return outcome("failed", "Resolving the changed target requires a new diff based on its current snapshot." + note,
                            [artifact("diff", "reviewed-before-target-change.patch", original_patch)],
                            snapshot=current, cli=cli, changed=False)
         if staging is not None and not is_diff:
-            return outcome("failed", "Staging correction requires a new diff on the deployed revision.",
+            return outcome("failed", "Staging correction requires a new diff on the deployed revision." + note,
                            snapshot=current, cli=cli, changed=False)
-        try:
-            if repair and not is_diff:
-                reason = no_code_change(reply)
-            else:
-                validate_coder_diff(patch)
-        except JobError as exc:
-            if calls or target_conflict or staging is not None:
-                raise
+        if kind == "invalid":
+            if calls:
+                raise JobError("The native coder must return a complete, bounded unified Git diff.")
             current = repository.require_snapshot(current)
             if repair is None:
-                return outcome("failed", str(exc), snapshot=current, cli=cli, changed=False)
+                saved = [bounded_reply_artifact(f"coder-reply-{number}.txt", text, secrets)
+                         for number, text in enumerate(replies, 1)]
+                return outcome("failed", "The native coder must return a complete, bounded unified Git diff "
+                               f"({value}). The redacted reply is attached.",
+                               saved, errorCode="coder_format_invalid", snapshot=current, cli=cli, changed=False)
+            # Correction replies stay out of the output: the server retries them through its own format loop.
             return outcome("failed", CORRECTION_FORMAT_SUMMARY, errorCode="correction_format_invalid",
                            snapshot=current, cli=cli, changed=False)
+        if kind == "no_code_change":
+            reason = value
         if not is_diff:
             revision = repository.record_unchanged(node["id"], repair)
         else:
@@ -414,6 +577,12 @@ def coder(payload, work):
             try:
                 revision = repository.record_patch(node["id"], patch.rstrip("\n") + "\n", directory, repair)
             except repository.PatchApplyError as exc:
+                if repair is None and staging is None and not calls:
+                    saved = [bounded_reply_artifact(f"coder-reply-{number}.txt", text, secrets)
+                             for number, text in enumerate(replies, 1)]
+                    return outcome("failed", f"{exc} {exc.detail} The redacted reply is attached.", saved,
+                                   errorCode="coder_patch_rejected", snapshot=repository.require_snapshot(current),
+                                   cli=cli, changed=False)
                 if not standard_correction or calls:
                     raise
                 current = repository.require_snapshot(repair["expectedSnapshot"])

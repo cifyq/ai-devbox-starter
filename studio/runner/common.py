@@ -3,6 +3,7 @@
 import base64
 import json
 import re
+import unicodedata
 from urllib.parse import quote, unquote, urlsplit
 from uuid import UUID
 
@@ -46,6 +47,25 @@ def artifact(kind, name, content):
     if len(content.encode()) > ARTIFACT_LIMIT:
         raise JobError(f"Artifact {name} exceeds the output limit.")
     return {"type": kind, "name": name, "content": content}
+
+
+REPLY_HEAD, REPLY_TAIL = 6144, 2048
+REPLY_WITHHELD = "[The reply was withheld because it could contain a credential.]"
+
+
+def bounded_reply_artifact(name, reply, secrets):
+    """A notes artifact of a rejected model reply: redacted, control characters removed, at most 8 KiB."""
+    content = "".join(char for char in reply if char in "\t\n\r" or unicodedata.category(char) != "Cc")
+    # Redact the stripped text before cutting, so neither joined fragments nor the cut can leave a secret.
+    content = redact(content, secrets)
+    raw = content.encode()
+    if len(raw) > REPLY_HEAD + REPLY_TAIL:
+        marker = "\n…[truncated]…\n"
+        tail = REPLY_TAIL - len(marker.encode())
+        content = raw[:REPLY_HEAD].decode(errors="ignore") + marker + raw[-tail:].decode(errors="ignore")
+    if redact(content, secrets) != content:
+        content = REPLY_WITHHELD
+    return {"type": "notes", "name": name, "content": content}
 
 
 def object_value(value, label):

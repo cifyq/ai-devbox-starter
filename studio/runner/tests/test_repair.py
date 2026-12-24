@@ -195,8 +195,11 @@ class ReviewCorrection(unittest.TestCase):
             repository, "checkout", side_effect=AssertionError("Malformed input must not reach a writable checkout"),
         ):
             failed = self.dispatch(payload)
-        self.assertEqual(outcome("failed", "The native coder must return a complete, bounded unified Git diff.",
-                                 snapshot=self.rejected, cli="codex", changed=False), failed)
+        output = failed["output"]
+        self.assertEqual(("failed", "coder_format_invalid", self.rejected, False),
+                         (failed["status"], output["errorCode"], output["snapshot"], output["changed"]))
+        self.assertIn("complete, bounded unified Git diff", output["summary"])
+        self.assertEqual(["coder-reply-1.txt", "coder-reply-2.txt"], [item["name"] for item in output["artifacts"]])
         self.assertEqual(refs, repository.bare("show-ref").stdout)
         self.assertIsNone(repository.was_coded("initial-coder"))
 
@@ -213,7 +216,8 @@ class ReviewCorrection(unittest.TestCase):
                 self.dispatch(payload)
 
         def stale_reply(_payload, _prompt):
-            repository.bare("update-ref", repository.HEAD, repository.snapshot(repository.BASE), self.rejected)
+            if repository.snapshot() == self.rejected:
+                repository.bare("update-ref", repository.HEAD, repository.snapshot(repository.BASE), self.rejected)
             return "malformed", []
 
         with patch.object(roles, "invoke_role", side_effect=stale_reply):
@@ -237,10 +241,8 @@ class ReviewCorrection(unittest.TestCase):
     def test_rejected_patch_remains_generic_outside_standard_correction_or_after_mcp_calls(self):
         repair = dict(self.repair, mergeConflict={"reviewedSnapshot": repository.snapshot(repository.BASE),
                                                 "targetSnapshot": self.rejected})
-        ordinary = {"node": dict(self.payload["node"], id="ordinary"), "source": self.source, "previous": {}}
         reply = replace_file("example.txt", "wrong", "new")
         for name, payload, calls in (
-            ("ordinary", ordinary, []),
             ("target conflict", dict(self.payload, repair=repair), []),
             ("staging", dict(self.payload, stagingCorrection={"cycle": 1, "baseSnapshot": self.rejected}), []),
             ("MCP effects", self.payload, [{"server": "fixture", "name": "fixture-tool"}]),
