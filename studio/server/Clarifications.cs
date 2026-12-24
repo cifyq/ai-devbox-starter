@@ -23,7 +23,7 @@ internal static partial class Clarifications
         public bool Allowed => Eligible && Answers.Count < MaxRounds;
     }
 
-    private sealed record StoredAnswer(string Node, int Round, Guid Gate, JsonObject Answer);
+    private sealed record StoredAnswer(string Node, int Round, Guid Gate, JsonObject Answer, JsonObject Question);
     internal sealed record AnswerRequest(Guid RequestId, string? NodeId, Guid? GateToken, int? Round, string? OptionId, string? Text);
 
     public static bool Eligible(RunQueue.Claim claim, JsonObject node, ReviewRepair.Request? repair, StagingRepair.Checkout? staging) =>
@@ -68,6 +68,119 @@ internal static partial class Clarifications
         gate["gateToken"] = Guid.NewGuid().ToString("D");
         gate["askedAt"] = DateTimeOffset.UtcNow;
         return gate;
+    }
+
+    private const string SkipOption = "skip-finding";
+    private const string ExplainOption = "explain";
+    private const string ExplainLabel = "Açıklayacağım";
+
+    /// <summary>
+    /// The owner question for a correction coder that reported it cannot implement the findings. The gate is stored on the reviewer step.
+    /// Returns null when the composed question would not pass the same validation as a coder's question.
+    /// </summary>
+    public static JsonObject? RepairGate(ReviewRepair.Request request, JsonObject result, bool offerSkip, State state)
+    {
+        var reason = (result["output"] as JsonObject)?["reason"] is JsonValue value && value.TryGetValue<string>(out var text) ? text : null;
+        if (!state.Allowed || reason is null)
+            return null;
+        var visible = Collapse(reason, 900);
+        var options = new JsonArray();
+        if (offerSkip)
+            options.Add(new JsonObject
+            {
+                ["id"] = SkipOption, ["label"] = "Bu bulguyu atla, teslime devam et",
+                ["description"] = "Bu turdaki inceleme bulguları düzeltilmeden kayda geçer; çalıştırma incelenen ve testleri geçen sürümle teslime ilerler."
+            });
+        options.Add(new JsonObject
+        {
+            ["id"] = ExplainOption, ["label"] = ExplainLabel,
+            ["description"] = "Nasıl düzeltileceğini yanıt metnine yazın; kodlayıcı aynı düzeltme turunu yanıtınızla yeniden dener."
+        });
+        var asked = Normalize(new JsonObject
+        {
+            ["question"] = $"Kodlayıcı inceleme düzeltmesini (düzeltme turu {request.Round}) yapamadı: {(visible.Length == 0 ? "neden belirtilmedi" : visible)}{(visible.EndsWith('.') ? "" : ".")} Nasıl ilerleyelim?",
+            ["options"] = options,
+            ["allowFreeText"] = true
+        });
+        if (asked is null)
+            return null;
+        var findings = request.Findings.Select(item => Collapse(item, 2000)).Where(item => item.Length > 0).Take(20)
+            .Select(item => (JsonNode)item).ToArray();
+        return new JsonObject
+        {
+            ["summary"] = "The coder could not finish the review correction and needs the owner's decision.",
+            ["kind"] = Kind,
+            ["questionSource"] = ReviewRepair.QuestionSource,
+            ["clarification"] = asked,
+            ["reason"] = Truncate(reason, 2000),
+            ["correctionRound"] = request.Round,
+            ["coderId"] = request.CoderId,
+            ["findings"] = new JsonArray(findings),
+            ["snapshot"] = request.ExpectedSnapshot,
+            ["round"] = state.Answers.Count + 1,
+            ["maxRounds"] = MaxRounds,
+            ["gateToken"] = Guid.NewGuid().ToString("D"),
+            ["askedAt"] = DateTimeOffset.UtcNow
+        };
+    }
+
+    /// <summary>Model-written text as one plain line: whitespace collapsed, control and format characters removed.</summary>
+    internal static string Collapse(string value, int limit)
+    {
+        var line = new StringBuilder();
+        foreach (var rune in value.EnumerateRunes())
+        {
+            var category = Rune.GetUnicodeCategory(rune);
+            if (Rune.IsWhiteSpace(rune))
+            {
+                if (line.Length > 0 && line[^1] != ' ')
+                    line.Append(' ');
+            }
+            else if (category is not (UnicodeCategory.Control or UnicodeCategory.Format or UnicodeCategory.Surrogate or UnicodeCategory.OtherNotAssigned))
+                line.Append(rune.ToString());
+        }
+        return Truncate(line.ToString().Trim(), limit);
+    }
+
+    private static string Truncate(string value, int limit)
+    {
+        var end = 0;
+        var count = 0;
+        foreach (var rune in value.EnumerateRunes())
+        {
+            if (count++ >= limit)
+                return value[..end];
+            end += rune.Utf16SequenceLength;
+        }
+        return value;
+    }
+
+    /// <summary>The payload.repairClarification object for a correction coder, or null when the owner explained nothing for this round.</summary>
+    public static async Task<JsonObject?> RepairPayload(Store store, Guid runId, ReviewRepair.Request request, CancellationToken ct)
+    {
+        await using var db = await store.Open(ct);
+        var rows = (await History(db, runId, request.ReviewerId, ct)).Where(item =>
+            Text(item.Question["source"]) == ReviewRepair.QuestionSource && item.Question["correctionRound"] is JsonValue round &&
+            round.TryGetValue<int>(out var asked) && asked == request.Round && Text(item.Answer["optionId"]) == ExplainOption &&
+            Text(item.Answer["text"]) is not null).Take(MaxRounds).ToArray();
+        if (rows.Length == 0)
+            return null;
+        return new JsonObject
+        {
+            ["correctionRound"] = request.Round,
+            ["answers"] = new JsonArray(rows.Select(item => (JsonNode)new JsonObject
+            {
+                ["round"] = item.Round,
+                ["question"] = item.Question["question"]!.DeepClone(),
+                ["findings"] = item.Question["findings"]?.DeepClone() ?? new JsonArray(),
+                ["answer"] = new JsonObject
+                {
+                    ["optionId"] = ExplainOption,
+                    ["label"] = Text(item.Answer["label"]) ?? ExplainLabel,
+                    ["text"] = Text(item.Answer["text"])
+                }
+            }).ToArray())
+        };
     }
 
     internal static JsonObject Invalid(JsonObject? output)
@@ -168,12 +281,12 @@ internal static partial class Clarifications
         await using var db = await store.Open(ct);
         await using var tx = await db.BeginTransactionAsync(ct);
         var run = await Runs.RequireAction(db, projectId, runId, actor, ct, ownerOnly: true);
-        var stored = await db.One("SELECT node_id,round,gate_token,answer::text FROM studio_run_clarifications WHERE run_id=@p0 AND request_id=@p1",
-            row => new StoredAnswer(row.GetString(0), row.GetInt32(1), row.GetGuid(2), row.Object(3)), ct, runId, body.RequestId);
+        var stored = await db.One("SELECT node_id,round,gate_token,answer::text,question::text FROM studio_run_clarifications WHERE run_id=@p0 AND request_id=@p1",
+            row => new StoredAnswer(row.GetString(0), row.GetInt32(1), row.GetGuid(2), row.Object(3), row.Object(4)), ct, runId, body.RequestId);
         if (stored is not null)
         {
             if (stored.Node != nodeId || stored.Round != round || stored.Gate != gateToken ||
-                Text(stored.Answer["optionId"]) != body.OptionId || Text(stored.Answer["text"]) != body.Text?.Trim())
+                Text(stored.Answer["optionId"]) != (Text(stored.Question["source"]) == ReviewRepair.QuestionSource ? body.OptionId ?? ExplainOption : body.OptionId) || Text(stored.Answer["text"]) != body.Text?.Trim())
                 throw ApiError.Conflict("That answer request UUID already applies to a different answer.");
             return await Runs.Visible(db, projectId, actor, run, ct) with { Clarifications = await Views(db, runId, ct) };
         }
@@ -182,27 +295,44 @@ internal static partial class Clarifications
             Text(gate?["gateToken"]) != gateToken.ToString("D") || gate?["round"] is not JsonValue current ||
             !current.TryGetValue<int>(out var gateRound) || gateRound != round || gate["clarification"] is not JsonObject asked)
             throw ApiError.Conflict("The question has changed. Reload the run and review the current question.");
-        var optionId = body.OptionId;
+        var repair = Text(gate["questionSource"]) == ReviewRepair.QuestionSource;
+        var optionId = repair ? body.OptionId ?? ExplainOption : body.OptionId;
         var answerText = body.Text?.Trim();
         if (optionId is not null && !asked["options"]!.AsArray().OfType<JsonObject>().Any(option => Text(option["id"]) == optionId))
             throw ApiError.BadRequest("Select one of the offered options.");
         if (answerText is not null && (!PlainText(answerText, 1, 2000, out answerText, owner: true) ||
             asked["allowFreeText"]?.GetValue<bool>() != true))
             throw ApiError.BadRequest("Write an answer of up to 2000 characters, only when the question allows free text.");
+        if (repair && optionId == ExplainOption && answerText is null)
+            throw ApiError.BadRequest("Write the explanation the coder should use.");
         if (optionId is null && answerText is null)
             throw ApiError.BadRequest("Select an option or write an answer.");
         var answer = new JsonObject();
         if (optionId is not null) answer["optionId"] = optionId;
         if (answerText is not null) answer["text"] = answerText;
+        var storedQuestion = (JsonObject)asked.DeepClone();
+        if (repair)
+        {
+            storedQuestion["source"] = ReviewRepair.QuestionSource;
+            storedQuestion["correctionRound"] = gate["correctionRound"]!.DeepClone();
+            storedQuestion["findings"] = gate["findings"]?.DeepClone() ?? new JsonArray();
+            storedQuestion["reason"] = gate["reason"]?.DeepClone();
+        }
         await db.Execute("""
             INSERT INTO studio_run_clarifications(run_id,node_id,round,request_id,gate_token,question,answer,answered_by)
             VALUES(@p0,@p1,@p2,@p3,@p4,@p5::jsonb,@p6::jsonb,@p7)
-            """, ct, runId, nodeId, round, body.RequestId, gateToken, asked.ToJsonString(), answer.ToJsonString(), actor.Id);
-        var step = new JsonObject { ["status"] = "queued" };
-        var retained = ReviewRepair.Snapshot(run.Steps[nodeId] as JsonObject, ReviewRepair.InitialRetrySnapshotField) ?? ReviewRepair.Snapshot(gate);
-        if (retained is { } snapshot)
-            step[ReviewRepair.InitialRetrySnapshotField] = snapshot;
-        run.Steps[nodeId] = step;
+            """, ct, runId, nodeId, round, body.RequestId, gateToken, storedQuestion.ToJsonString(), answer.ToJsonString(), actor.Id);
+        if (repair)
+            ReviewRepair.ResumeAfterAnswer(run.Steps, nodeId, new ReviewRepair.OwnerDecision(optionId == SkipOption, actor.Username, actor.Id, round,
+                optionId == SkipOption ? answerText : null));
+        else
+        {
+            var step = new JsonObject { ["status"] = "queued" };
+            var retained = ReviewRepair.Snapshot(run.Steps[nodeId] as JsonObject, ReviewRepair.InitialRetrySnapshotField) ?? ReviewRepair.Snapshot(gate);
+            if (retained is { } snapshot)
+                step[ReviewRepair.InitialRetrySnapshotField] = snapshot;
+            run.Steps[nodeId] = step;
+        }
         var updated = await db.One($"""
             UPDATE studio_runs SET status='queued',pending_node=NULL,steps=@p0::jsonb,error=NULL,updated_at=now()
             WHERE id=@p1 RETURNING {Runs.Fields}

@@ -1,4 +1,5 @@
 using System.Net.Http.Headers;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Studio.Engine;
@@ -64,6 +65,7 @@ internal sealed class RunWorker(RunQueue queue, ActionOperations actions, Subflo
             string? nodeId;
             string next;
             string? error = null;
+            string? gateNode = null;
             if (staging is not null)
             {
                 nodeId = staging.Stage.NodeId;
@@ -90,7 +92,16 @@ internal sealed class RunWorker(RunQueue queue, ActionOperations actions, Subflo
                     : await ExecuteRemote(claim, node, node["config"]!.AsObject(), completed, lease.Token,
                         repair.DispatchRequest, repair.TestIds, prepareEvidence: RepairEvidence,
                         correctionCoder: type == "coder" ? repair.CoderOverride : null);
-                (next, error) = ReviewRepair.Advance(steps, repair, type, result, claim.Graph, claim.AgentProfiles);
+                ReviewRepair.Transition? transition = null;
+                if (ReviewRepair.CanAskOwner(steps, repair, type, result, claim.AgentProfiles))
+                {
+                    var state = await Clarifications.Load(store, claim.Run.Id, repair.OwnerId, eligible: true, lease.Token);
+                    if (Clarifications.RepairGate(repair.Request, result, ReviewRepair.OffersSkip(steps, repair), state) is { } gate)
+                        transition = ReviewRepair.AskOwner(steps, repair, result, gate);
+                }
+                transition ??= ReviewRepair.Advance(steps, repair, type, result, claim.Graph, claim.AgentProfiles);
+                (next, error) = transition;
+                gateNode = transition.PendingNodeId;
             }
             else
             {
@@ -190,7 +201,7 @@ internal sealed class RunWorker(RunQueue queue, ActionOperations actions, Subflo
             }
             var pending = next is "waiting_connection" or "waiting_approval" or "waiting_external" or "interrupted" ||
                 next == "failed" && steps[nodeId ?? ""]?["output"] is JsonObject details &&
-                (details.ContainsKey("operationId") || details.ContainsKey("retryable")) ? nodeId : null;
+                (details.ContainsKey("operationId") || details.ContainsKey("retryable")) ? gateNode ?? nodeId : null;
             if (next == "failed")
                 error ??= "A workflow step failed. Review the step evidence.";
             await queue.Save(claim with { Run = claim.Run with { Steps = steps } }, next, pending, error, lease.Token);
@@ -398,6 +409,19 @@ internal sealed class RunWorker(RunQueue queue, ActionOperations actions, Subflo
             stopped["retryable"] = true;
             return Result("interrupted", stopped);
         }
+        if (config["mode"]?.GetValue<string>() is "draft-pr" or "approved-pr" or "merge-pr")
+        {
+            var reviewed = claim.Run.Steps.Select(pair => pair.Value?["output"]).OfType<JsonObject>()
+                .Where(output => output["skippedFindings"] is JsonArray).Select(output => ReviewRepair.Snapshot(output)).FirstOrDefault(item => item is not null);
+            var original = config["body"] is JsonValue text && text.TryGetValue<string>(out var configured) ? configured : $"Reviewed Studio snapshot `{reviewed}`.";
+            if (reviewed is not null && SkippedFindingsSection(claim.Run.Steps, MaxPullRequestBody - original.Length) is { } skipped)
+            {
+                node = node.DeepClone().AsObject();
+                config = node["config"] as JsonObject ?? new JsonObject();
+                node["config"] = config;
+                config["body"] = original + skipped;
+            }
+        }
         var result = await ExecuteRemote(claim, node, config, completed, ct, recheckMerge: recheck || stagingRecheck,
             staging: staging?.Source, prepareEvidence: prepareEvidence);
         var status = result["status"]!.GetValue<string>();
@@ -431,6 +455,53 @@ internal sealed class RunWorker(RunQueue queue, ActionOperations actions, Subflo
             result["output"] = waiting;
         }
         return result;
+    }
+
+    /// <summary>The pull request body section for review findings the project owner chose to skip, or null when none were skipped.</summary>
+    internal static string? SkippedFindingsSection(JsonObject steps, int limit)
+    {
+        limit = Math.Min(limit, 4000);
+        var findings = steps.Select(pair => pair.Value?["output"]).OfType<JsonObject>().Where(output => output["ownerDecision"] is JsonObject)
+            .SelectMany(output => (output["skippedFindings"] as JsonArray)?.Select(item => item is JsonValue value && value.TryGetValue<string>(out var text) ? text : null) ?? [])
+            .Where(item => item is not null).Select(item => Clarifications.Collapse(item!, 300)).Where(item => item.Length > 0).ToArray();
+        if (findings.Length == 0)
+            return null;
+        var section = new StringBuilder("\n\nSkipped review findings (project owner decision in Studio):");
+        var header = section.Length;
+        foreach (var finding in findings)
+        {
+            var line = "\n- " + finding;
+            if (section.Length + line.Length > limit)
+                break;
+            section.Append(line);
+        }
+        return section.Length > header ? section.ToString() : null;
+    }
+
+    private const int MaxPullRequestBody = 16_384;
+
+    /// <summary>The owner's skip decision for the snapshot being delivered, sent so the runner can accept it in place of review evidence.</summary>
+    internal static JsonObject? ReviewOverride(JsonObject graph, JsonObject completed)
+    {
+        var coders = graph["nodes"]!.AsArray().OfType<JsonObject>().Where(item => item["type"]?.GetValue<string>() == "coder")
+            .Select(item => ReviewRepair.Snapshot(completed[item["id"]!.GetValue<string>()]?["output"] as JsonObject)).Where(item => item is not null).ToHashSet();
+        foreach (var (id, step) in completed)
+        {
+            if (step?["output"] is not JsonObject output || output["ownerDecision"] is not JsonObject decision ||
+                decision["decision"]?.GetValue<string>() != "skip_findings" || ReviewRepair.Snapshot(output) is not { } snapshot || !coders.Contains(snapshot))
+                continue;
+            var findings = (output["skippedFindings"] as JsonArray)?.Select(item => item is JsonValue value && value.TryGetValue<string>(out var text) ? text : null)
+                .Where(item => item is not null).Select(item => Clarifications.Collapse(item!, 2000)).Where(item => item.Length > 0).Take(20)
+                .Select(item => (JsonNode)item).ToArray() ?? [];
+            if (findings.Length == 0 || decision["actorId"] is not JsonValue actor || decision["decidedAt"] is not JsonValue decided)
+                continue;
+            return new JsonObject
+            {
+                ["reviewerId"] = id, ["snapshot"] = snapshot, ["decision"] = "skip_findings", ["actorId"] = actor.ToString(),
+                ["decidedAt"] = decided.ToString(), ["skippedFindings"] = new JsonArray(findings)
+            };
+        }
+        return null;
     }
 
     private static JsonObject UnidentifiedPullRequest(JsonObject output)
@@ -674,6 +745,11 @@ internal sealed class RunWorker(RunQueue queue, ActionOperations actions, Subflo
             body["projectContext"] = frozenContext;
         if (clarification is not null)
             body["clarification"] = Clarifications.Payload(clarification);
+        if (type == "coder" && repair is { MergeConflict: null } && staging is null &&
+            await Clarifications.RepairPayload(store, claim.Run.Id, repair, ct) is { } explained)
+            body["repairClarification"] = explained;
+        if (type == "deliver" && ReviewOverride(claim.Graph, completed) is { } reviewOverride)
+            body["reviewOverride"] = reviewOverride;
         if (type == "staff")
         {
             body.Remove("source");

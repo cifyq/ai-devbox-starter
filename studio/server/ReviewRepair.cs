@@ -16,6 +16,8 @@ internal static partial class ReviewRepair
     private const int HardRoundLimit = Graph.MaxCorrectionRoundLimit;
     private const string PatchApplyFailed = "patch_apply_failed";
     private const string FormatInvalid = "correction_format_invalid";
+    private const string CannotImplement = "coder_cannot_implement";
+    internal const string QuestionSource = "repair_cannot_implement";
     private const string LegacyFormatSummary = "Provide a bounded Git diff or an explicit evidence-only correction reason.";
     private const string InvalidReviewSummary = "The native reviewer did not return a valid review verdict and findings.";
     internal const string ConnectionUnavailable = "correction_connection_unavailable";
@@ -47,7 +49,12 @@ internal static partial class ReviewRepair
                 ? Request with { MergeConflict = Conflict } : Request;
     }
 
-    internal sealed record Transition(string Status, string? Error = null);
+    internal sealed record Transition(string Status, string? Error = null)
+    {
+        /// <summary>The step that holds the gate when it is not the dispatched step (a repair question waits on the reviewer).</summary>
+        public string? PendingNodeId { get; init; }
+    }
+    internal sealed record OwnerDecision(bool Skip, string Actor, Guid ActorId, int ClarificationRound, string? Note);
     internal sealed record Recovery(Checkpoint Checkpoint, string FailedNodeId, bool CanRetryStep, bool CanContinue,
         bool CanContinueAutomatically, int NextRound, int HistoryLength);
     private sealed record StoppedCheckpoint(Checkpoint Checkpoint, bool RoundStarted);
@@ -265,6 +272,75 @@ internal static partial class ReviewRepair
                 ? "The manually requested correction round did not pass. Review its findings and test results."
                 : ExhaustedMessage(roundLimit), checkpoint);
         return Queue(reviewer, next);
+    }
+
+    /// <summary>
+    /// True when a standard correction coder reported it cannot implement the findings without changing anything,
+    /// so the owner may be asked instead of stopping the run.
+    /// </summary>
+    public static bool CanAskOwner(JsonObject steps, Checkpoint checkpoint, string type, JsonObject result, JsonObject profiles)
+    {
+        if (type != "coder" || checkpoint.Position != 0 || checkpoint.Conflict is not null || checkpoint.DeliveryId is not null ||
+            checkpoint.Request.MergeConflict is not null || Text(result["status"]) != "failed" ||
+            result["output"] is not JsonObject output || Text(output["errorCode"]) != CannotImplement ||
+            string.IsNullOrWhiteSpace(Text(output["reason"])) || Snapshot(output) != checkpoint.Request.ExpectedSnapshot ||
+            !IsUnchanged(output) || HasRecordedEffects(output) || steps[checkpoint.OwnerId]?["repairHistory"] is not JsonArray history)
+            return false;
+        return CanReplayRole(profiles, checkpoint.Request.CoderId) && CanReplaySequence(profiles, history, checkpoint.OrdinaryNodes);
+    }
+
+    /// <summary>Skipping is only offered for reviewer findings on the tested snapshot, never for a test-origin round.</summary>
+    public static bool OffersSkip(JsonObject steps, Checkpoint checkpoint)
+    {
+        var last = (steps[checkpoint.OwnerId]?["repairHistory"] as JsonArray)?.OfType<JsonObject>()
+            .LastOrDefault(entry => Text(entry["type"]) == "reviewer");
+        var output = last?["output"] as JsonObject;
+        return Text(output?["verdict"]) == "request_changes" && Snapshot(output) == checkpoint.Request.ExpectedSnapshot &&
+            Findings(output) is { } findings && findings.SequenceEqual(checkpoint.Request.Findings);
+    }
+
+    /// <summary>Records the coder's report and parks the run on the reviewer step with the owner's question.</summary>
+    public static Transition AskOwner(JsonObject steps, Checkpoint checkpoint, JsonObject result, JsonObject gate)
+    {
+        var reviewer = steps[checkpoint.OwnerId]!.AsObject();
+        AddHistory(reviewer["repairHistory"]!.AsArray(), checkpoint.Request.Round, checkpoint.Request.CoderId, "coder", result);
+        reviewer["status"] = "waiting_approval";
+        reviewer["output"] = gate;
+        reviewer["repairState"] = "active";
+        return new Transition("waiting_approval") { PendingNodeId = checkpoint.OwnerId };
+    }
+
+    /// <summary>Applies the owner's answer to the gated reviewer. The repair checkpoint stays for an explanation and is removed by a skip.</summary>
+    public static void ResumeAfterAnswer(JsonObject steps, string ownerId, OwnerDecision decision)
+    {
+        var request = Pending(steps)!.Request;
+        var reviewer = steps[ownerId]!.AsObject();
+        var last = reviewer["repairHistory"]!.AsArray().OfType<JsonObject>().LastOrDefault(entry => Text(entry["type"]) == "reviewer");
+        reviewer["output"] = last?["output"]?.DeepClone();
+        if (!decision.Skip)
+        {
+            reviewer["status"] = "pending";
+            return;
+        }
+        var owner = new JsonObject
+        {
+            ["decision"] = "skip_findings",
+            ["actor"] = decision.Actor,
+            ["actorId"] = decision.ActorId,
+            ["decidedAt"] = DateTimeOffset.UtcNow,
+            ["correctionRound"] = request.Round,
+            ["clarificationRound"] = decision.ClarificationRound
+        };
+        if (decision.Note is not null)
+            owner["note"] = decision.Note;
+        var output = reviewer["output"] as JsonObject ?? new JsonObject();
+        output["skippedFindings"] = JsonSerializer.SerializeToNode(request.Findings, Api.JsonOptions);
+        output["ownerDecision"] = owner;
+        reviewer["output"] = output;
+        reviewer["status"] = "succeeded";
+        reviewer["repairState"] = "skipped";
+        reviewer.Remove(CheckpointField);
+        reviewer.Remove(StoppedCheckpointField);
     }
 
     private static string HardLimitMessage() =>
@@ -581,6 +657,8 @@ internal static partial class ReviewRepair
                     }
                 };
             }
+            else if (Text(failure?["type"]) == "coder" && Text(failure?["output"]?["errorCode"]) == CannotImplement)
+                AddTestFailureEvidence(evidence, priorRound.LastOrDefault(entry => Text(entry["type"]) != "coder"), checkpoint.Request.ExpectedSnapshot);
             else
                 AddTestFailureEvidence(evidence, failure, checkpoint.Request.ExpectedSnapshot);
         }
