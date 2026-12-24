@@ -8,7 +8,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
-from contracts import tracker_task_key
+from contracts import tracker_task_key, validate_review_override
 import project_context
 import repository
 from common import (
@@ -228,6 +228,9 @@ def validate_branch(value):
     repository.git("check-ref-format", f"refs/heads/{value}", message="The pull request base branch is invalid.")
 
 
+SKIP_NOTE = " The project owner chose to skip the reviewer's findings."
+
+
 def deliver(payload):
     config = payload["node"]["config"]
     mode = config.get("mode", "diff")
@@ -243,19 +246,25 @@ def deliver(payload):
     revision, base_revision = repository.snapshot(), repository.snapshot(repository.BASE)
     if revision == base_revision:
         raise JobError("The run has no changes to deliver.")
-    if not repository.has_review(revision):
+    override = payload.get("reviewOverride")
+    if override is not None:
+        validate_review_override(override)
+    overridden = override is not None and override["snapshot"] == revision
+    if not (overridden or repository.has_review(revision)):
         raise JobError("A completed independent review is required for this exact snapshot.")
+    used = {"reviewOverride": {k: override[k] for k in ("reviewerId", "decision", "actorId")}} if overridden and not repository.has_review(revision) else {}
+    note = SKIP_NOTE if used else ""
     if not repository.has_passing_tests(revision):
         raise JobError("Passing test evidence is required for this exact snapshot.")
     patch = artifact("diff", "studio.patch", repository.diff(base_revision, revision))
     if mode == "diff":
-        return outcome("succeeded", "Exported the reviewed Git diff.", [patch], snapshot=revision)
+        return outcome("succeeded", "Exported the reviewed Git diff." + note, [patch], snapshot=revision, **used)
     source = payload["source"]
     if source["kind"] != "git":
         raise JobError("Pull request delivery requires a registered HTTPS Git repository.")
     if mode == "approved-pr" and not payload.get("approved"):
-        return outcome("waiting_approval", "Approve the reviewed snapshot to publish its pull request.",
-                       [patch], snapshot=revision)
+        return outcome("waiting_approval", "Approve the reviewed snapshot to publish its pull request." + note,
+                       [patch], snapshot=revision, **used)
     conn = payload["connections"][0]
     repository.credential_environment(source["location"], conn)
     base = config.get("base")
@@ -279,5 +288,5 @@ def deliver(payload):
     else:
         create = azure_request if conn["provider"] == "azure-devops" else github_request
         url = create(source, revision, base_revision, conn, branch, title or DEFAULT_PULL_REQUEST_TITLE, body, base, draft)
-    return outcome("succeeded", "Published the reviewed pull request.", [patch, artifact("link", "pull-request", url)],
-                   snapshot=revision, pullRequestUrl=url, draft=draft)
+    return outcome("succeeded", "Published the reviewed pull request." + note, [patch, artifact("link", "pull-request", url)],
+                   snapshot=revision, pullRequestUrl=url, draft=draft, **used)

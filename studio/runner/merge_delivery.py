@@ -9,8 +9,9 @@ from uuid import UUID
 
 import repository
 from common import JobError, SNAPSHOT_ID, artifact, azure_git_parts, origin, outcome, string_value
+from contracts import validate_review_override
 from connectors import (
-    azure_authorization, checked_path, jira_body, jira_title, json_request, query, tracker_task_key, validate_branch,
+    SKIP_NOTE, azure_authorization, checked_path, jira_body, jira_title, json_request, query, tracker_task_key, validate_branch,
 )
 
 
@@ -227,11 +228,17 @@ def merge_delivery(payload):
         raise JobError("The corrected pull request does not start from the pinned deployed commit.")
     if revision == reviewed_base:
         raise JobError("The run has no changes to deliver.")
-    if not repository.has_review(revision) or not repository.has_passing_tests(revision):
+    override = payload.get("reviewOverride")
+    if override is not None:
+        validate_review_override(override)
+    overridden = override is not None and override["snapshot"] == revision and not repository.has_review(revision)
+    if not (overridden or repository.has_review(revision)) or not repository.has_passing_tests(revision):
         raise JobError("An independent review and passing test evidence are required for this exact snapshot.")
 
     artifacts = [artifact("diff", "studio.patch", repository.diff(reviewed_base, revision))]
     details = {"snapshot": revision, "draft": False}
+    if overridden:
+        details["reviewOverride"] = {key: override[key] for key in ("reviewerId", "decision", "actorId")}
     if previous := repository.previous_conflict_link(node["id"]):
         artifacts.append(artifact("link", "superseded-pull-request", previous))
         details["supersedesPullRequestUrl"] = previous
@@ -243,7 +250,7 @@ def merge_delivery(payload):
     marker = f"<!-- studio-merge:{nonce} -->"
 
     def result(state, summary):
-        return outcome("failed" if state == "blocked" else "succeeded", summary, artifacts,
+        return outcome("failed" if state == "blocked" else "succeeded", summary + (SKIP_NOTE if overridden else ""), artifacts,
                        mergeState=state, **details)
 
     def save_link(number):

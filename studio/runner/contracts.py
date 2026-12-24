@@ -7,7 +7,9 @@ import json
 import re
 import unicodedata
 
-from common import JobError, object_value
+from datetime import datetime
+
+from common import JobError, identifier, object_value
 
 JIRA_KEY = re.compile(r"\A[A-Z][A-Z0-9_]*-[1-9][0-9]*\Z")
 CONTEXT_LIMIT = 16_384
@@ -107,4 +109,62 @@ def validate_clarification(value):
             plain_text(answer["label"], "An answer label", 1, 120)
         if "text" in answer:
             plain_text(answer["text"], "An answer", 1, MAX_ANSWER_TEXT, newlines=True, owner=True)
+    return value
+
+
+def _model_text(value, label, high):
+    """Model- or reviewer-written text: plain_text rules plus no lone surrogates."""
+    plain_text(value, label, 1, high)
+    if any(unicodedata.category(char) == "Cs" for char in value):
+        raise JobError(f"{label} must not contain surrogate characters.")
+    return value
+
+
+def validate_repair_clarification(value):
+    """Validate the server's owner explanation for a coder that reported it could not finish a correction."""
+    message = "The repair clarification is invalid."
+    if (not isinstance(value, dict) or value.keys() != {"correctionRound", "answers"}
+            or type(value["correctionRound"]) is not int or not 1 <= value["correctionRound"] <= 10
+            or not isinstance(value["answers"], list) or not 1 <= len(value["answers"]) <= 2):
+        raise JobError(message)
+    for item in value["answers"]:
+        if (not isinstance(item, dict) or item.keys() != {"round", "question", "findings", "answer"}
+                or type(item["round"]) is not int or not 1 <= item["round"] <= 10
+                or not isinstance(item["findings"], list) or len(item["findings"]) > 20
+                or not isinstance(item["answer"], dict) or item["answer"].keys() != {"optionId", "label", "text"}):
+            raise JobError(message)
+        _model_text(item["question"], "A repair question", 1000)
+        for finding in item["findings"]:
+            _model_text(finding, "A repair finding", 2000)
+        answer = item["answer"]
+        if not isinstance(answer["optionId"], str) or not OPTION_ID.fullmatch(answer["optionId"]):
+            raise JobError(message)
+        plain_text(answer["label"], "An answer label", 1, 120)
+        plain_text(answer["text"], "An answer", 1, MAX_ANSWER_TEXT, newlines=True, owner=True)
+    return value
+
+
+SKIP_SNAPSHOT = re.compile(r"[0-9a-f]{40}\Z")
+
+
+def validate_review_override(value):
+    """Validate the server's owner decision to skip reviewer findings for one exact snapshot."""
+    message = "The review override is invalid."
+    if (not isinstance(value, dict)
+            or value.keys() != {"reviewerId", "snapshot", "decision", "actorId", "decidedAt", "skippedFindings"}
+            or not isinstance(value["snapshot"], str) or not SKIP_SNAPSHOT.fullmatch(value["snapshot"])
+            or value["decision"] != "skip_findings"
+            or not isinstance(value["skippedFindings"], list) or not 1 <= len(value["skippedFindings"]) <= 20):
+        raise JobError(message)
+    identifier(value["reviewerId"], "review override reviewer")
+    plain_text(value["actorId"], "The review override actor", 1, 200)
+    decided = value["decidedAt"]
+    try:
+        if not isinstance(decided, str) or len(decided) > 64:
+            raise ValueError
+        datetime.fromisoformat(decided.replace("Z", "+00:00") if decided.endswith("Z") else decided)
+    except ValueError:
+        raise JobError(message) from None
+    for finding in value["skippedFindings"]:
+        _model_text(finding, "A skipped finding", 2000)
     return value
