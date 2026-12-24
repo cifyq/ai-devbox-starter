@@ -99,6 +99,7 @@ class Dispatch(unittest.TestCase):
             "nul": dict(QUESTION, options=[{"id": "a", "label": "x\x00"}]),
             "bidi override": dict(QUESTION, question="safe \u202etxt.exe"),
             "zero width": dict(QUESTION, options=[{"id": "a", "label": "a\u200bb"}]),
+            "lone surrogate": dict(QUESTION, options=[{"id": "a", "label": "a\ud800b"}]),
             "nothing to choose": {"question": "Ne yapayım?", "options": [], "allowFreeText": False},
             "free text not boolean": dict(QUESTION, allowFreeText="yes"),
         }
@@ -218,7 +219,7 @@ class BrokerForwarding(unittest.TestCase):
         self.assertEqual(forwarded_context({"clarification": None}, "coder"), {})
         owner_text = dict(ANSWER, answer={"text": "emoji \U0001F468\u200d\U0001F469 ok\nsecond line"})
         forwarded_context({"clarification": dict(value, answers=[owner_text])}, "coder")
-        for bad in (dict(value, answers=[dict(ANSWER, question="a\u202eb")]), dict(value, extra=1), dict(value, allowed="yes"), dict(value, answers=[dict(ANSWER, extra=1)]),
+        for bad in (dict(value, answers=[dict(ANSWER, question="a\u202eb")]), dict(value, answers=[dict(ANSWER, answer={"text": "a\ud800b"})]), dict(value, extra=1), dict(value, allowed="yes"), dict(value, answers=[dict(ANSWER, extra=1)]),
                     dict(value, answers=[dict(ANSWER, answer={})]), dict(value, answers=[dict(ANSWER, question="")]),
                     dict(value, answers=[dict(ANSWER, options=[{"id": "BAD", "label": "x"}])]), [], "x"):
             with self.subTest(bad=str(bad)[:40]), self.assertRaises(JobError):

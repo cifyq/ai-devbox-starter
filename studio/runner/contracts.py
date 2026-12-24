@@ -43,7 +43,7 @@ MAX_ANSWER_TEXT = 2000
 
 
 def plain_text(value, label, low, high, *, newlines=False, owner=False):
-    """Plain text of low..high characters without control characters.
+    """Plain text of low..high characters without control characters or lone surrogates.
 
     Text written by the model also rejects invisible format characters (bidi overrides, zero-width); text
     typed by the owner (``owner=True``) may contain them, for example in emoji sequences.
@@ -52,7 +52,7 @@ def plain_text(value, label, low, high, *, newlines=False, owner=False):
         raise JobError(f"{label} must be plain text of {low} to {high} characters.")
     for char in value:
         category = unicodedata.category(char)
-        if category == "Cc" and not (newlines and char in "\n\t") or category == "Cf" and not owner:
+        if category == "Cs" or category == "Cc" and not (newlines and char in "\n\t") or category == "Cf" and not owner:
             raise JobError(f"{label} must not contain control or invisible formatting characters.")
     return value
 

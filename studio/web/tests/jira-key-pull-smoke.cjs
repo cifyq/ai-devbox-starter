@@ -36,7 +36,6 @@ async function jiraKeyPullSmoke(browser, base) {
   }
   const previewCalls = []
   let publishedVersion = 1
-  const publishedReads = []
   const starts = []
   let startFailure
   const pulledRun = { id: 'pulled-run', flowId: 'jira-flow', version: 1, status: 'succeeded', createdAt: '2026-12-24T10:00:00Z', updatedAt: '2026-12-24T10:00:00Z',
@@ -69,7 +68,6 @@ async function jiraKeyPullSmoke(browser, base) {
       const published = /^\/flows\/([^/]+)\/published$/.exec(tail ?? '')
       if (published) {
         const item = flows.find(candidate => candidate.id === published[1])
-        publishedReads.push(published[1])
         return reply({ version: publishedVersion, graph: item.graph, connectionIds: { codex: codex.id, delivery: writer.id }, source })
       }
       if (tail === '/runs/jira' && req.method() === 'POST') {
@@ -188,10 +186,11 @@ async function jiraKeyPullSmoke(browser, base) {
     const staleText = 'Yayımlanan akış değişti. Güncel akışı yükleyip görevi yeniden başlatın.'
     startFailure = [409, staleText]
     publishedVersion = 2
-    const readsBefore = publishedReads.length
+    // The reload is scheduled in the same render as the error text, so wait for the request itself.
+    const reloaded = page.waitForRequest(request => /published/.test(request.url()) && request.method() === 'GET')
     await dialog.getByRole('button', { name: 'Çalıştır', exact: true }).click()
     await dialog.getByText(staleText, { exact: true }).waitFor()
-    assert.ok(publishedReads.length > readsBefore)
+    await reloaded
     startFailure = undefined
     publishedVersion = 1
 

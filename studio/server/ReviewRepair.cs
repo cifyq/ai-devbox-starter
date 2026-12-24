@@ -326,8 +326,8 @@ internal static partial class ReviewRepair
         {
             ["decision"] = "skip_findings",
             ["actor"] = decision.Actor,
-            ["actorId"] = decision.ActorId,
-            ["decidedAt"] = DateTimeOffset.UtcNow,
+            ["actorId"] = decision.ActorId.ToString(),
+            ["decidedAt"] = DateTimeOffset.UtcNow.ToString("O"),
             ["correctionRound"] = request.Round,
             ["clarificationRound"] = decision.ClarificationRound
         };

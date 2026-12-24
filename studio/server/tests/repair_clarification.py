@@ -202,6 +202,9 @@ class RepairClarifications(unittest.TestCase):
         self.assertEqual(('skip_findings', 'studio-admin', 1, 1, 'Known gap.'),
                          (decision['decision'], decision['actor'], decision['correctionRound'], decision['clarificationRound'], decision['note']))
         self.assertTrue(decision['actorId'] and decision['decidedAt'])
+        self.assertEqual(str, type(decision['actorId']))
+        self.assertRegex(decision['decidedAt'], r'^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:\d\d)$')
+        uuid.UUID(decision['actorId'])
         body = self.dispatches(run, 'deliver')[0]['node']['config']['body']
         self.assertEqual(f'Reviewed Studio snapshot `{ORIGINAL}`.\n\nSkipped review findings (project owner decision in Studio):\n'
                          '- Fix A spans two lines\n- Fix B', body)
