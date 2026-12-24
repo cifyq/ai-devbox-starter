@@ -72,7 +72,11 @@ def definitions(directory, *, allow_legacy=False):
             if key in seen:
                 raise InvalidVerification(f"Verification check ID repeats: {key}")
             seen.add(key)
-            criterion = string_value(item["criterion"], "Verification criterion", 240)
+            criterion = item["criterion"]
+            if not isinstance(criterion, str) or not criterion.strip() or len(criterion) > 240 or "\x00" in criterion:
+                size = len(criterion) if isinstance(criterion, str) else 0
+                raise InvalidVerification(
+                    f"Verification criterion must be nonempty text of at most 240 characters: {key} has {size}.")
             if len(criterion.encode()) > 720:
                 raise InvalidVerification(f"Verification criterion exceeds the text limit: {key}")
             name = string_value(item["path"], "Verification path", 400)

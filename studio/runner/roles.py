@@ -10,6 +10,7 @@ import unicodedata
 
 import project_context
 import repository
+import verification
 from common import (
     ARTIFACT_LIMIT, CODEX_ONLY_COUNCIL, JobError, MissingConnection, artifact, bounded_reply_artifact,
     codex_council_wait, connection, council_mode, device_grant, json_line, object_value, outcome, profile_servers,
@@ -359,7 +360,7 @@ def no_code_change(reply):
 
 FENCE = re.compile(r"^```[ \t]*([A-Za-z0-9_+-]*)[ \t]*$")
 DIFF_LABELS = {"", "diff", "patch"}
-CODER_KINDS = ("no_code_change", "cannot_implement", "needs_input", "use_branch")
+CODER_KINDS = ("no_code_change", "cannot_implement", "needs_input", "use_branch", "unsupported_operation")
 BRANCH_ID = re.compile(r"branch-[0-9]+")
 
 
@@ -401,6 +402,9 @@ NO_MORE_QUESTIONS = "Do not ask further questions. Implement using any answers a
 ANSWER_GUIDANCE = {
     "start-fresh": "The owner chose to build the requested result from scratch; do not wait for the missing code.",
     "show-code": "The owner described where the code is in ownerAnswer.text.",
+    "code-only": ("The owner chose only the file-change part of the task. Do not implement, script or test the "
+                  "unsupported operation; deliver only the file changes the task asks for, or return "
+                  "cannot_implement if none remain."),
 }
 
 
@@ -457,10 +461,27 @@ def reply_json(source):
             return kind, validate_needs_input(content)
         except JobError as exc:
             return "invalid", f"the question is invalid: {str(exc).rstrip('.').lower()}"
+    if kind == "unsupported_operation":
+        return unsupported_reply(content)
     try:
         return kind, string_value(content, "Coder reason", 2000)
     except JobError:
         return "invalid", "the reason must be nonempty text of at most 2000 characters"
+
+
+def unsupported_reply(content):
+    """An unsupported_operation reply as (kind, {operation, codePart, report}), or ("invalid", reason)."""
+    if (not isinstance(content, dict) or content.keys() != {"operation", "codePart", "report"}
+            or not isinstance(content["operation"], str) or not isinstance(content["report"], str)
+            or type(content["codePart"]) is not bool):
+        return "invalid", "unsupported_operation must hold exactly operation, codePart and report"
+    operation = " ".join(visible(content["operation"]).split())
+    report = "".join(char for char in content["report"]
+                     if char in "\n\t" or unicodedata.category(char) not in ("Cc", "Cf", "Cs"))
+    report = report.strip()
+    if not 1 <= len(operation) <= 200 or not 1 <= len(report) <= 4000:
+        return "invalid", "the operation must be 1 to 200 characters and the report 1 to 4000 characters"
+    return "unsupported_operation", {"operation": operation, "codePart": content["codePart"], "report": report}
 
 
 def parse_coder_reply(reply, *, allow_no_change=False, allow_needs_input=False, branches=None):
@@ -572,6 +593,18 @@ def validate_coder_diff(diff):
     raise JobError("The native coder must return a complete, bounded unified Git diff.")
 
 
+UNSUPPORTED_RULE = (
+    "Studio only changes repository files and delivers that change (pull request, merge, deploy) in the workflow's "
+    "delivery step. Deleting or renaming files in the repository is a file change. Studio cannot delete, rename or "
+    "create remote branches or tags, change repository or provider settings, force-push or rewrite history, and "
+    "nothing you write is run against the remote. Never write scripts, tools or tests that perform such an operation.")
+UNSUPPORTED_REPLY = (
+    'If the task asks for such an operation, reply exactly {"unsupported_operation":{"operation":"short name",'
+    '"codePart":true,"report":"..."}} instead of a diff. codePart says whether the task also asks for file changes '
+    "you could deliver. report is plain text in the language of the user task that the owner can act on by hand; for "
+    "branch work, list the branches you would suggest and why, using only the runner's branch list in this prompt "
+    "(it shows only branches whose files differ from the target and has no merge status), and say the owner must "
+    "verify it.")
 INVENTORY_LIMIT = 6144
 DELIVERY_RULE = ("Delivery (push, pull request, merge, deploy) runs after you approve, in the workflow's delivery step. "
                  "Do not request evidence of a push or of the remote branch, and do not treat instructions such as "
@@ -640,6 +673,24 @@ def cannot_implement_question(reason):
                                  "options": CANNOT_OPTIONS, "allowFreeText": True})
 
 
+def unsupported_question(operation, code_part):
+    """The fixed Turkish question that replaces an unsupported_operation reply while asking is allowed."""
+    options = [{"id": "code-only", "label": "Yalnızca kod değişikliği kısmını yap",
+                "description": "Desteklenmeyen işlem yapılmaz ve bunun için araç yazılmaz; görevin dosya değişikliği "
+                               "gerektiren kısmı uygulanıp teslim edilir."}] if code_part else []
+    return validate_needs_input({
+        "question": (f"Bu görev Studio'nun yapamadığı bir işlem istiyor: {operation}. Studio yalnızca dosya değişikliği "
+                     "hazırlayıp teslim eder (çekme isteği, birleştirme, dağıtım); dalları veya etiketleri silemez, "
+                     "depo ayarlarını değiştiremez, zorla gönderim yapamaz ve geçmişi yeniden yazamaz. Kodlayıcının "
+                     "önerisi aşağıdaki raporda. Nasıl ilerleyelim?"),
+        "options": options, "allowFreeText": True})
+
+
+def code_only_chosen(clarification):
+    answers = sorted(clarification.get("answers", []), key=lambda entry: entry["round"])
+    return bool(answers) and answers[-1]["answer"].get("optionId") == "code-only"
+
+
 def reference_entry(node_id, repair=None, *, fallback=False):
     """The recorded reference branch of a coder node (or its repaired original), or None."""
     for key in (node_id, (repair or {}).get("coderId")):
@@ -657,6 +708,51 @@ def branch_search(inventory):
 
 def reference_output(entry):
     return {"referenceBranch": {key: entry[key] for key in ("id", "name", "revision")}} if entry else {}
+
+
+PATCH_ECHO_LIMIT = 60_000
+
+
+class PreflightUnusable(Exception):
+    """The verification validator failed for a reason the coder cannot fix (for example an operating-system error)."""
+
+
+def preflight_validate(directory):
+    try:
+        verification.definitions(directory)
+    except verification.InvalidVerification:
+        raise
+    except Exception:
+        raise PreflightUnusable from None
+
+
+def preflight_retry(payload, base_prompt, patch, rejected, retried, classify, node, directory, repair):
+    """One re-invocation after the runner rejected .studio/verification.json; returns (revision, verificationRetry).
+
+    The original patch is committed without validation whenever the retry cannot supply a valid diff.
+    """
+    error = bounded_text(str(rejected).rstrip("."), 600)
+    fixed = None
+    if not retried:  # Also set when the first invocation made tool calls.
+        prompt = (base_prompt + "\n\nThe runner rejected .studio/verification.json in your diff before testing: "
+                  f"{error}. Return the complete diff again against the same snapshot with that file fixed and "
+                  "every other change kept. A diff is required.")
+        if len(patch.encode()) <= PATCH_ECHO_LIMIT:
+            prompt += "\nYour previous diff:\n" + patch
+        reply, made_calls = invoke_role(payload, prompt)
+        kind, value = classify(reply, made_calls)
+        if kind == "diff" and not made_calls:
+            head = repository.git("rev-parse", "HEAD", cwd=directory).stdout.decode().strip()
+            try:
+                fixed = repository.record_patch(node["id"], value.rstrip("\n") + "\n", directory, repair,
+                                                preflight_validate)
+            except (JobError, PreflightUnusable):
+                fixed = None
+                repository.git("reset", "--hard", head, cwd=directory)
+    if fixed is not None:
+        return fixed, {"error": error, "fixed": True}
+    return (repository.record_patch(node["id"], patch.rstrip("\n") + "\n", directory, repair),
+            {"error": error, "fixed": False})
 
 
 def coder(payload, work):
@@ -684,6 +780,9 @@ def coder(payload, work):
         clarification = payload.get("clarification") if isinstance(payload.get("clarification"), dict) else {}
         ordinary = repair is None and staging is None and "profile" not in config
         may_ask = clarification.get("allowed") is True and ordinary
+        response += UNSUPPORTED_RULE + " "
+        if ordinary:
+            response += UNSUPPORTED_REPLY + " "
         if may_ask:
             response += ("Do not return cannot_implement. If you cannot implement the task as stated (for example the "
                          "code it refers to is missing), ask with needs_input and offer concrete options you could "
@@ -727,7 +826,7 @@ def coder(payload, work):
                 "accepted Council decision. Reuse the project's tests where possible. Commit .studio/verification.json "
                 'containing {"version":1,"checks":[{"id":"behavior-id","criterion":"Observable task requirement",'
                 '"kind":"dotnet-run","path":".studio/acceptance/Acceptance.csproj"}]}. '
-                "Include one to eight unique checks. Each check needs a short criterion and a literal in-repository "
+                "Include one to eight unique checks. Each check needs a criterion of at most 240 characters and a literal in-repository "
                 "file path. Supported kinds are dotnet-run (assertion console .csproj), dotnet-test (.csproj with TRX "
                 "reporting), node-test (Node's built-in test runner), python (assertion .py script) and shell "
                 "(checked-in .sh wrapper for an existing suite). The runner "
@@ -797,6 +896,13 @@ def coder(payload, work):
                         if option["id"] not in known:
                             return "invalid", "an option names a branch that is not listed"
                         option["label"] = visible(known[option["id"]]["name"])[:100] or option["id"]
+            elif kind == "unsupported_operation":
+                if not ordinary:
+                    return "invalid", "an unsupported-operation reply is not available for this step"
+                if code_only_chosen(clarification):
+                    return "invalid", "the owner already chose the code-only part"
+                value = {"operation": redact(value["operation"], secrets), "codePart": value["codePart"],
+                         "report": redact(value["report"], secrets)}
             elif kind == "cannot_implement" and may_ask:
                 cannot = value
                 return "invalid", ("asking the owner is available: return needs_input with options "
@@ -823,6 +929,16 @@ def coder(payload, work):
             return outcome("waiting_approval", "The coder needs an answer before continuing.", kind="clarification",
                            clarification=cannot_implement_question(reason), questionSource="cannot_implement",
                            reason=reason, snapshot=current, cli=cli, changed=False, **extra)
+        if kind == "unsupported_operation":
+            if may_ask:
+                return outcome("waiting_approval", "The coder needs an answer before continuing.", kind="clarification",
+                               clarification=unsupported_question(value["operation"], value["codePart"]),
+                               questionSource="unsupported_operation", operation=value["operation"],
+                               codePart=value["codePart"], report=value["report"],
+                               snapshot=current, cli=cli, changed=False, **extra)
+            return outcome("failed", f"The task asks for an operation Studio cannot perform: {value['operation']}",
+                           errorCode="unsupported_operation", reason=value["operation"], report=value["report"],
+                           snapshot=current, cli=cli, changed=False, **extra)
         if kind == "needs_input":
             return outcome("waiting_approval", "The coder needs an answer before continuing.", kind="clarification",
                            clarification=value, snapshot=current, cli=cli, changed=False, **extra)
@@ -868,8 +984,21 @@ def coder(payload, work):
                     repository.record_reference(node["id"], dict(extra["referenceBranch"]))
                 elif repository.recorded_reference(node["id"]):
                     repository.record_reference(node["id"], None)  # A stale record from a rejected earlier attempt.
+            validate = None
+            if payload.get("verificationMode") == "project":
+                validate = preflight_validate
             try:
-                revision = repository.record_patch(node["id"], patch.rstrip("\n") + "\n", directory, repair)
+                try:
+                    revision = repository.record_patch(node["id"], patch.rstrip("\n") + "\n", directory, repair, validate)
+                except verification.InvalidVerification as exc:
+                    revision = None
+                    rejected = exc
+                except PreflightUnusable:
+                    # The validator itself failed: commit as without a preflight; the test step reports its own error.
+                    revision = repository.record_patch(node["id"], patch.rstrip("\n") + "\n", directory, repair)
+                if revision is None:
+                    revision, extra["verificationRetry"] = preflight_retry(
+                        payload, prompt + listing, patch, rejected, retried or bool(calls), classify, node, directory, repair)
             except repository.PatchApplyError as exc:
                 if repair is None and staging is None and not calls:
                     saved = [bounded_reply_artifact(f"coder-reply-{number}.txt", text, secrets)
@@ -899,6 +1028,21 @@ def coder(payload, work):
                    [artifact("diff", "coder.patch", patch)], snapshot=revision, cli=cli, **metadata)
 
 
+REVIEW_BACKSTOP = (
+    'Studio delivers only file changes. If the diff adds scripts, tools or tests whose purpose is an operation outside '
+    "that (deleting or renaming remote branches or tags, changing repository settings, force-pushing, rewriting "
+    'history), request changes with one finding that starts with "Unsupported operation:" and asks to remove that '
+    "tooling. Do not review or request hardening of that tooling.")
+
+
+def review_suggestions(review):
+    """Non-blocking suggestions: nonempty strings only, at most 8, each at most 2000 characters."""
+    items = review.get("suggestions")
+    if not isinstance(items, list):
+        return []
+    return [bounded_text(item, 2000) for item in items if isinstance(item, str) and item.strip()][:8]
+
+
 def reviewer(payload):
     node = payload["node"]
     config = node["config"]
@@ -919,15 +1063,25 @@ def reviewer(payload):
         "Compare the assertions and observed results to the original brief, run input and accepted Council decisions. "
         "A manifest alone, an unexecuted test file or a passing exit code for unrelated assertions cannot establish "
         "acceptance. For incomplete evidence specify the missing assertion for the project's verifier and its manifest. "
-        "Return a JSON object with verdict (approve or request_changes), summary (string), and findings "
-        "(list of actionable findings as strings). Approve only if that list is empty. " + assembly["rule"]
+        "Return a JSON object with verdict (approve or request_changes), summary (string), findings (list of "
+        "strings) and optional suggestions (list of strings). Findings block delivery: use them only for defects "
+        "against the task, its acceptance criteria or accepted decisions, regressions, and failing or missing "
+        "verification. Put optional improvements and hardening the task does not ask for in suggestions; they never "
+        "block approval. Approve only if findings is empty. " + assembly["rule"]
         + " Request changes when the diff introduces another language or framework that the task does not "
         "explicitly require. Only if the task, run input or original brief explicitly requires it, add the optional "
-        'string field "stackChangeJustification" quoting at least 20 characters of that text verbatim. ' + DELIVERY_RULE
+        'string field "stackChangeJustification" quoting at least 20 characters of that text verbatim. ' + DELIVERY_RULE + " " + REVIEW_BACKSTOP
     ), revision)
     if repair := payload.get("repair"):
         prompt += (correction_evidence(repair)
-                   + "\nCheck that each prior finding is resolved using the current snapshot and new test evidence.")
+                   + f"\nThis is review correction round {repair.get('round')}. A finding may only be (1) a prior "
+                   "finding above that the current snapshot does not resolve, (2) a defect or regression the "
+                   "correction introduces, (3) a failing or missing verification result for the task, or (4) a "
+                   "defect against the task or its acceptance criteria that would make the delivered change fail. "
+                   "A prior finding is "
+                   "resolved when the correction does what it asked; do not re-raise it with stricter or additional "
+                   "requirements. Record every other observation, including new hardening of code you already "
+                   "reviewed, as a suggestion.")
         if "mergeConflict" in repair:
             branch, old_patch, _ = repository.conflict_evidence(repair)
             prompt += (f"\n\nThe target {branch} advanced since the previous review. Check that the new diff preserves "
@@ -965,6 +1119,8 @@ def reviewer(payload):
             reply = json.dumps(review, ensure_ascii=False)
     if stack_lock["status"] != "not_locked":
         extra["stackLock"] = stack_lock
+    if suggestions := review_suggestions(review):
+        extra["suggestions"] = suggestions
     approved = review["verdict"] == "approve" and not review["findings"]
     if approved:
         repository.record_review(node["id"], revision, cli)

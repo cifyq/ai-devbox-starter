@@ -279,7 +279,7 @@ def patch_rejection(check):
     return " ".join(sorted(details))
 
 
-def record_patch(node_id, patch, directory, repair=None):
+def record_patch(node_id, patch, directory, repair=None, validate=None):
     old = require_snapshot(repair["expectedSnapshot"]) if repair else snapshot()
     if repair and git("rev-parse", "HEAD", cwd=directory).stdout.decode().strip() != old:
         raise JobError("The coder checkout does not match the review correction.")
@@ -293,6 +293,12 @@ def record_patch(node_id, patch, directory, repair=None):
     git("apply", "--index", "--recount", "-", cwd=directory, data=patch.encode(), message=message)
     if git("diff", "--cached", "--quiet", cwd=directory, accepted=(0, 1)).returncode == 0:
         raise JobError("The coder proposed no changes to the project.")
+    if validate is not None:
+        try:
+            validate(directory)
+        except BaseException:
+            git("reset", "--hard", "HEAD", cwd=directory)
+            raise
     git("commit", "-m", "Apply Studio coder changes", cwd=directory)
     revision = git("rev-parse", "HEAD", cwd=directory).stdout.decode().strip()
     if len(diff(old, "HEAD", directory).encode()) > ARTIFACT_LIMIT:
