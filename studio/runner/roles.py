@@ -524,7 +524,11 @@ def validate_coder_diff(diff):
 
 
 INVENTORY_LIMIT = 6144
-CODER_REFERENCE_BUDGET, REVIEWER_REFERENCE_BUDGET = 30_000, 16_000
+DELIVERY_RULE = ("Delivery (push, pull request, merge, deploy) runs after you approve, in the workflow's delivery step. "
+                 "Do not request evidence of a push or of the remote branch, and do not treat instructions such as "
+                 "'push to main' as unmet; judge only the change and its verification.")
+# About 24k and 12k tokens: a branch of several 17 KB files fits in full beside the 42 KB snapshot context.
+CODER_REFERENCE_BUDGET, REVIEWER_REFERENCE_BUDGET = 96_000, 48_000
 CANNOT_OPTIONS = [
     {"id": "show-code", "label": "Kodun yerini göstereceğim",
      "description": "Kodun bulunduğu dalı, klasörü veya depoyu yanıt metnine yazın."},
@@ -868,7 +872,7 @@ def reviewer(payload):
         "(list of actionable findings as strings). Approve only if that list is empty. " + assembly["rule"]
         + " Request changes when the diff introduces another language or framework that the task does not "
         "explicitly require. Only if the task, run input or original brief explicitly requires it, add the optional "
-        'string field "stackChangeJustification" quoting at least 20 characters of that text verbatim.'
+        'string field "stackChangeJustification" quoting at least 20 characters of that text verbatim. ' + DELIVERY_RULE
     ), revision)
     if repair := payload.get("repair"):
         prompt += (correction_evidence(repair)

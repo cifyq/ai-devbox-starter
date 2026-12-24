@@ -549,7 +549,7 @@ def read_snapshot_texts(revision, names, limit=65_536):
 # credential), is best-effort and never fails the capture. Later reads are local only.
 BRANCH_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9/._-]{0,99}\Z")
 HEADS_LIMIT, KEPT_BRANCHES, PATH_LIMIT, POOL_LIMIT = 50, 10, 300, 64 * 1024 * 1024
-BLOB_LIMIT = 12_000
+BLOB_LIMIT = 64 * 1024
 
 
 DISCOVERY_SECONDS = 90  # Total cap: the job cannot see the broker's job timeout, so discovery bounds itself.
@@ -631,7 +631,7 @@ def scan_branches(source, env, revision, deadline):
                        ("remote.origin.url", remote), ("remote.origin.promisor", "true"), ("gc.auto", "0")):
         inventory_git("config", key, value)
     refspecs = [f"+refs/heads/{name}:refs/inventory/c{index}" for index, name in enumerate(names)]
-    inventory_git(*REMOTE_PROTOCOLS, "fetch", "--no-tags", "--depth=1", f"--filter=blob:limit={BLOB_LIMIT}",
+    inventory_git(*REMOTE_PROTOCOLS, "fetch", "--no-tags", "--depth=1", f"--filter=blob:limit={BLOB_LIMIT + 1}",
                   "origin", *refspecs, extra_env=env, timeout=left(60))
     inventory_git("config", "--unset-all", "remote.origin.url")
     counts = dict(line.split(": ", 1) for line in inventory_git("count-objects", "-v").stdout.decode().splitlines())
@@ -690,6 +690,16 @@ def branch_inventory():
     return {"version": 1, "status": "absent"}
 
 
+def reference_priority(path):
+    """Source files before tests and documentation, then the usual key-file order."""
+    parts = [part.lower() for part in Path(path).parts]
+    name = parts[-1]
+    secondary = (any(part in ("test", "tests", "acceptance", "docs", "doc", "__tests__") for part in parts[:-1])
+                 or name.startswith("test_") or "_test." in name or ".test." in name
+                 or name.endswith((".md", ".rst", ".txt")))
+    return (secondary, *context_priority(path))
+
+
 def reference_context(branch_id, budget, target):
     """Read-only text of one inventoried branch, from branches.git alone (no network)."""
     inventory = branch_inventory()
@@ -702,21 +712,23 @@ def reference_context(branch_id, budget, target):
         raise JobError("The reference branch inventory is invalid.")
     entries = {path: oid for path, oid in tree_blobs(inventory_git, revision).items() if shown_path(path)}
     changed = set(differing_paths(entries, tree_blobs(bare, target)))
-    order = sorted(changed, key=context_priority) + sorted(set(entries) - changed, key=context_priority)
+    order = sorted(changed, key=reference_priority) + sorted(set(entries) - changed, key=reference_priority)
     order = order[:PATH_LIMIT]
     present = {}
     batch = "".join(entries[path] + "\n" for path in order).encode()
     for oid, *info in (line.split() for line in inventory_git("cat-file", "--batch-check", data=batch).stdout.decode().splitlines()):
         if info[:1] == ["blob"] and int(info[1]) <= BLOB_LIMIT:
-            present[oid] = None
+            present[oid] = int(info[1])
     listing = cut_bytes("\n".join(sorted(order)), min(8000, budget // 4))
     text = f"Reference branch {item['name']} at {revision}.\n\nFiles (up to {PATH_LIMIT}):\n{listing}\n"
+    omitted = []
     for path in order:
-        if len(text.encode()) >= budget - 500:
-            break
         oid = entries[path]
         content = None
         if oid in present:
+            if len(text.encode()) + present[oid] + len(path.encode()) + 60 > budget - 300:
+                omitted.append(path)
+                continue
             blob = inventory_git("cat-file", "blob", oid).stdout
             if b"\0" not in blob:
                 try:
@@ -728,9 +740,16 @@ def reference_context(branch_id, budget, target):
         elif path not in changed:
             continue
         section = (f"\n--- Reference file {path} ---\n{content}\n" if content is not None
-                   else f"\n--- Reference file {path} (not fetched: >12 KB) ---\n")
-        if len(text.encode()) + len(section.encode()) <= budget:
+                   else f"\n--- Reference file {path} (not fetched: >{BLOB_LIMIT // 1024} KB) ---\n")
+        if len(text.encode()) + len(section.encode()) <= budget - 300:
             text += section
+        else:
+            omitted.append(path)
+    for path in omitted:
+        section = f"\n--- Reference file {path} (not shown: budget) ---\n"
+        if len(text.encode()) + len(section.encode()) > budget:
+            break
+        text += section
     return {"id": item["id"], "name": item["name"], "revision": revision}, cut_bytes(text, budget)
 
 

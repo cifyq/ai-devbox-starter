@@ -10,6 +10,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import repository
+import roles
 from common import JobError
 
 LOCAL_PROTOCOLS = ("-c", "protocol.allow=never", "-c", "protocol.file.allow=always")
@@ -109,14 +110,14 @@ class BranchInventory(unittest.TestCase):
         self.assertFalse((self.state / "branches.git").exists())
 
     def test_reference_context_never_contacts_the_remote_for_filtered_blobs(self):
-        self.commit({"big.txt": "B" * 20_000, "small.txt": "needle\n", "app.py": "print('other')\n"}, "other", "o")
+        self.commit({"big.txt": "B" * 70_000, "small.txt": "needle\n", "app.py": "print('other')\n"}, "other", "o")
         data = self.capture()
         target = repository.snapshot()
         entry, text = repository.reference_context("branch-1", 30_000, target)
         self.assertEqual(entry["name"], "other")
         self.assertIn("--- Reference file small.txt ---\nneedle", text)
         self.assertIn("--- Reference file app.py ---\nprint('other')", text)
-        self.assertIn("--- Reference file big.txt (not fetched: >12 KB) ---", text)
+        self.assertIn("--- Reference file big.txt (not fetched: >64 KB) ---", text)
         self.assertNotIn("BBBB", text)
         # The remote is gone and its URL is unset: reading must not need either.
         config = (self.state / "branches.git" / "config").read_text()
@@ -129,6 +130,25 @@ class BranchInventory(unittest.TestCase):
             repository.reference_context("branch-9", 30_000, target)
         with self.assertRaises(JobError):
             repository.reference_context("branch-1", 30_000, "0" * 40)
+
+    def test_incident_layout_fits_in_full_and_overflow_is_listed(self):
+        shop = "".join(f"def f{i}():\n    return {i}\n" for i in range(1400))[:17_307]
+        acceptance = "".join(f"def t{i}():\n    assert {i}\n" for i in range(1000))[:12_457]
+        (self.work / ".studio" / "acceptance").mkdir(parents=True)
+        self.commit({"_shop.py": shop, "shop.py": "x = 1\n" * 700, "README.md": "r" * 1416,
+                     ".studio/acceptance/test_shop.py": acceptance}, "other", "o")
+        self.capture()
+        target = repository.snapshot()
+        _, text = repository.reference_context("branch-1", roles.CODER_REFERENCE_BUDGET, target)
+        self.assertIn(f"--- Reference file _shop.py ---\n{shop}\n", text)
+        self.assertIn(f"--- Reference file .studio/acceptance/test_shop.py ---\n{acceptance}\n", text)
+        self.assertNotIn("not fetched", text)
+        # Source comes before tests and docs; what exceeds the budget is named, not silently dropped.
+        self.assertLess(text.index("--- Reference file _shop.py"), text.index("--- Reference file README.md"))
+        _, small = repository.reference_context("branch-1", 20_000, target)
+        self.assertLessEqual(len(small.encode()), 20_000)
+        self.assertIn(f"--- Reference file _shop.py ---\n{shop}", small)
+        self.assertIn("--- Reference file .studio/acceptance/test_shop.py (not shown: budget) ---", small)
 
     def test_reference_context_stays_within_any_budget_with_multibyte_paths(self):
         files = {f"{index:03d}-" + "\U0001f600" * 20 + ".txt": "x\n" for index in range(120)}

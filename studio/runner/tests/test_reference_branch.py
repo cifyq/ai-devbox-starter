@@ -109,6 +109,9 @@ class Reference(unittest.TestCase):
         self.assertEqual(self.context.call_args.args[1], roles.REVIEWER_REFERENCE_BUDGET)
         self.assertIn("reference branch python-src", self.prompts(invoke)[0])
         self.assertIn("print(1)", self.prompts(invoke)[0])
+        self.assertIn("runs after you approve, in the workflow's delivery step", self.prompts(invoke)[0])
+        self.assertIn("Do not request evidence of a push or of the remote branch", self.prompts(invoke)[0])
+        self.assertGreater(self.prompts(invoke)[0].index(roles.DELIVERY_RULE), self.prompts(invoke)[0].index("stackChangeJustification"))
         repair = {"round": 1, "coderId": "build", "reviewerId": "review", "expectedSnapshot": repository.snapshot(), "findings": ["x"]}
         _, invoke = self.run_node([diff()], dict(self.payload, repair=repair))
         self.assertEqual(self.context.call_args.args[1], roles.CODER_REFERENCE_BUDGET)
