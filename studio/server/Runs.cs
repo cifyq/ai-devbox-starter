@@ -15,6 +15,7 @@ internal static class Runs
         var runs = api.MapGroup("/projects/{projectId:guid}/runs");
         runs.MapGet("", List);
         runs.MapPost("", Create);
+        JiraIssuePull.Map(api);
         runs.MapGet("/{runId:guid}", Get);
         runs.MapPost("/{runId:guid}/approve", Approve);
         runs.MapPost("/{runId:guid}/resume", Resume);
@@ -83,6 +84,29 @@ internal static class Runs
         return run;
     }
 
+    // Binding, GitHub-source and readiness handling shared by the panel's manual start and its Jira pull.
+    internal static async Task<Run> StartFromPanel(NpgsqlConnection db, Guid projectId, User actor, Guid flowId, Flows.Published published,
+        Dictionary<string, Guid>? connectionIds, Guid? gitHubSourceConnectionId, JsonNode? input, JsonObject? origin, CancellationToken ct)
+    {
+        Merge(published.Bindings, await Connections.ValidateBindings(db, projectId, actor.Id, connectionIds ?? [], ct));
+        var source = published.Source.Deserialize<SourceSpec>(Api.JsonOptions);
+        var repository = source?.Kind == "git" ? GitHubSource.TryRepository(source.Location) : null;
+        var githubSource = gitHubSourceConnectionId;
+        if (githubSource is Guid selected)
+        {
+            if (repository is null ||
+                (await GitHubSource.Connection(db, projectId, actor.Id, selected, repository, ct, lockRows: true))?.App is null)
+                throw ApiError.BadRequest("Choose a GitHub App installed for this workflow's repository.");
+            origin ??= new JsonObject { ["provider"] = "manual" };
+            origin["explicitGithubCheckout"] = true;
+        }
+        else if (repository is not null && RepositoryGrants.CheckoutId(published.Graph!, source) is null)
+            githubSource = await GitHubSource.SavedConnection(db, projectId, actor.Id, published.Source, ct) ??
+                await GitHubSource.MatchingApp(db, projectId, actor.Id, repository, ct);
+        return await Start(db, projectId, flowId, published, actor.Id, input, published.Bindings, null, ct, origin,
+            githubSourceConnectionId: githubSource);
+    }
+
     private static async Task<IResult> Create(Guid projectId, StartRequest body, HttpContext ctx, Store store, CancellationToken ct)
     {
         var actor = ctx.User();
@@ -96,23 +120,7 @@ internal static class Runs
             throw ApiError.Conflict("A newer flow version is published. Reload the flow before starting a run.");
         if (Graph.RequiresGitHubIssue(published.Graph))
             throw ApiError.Conflict(GitHubIssueTask.RequiresWebhook);
-        Merge(published.Bindings, await Connections.ValidateBindings(db, projectId, actor.Id, body.ConnectionIds ?? [], ct));
-        var source = published.Source.Deserialize<SourceSpec>(Api.JsonOptions);
-        var repository = source?.Kind == "git" ? GitHubSource.TryRepository(source.Location) : null;
-        var githubSource = body.GitHubSourceConnectionId;
-        JsonObject? origin = null;
-        if (githubSource is Guid selected)
-        {
-            if (repository is null ||
-                (await GitHubSource.Connection(db, projectId, actor.Id, selected, repository, ct, lockRows: true))?.App is null)
-                throw ApiError.BadRequest("Choose a GitHub App installed for this workflow's repository.");
-            origin = new JsonObject { ["provider"] = "manual", ["explicitGithubCheckout"] = true };
-        }
-        else if (repository is not null && RepositoryGrants.CheckoutId(published.Graph!, source) is null)
-            githubSource = await GitHubSource.SavedConnection(db, projectId, actor.Id, published.Source, ct) ??
-                await GitHubSource.MatchingApp(db, projectId, actor.Id, repository, ct);
-        var run = await Start(db, projectId, body.FlowId, published, actor.Id, body.Input, published.Bindings, null, ct, origin,
-            githubSourceConnectionId: githubSource);
+        var run = await StartFromPanel(db, projectId, actor, body.FlowId, published, body.ConnectionIds, body.GitHubSourceConnectionId, body.Input, null, ct);
         var visible = await Visible(db, projectId, actor, run, ct);
         await tx.CommitAsync(ct);
         return Results.Created($"/api/projects/{projectId}/runs/{run.Id}", visible);
@@ -581,7 +589,7 @@ internal static class Runs
             row => includeTaskTitle ? Read(row) with { TaskTitle = RunOverview.DisplayText(row.OptionalString(17)) } : Read(row),
             ct, projectId, runId) ?? throw ApiError.Missing();
 
-    private static async Task<Run> Visible(NpgsqlConnection db, Guid projectId, User actor, Run run, CancellationToken ct)
+    internal static async Task<Run> Visible(NpgsqlConnection db, Guid projectId, User actor, Run run, CancellationToken ct)
     {
         ReviewRepair.HideCheckpoint(run.Steps, run.Status);
         var viewer = run.Trigger["githubIssue"] is JsonObject ? (Guid?)null : actor.Id;

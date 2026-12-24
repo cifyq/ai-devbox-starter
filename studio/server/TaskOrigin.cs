@@ -220,6 +220,9 @@ internal static partial class TaskOrigin
             ? WorkItemNumber(Get(issue, "number")) : null;
     }
 
+    // The panel's Jira pull runs the same issue check as a webhook.
+    internal static string? VerifyJira(JsonObject config, JsonNode input) => JiraTask(config, input);
+
     private static string? JiraTask(JsonObject config, JsonNode input)
     {
         var issue = Get(input, "issue");

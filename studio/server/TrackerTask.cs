@@ -37,10 +37,7 @@ internal sealed record TrackerTask(string Provider, string TaskId, string Title,
             run.Input is not JsonObject payload || payload["issue"] is not JsonObject issue || Text(issue["key"]) != identity ||
             issue["fields"] is not JsonObject fields || Clean(Text(fields["summary"]), TitleLimit) is not { Length: > 0 } title)
             return null;
-        var labels = fields["labels"] is JsonArray array
-            ? array.Select(label => Clean(Text(label), LabelLimit)).OfType<string>().Where(label => label.Length > 0).Take(LabelCount).ToArray()
-            : [];
-        var task = new TrackerTask("jira", identity, title, "", Name(fields["issuetype"]), Name(fields["priority"]), labels);
+        var task = new TrackerTask("jira", identity, title, "", Name(fields["issuetype"]), Name(fields["priority"]), PlainLabels(fields["labels"]));
         var description = Clean(Flattened(fields["description"]), DescriptionLimit) ?? "";
         return task with { Description = Fit(description, InputBudget - Bytes(task.Input().ToJsonString(Measure)) - 64) };
     }
@@ -88,6 +85,17 @@ internal sealed record TrackerTask(string Provider, string TaskId, string Title,
         }
         return description;
     }
+
+    // The same field cleaning, shared with the panel's Jira pull so a pulled issue stores exactly what an agent would be given.
+    internal static string? PlainDescription(JsonNode? node) => Clean(Flattened(node), DescriptionLimit);
+
+    internal static string? PlainTitle(JsonNode? node) => Clean(Text(node), TitleLimit) is { Length: > 0 } title ? title : null;
+
+    internal static string? PlainName(JsonNode? node) => Name(node);
+
+    internal static string[] PlainLabels(JsonNode? node) => node is JsonArray array
+        ? array.Select(label => Clean(Text(label), LabelLimit)).OfType<string>().Where(label => label.Length > 0).Take(LabelCount).ToArray()
+        : [];
 
     private static string? Name(JsonNode? node) => node is JsonObject named && Clean(Text(named["name"]), NameLimit) is { Length: > 0 } name ? name : null;
 

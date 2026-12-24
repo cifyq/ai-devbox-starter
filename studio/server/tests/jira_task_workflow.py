@@ -3,6 +3,7 @@
 import hashlib
 import hmac
 import json
+import socket
 import pathlib
 import secrets
 import ssl
@@ -31,6 +32,7 @@ AGENT_TYPES = ('council', 'coder', 'test', 'reviewer', 'agent')
 
 class JiraRunner(studio.Runner):
     calls = []
+    failing = set()
 
     def do_POST(self):
         if self.headers.get('Authorization') != 'Bearer ' + self.shared_token:
@@ -42,6 +44,9 @@ class JiraRunner(studio.Runner):
         payload = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
         self.calls.append(payload)
         node = payload['node']
+        if node['id'] in self.failing:
+            self.write_json({'status': 'failed', 'output': {'summary': 'Fixture failure.'}})
+            return
         output = {'snapshot': SNAPSHOT, 'summary': node['id']}
         if node['type'] == 'test':
             output.update(exitCode=0, summary=TEST_SUMMARY)
@@ -57,6 +62,7 @@ class Atlassian(source_fixture.GitHub):
     lock = threading.Lock()
     issues = {}
     log = []
+    accessible = None
 
     def body(self):
         return json.loads(self.rfile.read(int(self.headers.get('Content-Length', 0))) or b'null')
@@ -64,13 +70,13 @@ class Atlassian(source_fixture.GitHub):
     def route(self, method):
         address = urlsplit(self.path)
         with self.lock:
-            self.log.append((method, address.path))
+            self.log.append((method, self.path))
         if self.headers.get('Host') != 'api.atlassian.com' or self.headers.get('Authorization') != 'Bearer ' + TOKEN:
             self.reply(401, {})
             return
         prefix = f'/ex/jira/{CLOUD}/rest/api/3/'
         if address.path == '/oauth/token/accessible-resources':
-            self.reply(200, [{'id': CLOUD, 'url': SITE, 'name': 'Fixture'}])
+            self.reply(200, [{'id': CLOUD, 'url': SITE, 'name': 'Fixture'}] if self.accessible is None else self.accessible)
         elif address.path == prefix + 'myself':
             self.reply(200, {'accountId': 'studio-account'})
         elif address.path.startswith(prefix + 'issue/'):
@@ -78,8 +84,15 @@ class Atlassian(source_fixture.GitHub):
             issue = self.issues.get(key)
             if issue is None:
                 self.reply(404, {})
+            elif not route and issue.get('drop'):
+                # Close the TLS connection without answering, as a lost network would.
+                self.close_connection = True
+                self.connection.shutdown(socket.SHUT_RDWR)
+            elif not route and issue.get('http_status'):
+                self.reply(issue['http_status'], {})
             elif not route:
-                self.reply(200, {'key': key, 'fields': {'project': {'key': 'OPS'}, 'status': {'name': issue['status']}}})
+                self.reply(200, {'id': issue['id'], 'key': issue.get('returned_key', key),
+                                 'fields': {**issue['fields'], 'status': {'name': issue['status']}}})
             elif route == ['comment']:
                 self.comment(method, issue)
             elif route == ['transitions']:
@@ -113,8 +126,9 @@ class Atlassian(source_fixture.GitHub):
         self.route('POST')
 
     @classmethod
-    def issue(cls, key, transitions=(('31', 'In Review'),), **extra):
-        cls.issues[key] = {'status': 'In Progress', 'comments': [], **extra, 'transitions': [
+    def issue(cls, key, transitions=(('31', 'In Review'),), id=None, fields=None, **extra):
+        cls.issues[key] = {'status': 'In Progress', 'comments': [], 'id': id or '99' + key.split('-')[1],
+                           'fields': {'project': {'key': 'OPS'}, 'summary': 'Pulled summary', **(fields or {})}, **extra, 'transitions': [
             {'id': identifier, 'name': 'Move', 'to': {'name': name}} for identifier, name in transitions]}
 
     @classmethod
@@ -352,7 +366,8 @@ class JiraTaskWorkflow(unittest.TestCase):
 
     def write_back_flow(self, project, resource):
         """The template's graph: agents, deliver, then Jira write-back behind a condition on the verified task id."""
-        nodes = [studio.node('trigger'), studio.node('coder', config={'agent': 'codex', 'connection': 'coder'}), studio.node('test'),
+        nodes = [studio.node('trigger'), studio.node('council', config={'mode': 'codex-only', 'connections': {'codex': 'design'}}),
+                 studio.node('coder', config={'agent': 'codex', 'connection': 'coder'}), studio.node('test'),
                  studio.node('reviewer'), studio.node('deliver', config={'mode': 'draft-pr', 'connection': 'delivery', 'base': 'main'}),
                  studio.node('has-task', 'condition', {'source': 'trigger', 'path': 'taskId', 'operator': 'exists'})]
         for node_id, action, inputs in (
