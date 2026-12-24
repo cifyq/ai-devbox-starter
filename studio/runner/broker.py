@@ -30,6 +30,7 @@ from common import (
     redaction_values, relative_parts, repair_context, string_value, verification_mode,
 )
 from connectors import tracker_task_key
+import project_context
 
 
 DOCKER = ("docker", "--host", "unix:///var/run/docker.sock")
@@ -124,6 +125,19 @@ def export_local(root, location, destination, cancelled=lambda: False):
 
 def docker(*args, check=True, timeout=30):
     return subprocess.run([*DOCKER, *args], stdin=subprocess.DEVNULL, capture_output=True, check=check, timeout=timeout)
+
+
+# Step types that receive the frozen project context. Other optional step fields (for example a future
+# clarification) can be added to forwarded_context in the same way.
+PROJECT_CONTEXT_STEPS = frozenset({"council", "coder", "reviewer", "staff", "agent"})
+
+
+def forwarded_context(request, node_type):
+    """Validated optional step fields that the broker forwards into the job payload."""
+    forwarded = {}
+    if node_type in PROJECT_CONTEXT_STEPS and request.get("projectContext") is not None:
+        forwarded["projectContext"] = project_context.validate(request["projectContext"])
+    return forwarded
 
 
 def select_grants(node_type, config, items):
@@ -392,6 +406,7 @@ class Broker:
             if "githubIssue" in request:
                 raise JobError("A delivery cannot carry both a GitHub issue and a tracker task.")
             payload["trackerTask"] = {"provider": "jira", "key": tracker_task_key(request["trackerTask"])}
+        payload |= forwarded_context(request, node_type)
         if repair is not None:
             payload["repair"] = repair
         if expected_local_revision is not None:

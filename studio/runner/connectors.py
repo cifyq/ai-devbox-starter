@@ -8,6 +8,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
+import project_context
 import repository
 from common import (
     ARTIFACT_LIMIT, JobError, MissingConnection, artifact, azure_git_parts, github_issue_reference, object_value, origin,
@@ -135,6 +136,9 @@ def api_chat(payload):
     prompt = string_value(config.get("prompt"), "API prompt")
     if payload.get("input") is not None:
         prompt += "\n\nWorkflow input:\n" + json.dumps(payload["input"], ensure_ascii=False)[:24_000]
+    block = project_context.assemble(payload, None, "agent")["block"]
+    if block:
+        prompt += "\n\n" + block
     data = {"model": model, "messages": [{"role": "user", "content": prompt}]}
     headers = {"Authorization": "Bearer " + conn["secret"]}
     if conn["provider"] == "openai":
