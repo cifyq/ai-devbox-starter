@@ -447,7 +447,7 @@ def published_branch(source, revision, branch, connection):
          extra_env=env, timeout=240, message=failure)
 
 
-def repository_context(revision, paths, budget=42_000, *, priority_paths=()):
+def repository_context(revision, paths, budget=42_000, *, priority_paths=(), exclude=()):
     listing = bare("ls-tree", "-r", "-z", revision).stdout.decode("utf-8", errors="replace").split("\0")
     entries = {}
     for line in listing:
@@ -464,7 +464,7 @@ def repository_context(revision, paths, budget=42_000, *, priority_paths=()):
             if path not in entries and not priority_paths:
                 raise JobError("A selected context file cannot be read as safe text from the snapshot.")
     order = paths if paths is not None else sorted(entries, key=context_priority)
-    order = dict.fromkeys(path for path in [*priority_paths, *order] if path in entries)
+    order = dict.fromkeys(path for path in [*priority_paths, *order] if path in entries and path not in exclude)
     shown_names = "\n".join(name for name in sorted(entries)[:300])[:8000]
     context = f"Source snapshot {revision}.\n\nTracked file paths (up to 300):\n{shown_names}\n"
     for path in order:
@@ -493,7 +493,46 @@ def safe_context_file(path):
             and not name.endswith((".pem", ".key", ".pfx", ".lock", ".png", ".jpg", ".zip")))
 
 
+KEY_FILE_NAMES = {"package.json", "pyproject.toml", "go.mod", "cargo.toml", "pom.xml", "global.json",
+                  "directory.build.props"}
+
+
 def context_priority(path):
     name = Path(path).name.lower()
-    is_key_file = name.startswith(("readme", "program.")) or name.endswith((".csproj", ".sln")) or name == "package.json"
+    is_key_file = (name.startswith(("readme", "program.")) or name.endswith((".csproj", ".sln", ".fsproj"))
+                   or name in KEY_FILE_NAMES or (name.startswith("requirements") and name.endswith(".txt")))
     return (not is_key_file, path.count("/"), path)
+
+
+def tracked_paths(revision):
+    """Names of all tracked paths in a snapshot, or an empty list when it cannot be read."""
+    try:
+        listing = bare("ls-tree", "-r", "-z", "--name-only", revision).stdout
+    except (JobError, OSError, subprocess.SubprocessError):
+        return []
+    return [path for path in listing.decode("utf-8", errors="replace").split("\0") if path]
+
+
+def read_snapshot_texts(revision, names, limit=65_536):
+    """Read named regular UTF-8 files from a snapshot with git cat-file. Unreadable files are omitted."""
+    texts = {}
+    try:
+        listing = bare("ls-tree", "-z", revision, "--", *names).stdout.decode("utf-8", errors="replace")
+        for line in listing.split("\0"):
+            if "\t" not in line:
+                continue
+            attrs, path = line.split("\t", 1)
+            mode, kind, oid = attrs.split()
+            if path not in names or kind != "blob" or mode not in {"100644", "100755"}:
+                continue
+            if int(bare("cat-file", "-s", oid).stdout) > limit:
+                continue
+            blob = bare("cat-file", "blob", oid).stdout
+            try:
+                if b"\0" not in blob:
+                    texts[path] = blob.decode()
+            except UnicodeError:
+                continue
+    except (JobError, OSError, ValueError, subprocess.SubprocessError):
+        return {}
+    return texts

@@ -122,7 +122,10 @@ class GitHubIssueDelivery(unittest.TestCase):
         review_reply = '{"verdict":"approve","summary":"Acceptance criteria are covered.","findings":[]}'
         self.request["connections"] = [{"provider": "codex", "name": "model", "secret": "fixture-model-token"}]
         with patch.multiple(repository, was_coded=DEFAULT, checkout=DEFAULT, record_patch=DEFAULT,
-                            record_review=DEFAULT, repository_context=DEFAULT):
+                            record_review=DEFAULT, repository_context=DEFAULT,
+                            tracked_paths=DEFAULT, read_snapshot_texts=DEFAULT):
+            repository.tracked_paths.return_value = []
+            repository.read_snapshot_texts.return_value = {}
             repository.was_coded.return_value = None
             repository.record_patch.return_value = self.revision
             repository.repository_context.return_value = "Git context"
