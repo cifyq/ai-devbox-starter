@@ -82,6 +82,9 @@ export interface JiraPullRequest {
   flowId: string; key: string; requestId: string; expectedVersion: number; connectionIds: Bindings
   gitHubSourceConnectionId: string | null; allowActive: boolean
 }
+/** Coder output: the branch whose files were read as context, and the outcome of the repository branch scan. */
+export interface ReferenceBranch { id: string; name: string; revision: string }
+export interface BranchSearch { status: 'ok' | 'none' | 'unavailable' | 'absent'; branches: number; truncated: boolean }
 export interface ClarificationOption { id: string; label: string; description?: string }
 export interface ClarificationQuestion { question: string; options: ClarificationOption[]; allowFreeText: boolean }
 /** One answered question of a coder step. The server stores them per run, node and round. */

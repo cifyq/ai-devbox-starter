@@ -448,7 +448,7 @@ export function RunDetail({ project, user, runId, flows, connections, onConnecti
         onFreshRun={project.role === 'owner' && flow?.publishedVersion && !usesGitHubIssueTask(flow.graph.nodes) ? () => onFreshRun(flow) : undefined}
         onRetrySame={canAct && canRestart ? () => void action.act(restart) : undefined} busy={action.busy} />}
       {clarification && run.pendingNodeId && <ClarificationPanel key={`${run.id}:${run.pendingNodeId}:${clarification.round}:${clarification.gateToken}`}
-        userId={user.id} runId={run.id} nodeId={run.pendingNodeId} gate={clarification} canAnswer={project.role === 'owner'} busy={action.busy}
+        userId={user.id} runId={run.id} nodeId={run.pendingNodeId} gate={clarification} cannotImplement={gate?.questionSource === 'cannot_implement'} canAnswer={project.role === 'owner'} busy={action.busy}
         onCancel={() => setCancelDialog(true)} onAnswer={body => void action.act(() => answer(body))} />}
       {run.status === 'waiting_approval' && !clarification && <section className="panel pending-panel"><h2>Onay gerekiyor</h2>
         {textValue(pending?.config.prompt) && <p>{textValue(pending?.config.prompt)}</p>}
@@ -658,6 +658,10 @@ function Evidence({ output, delivery, source }: { output: unknown; delivery?: bo
   const summary = failure ?? correctionFormatError(record?.errorCode, record?.summary) ?? textValue(record?.summary)
   const findings = Array.isArray(record?.findings) ? record.findings.filter((item): item is string => typeof item === 'string' && Boolean(item.trim())) : []
   const snapshot = textValue(record?.snapshot)
+  const reference = outputRecord(record?.referenceBranch)
+  const referenceName = textValue(reference?.name)
+  const referenceRevision = textValue(reference?.revision)
+  const branchScanFailed = outputRecord(record?.branchSearch)?.status === 'unavailable'
   const deployed = textValue(record?.mergeSnapshot) || textValue(record?.revision)
   const url = URL.canParse(textValue(record?.url)) ? new URL(textValue(record?.url)) : undefined
   const providerLink = !delivery && url?.protocol === 'https:' && !url.username && !url.password ? url.href : undefined
@@ -673,6 +677,8 @@ function Evidence({ output, delivery, source }: { output: unknown; delivery?: bo
     {providerLink && providerLink !== pullRequest && <a href={providerLink} target="_blank" rel="noreferrer" className="text-button">Sağlayıcıda aç <ExternalLink size={15} aria-hidden="true" /></a>}
     {summary ? <p className="wrap-anywhere">{summary}</p> : null}
     {reason ? <p className="wrap-anywhere" style={{ whiteSpace: 'pre-wrap' }}>{reason}</p> : null}
+    {referenceName ? <p className="wrap-anywhere">Referans dal: <code>{referenceName}</code>{referenceRevision ? ` (${referenceRevision.slice(0, 7)})` : ''}. Kod bu daldan okundu; değişiklik çalıştırmanın hedef dalına teslim edilir.</p> : null}
+    {branchScanFailed ? <p>Depodaki diğer dallar taranamadı.</p> : null}
     {snapshot ? <p className="wrap-anywhere">Git sürümü <code>{snapshot}</code></p> : null}
     {deployed && deployed !== snapshot && <p className="wrap-anywhere">Doğrulanan sürüm <code>{deployed}</code></p>}
     {findings.length > 0 ? <ul className="review-findings" aria-label="İnceleyici bulguları">

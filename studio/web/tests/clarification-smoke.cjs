@@ -14,11 +14,16 @@ async function clarificationSmoke(browser, base) {
     steps: { trigger: { status: 'succeeded' }, coder: { status: 'waiting_approval', output: { kind: 'clarification',
       summary: 'The coder needs an answer before continuing.', clarification: question, round: 1, maxRounds: 2,
       gateToken: 'gate-token-1', askedAt: '2026-12-24T10:01:00Z', snapshot: 'a'.repeat(40), cli: 'codex', changed: false } } } })
+  const converted = { ...question, question: 'Kodlayıcı görevi bu haliyle uygulayamadı: Python kodu yok. Nasıl ilerleyelim?', options: [
+    { id: 'show-code', label: 'Kodun yerini göstereceğim' }, { id: 'start-fresh', label: 'Sıfırdan oluştur' }] }
+  const withOutput = (run, extra) => ({ ...run, steps: { ...run.steps, coder: { ...run.steps.coder, output: { ...run.steps.coder.output, ...extra } } } })
   const failed = (id, errorCode, extra = {}) => ({ ...waiting(id), status: 'failed', pendingNodeId: undefined,
     steps: { trigger: { status: 'succeeded' }, coder: { status: 'failed', output: { summary: 'English engine text.', errorCode, snapshot: 'b'.repeat(40), changed: false, ...extra,
       artifacts: errorCode === 'coder_cannot_implement' ? [] : [{ type: 'notes', name: 'coder-reply-1.txt', content: 'Merhaba <script>x</script>' }] } } } })
   const runs = { 'waiting-run': waiting('waiting-run'), 'cancel-run': { ...waiting('cancel-run'), taskTitle: 'Başka görev' }, 'member-run': waiting('member-run'),
     'cannot-run': failed('cannot-run', 'coder_cannot_implement', { reason: 'Depoda erişilemeyen bir sistem gerekiyor.' }),
+    'converted-run': withOutput(waiting('converted-run'), { clarification: converted, questionSource: 'cannot_implement', reason: 'Python kodu yok.' }),
+    'reference-run': withOutput(failed('reference-run', 'coder_patch_rejected'), { referenceBranch: { id: 'branch-1', name: 'python-<b>src</b>', revision: 'abcdef1234567890' }, branchSearch: { status: 'unavailable', branches: 0, truncated: false } }),
     'format-run': failed('format-run', 'coder_format_invalid'), 'patch-run': failed('patch-run', 'coder_patch_rejected'),
     'invalid-run': failed('invalid-run', 'clarification_invalid') }
   const answers = []
@@ -100,6 +105,22 @@ async function clarificationSmoke(browser, base) {
     await panel.waitFor()
     assert.equal(await panel.getByRole('radio', { name: /README’ye göre yeni C# projesi/ }).isChecked(), true)
     assert.equal(await panel.getByRole('textbox', { name: 'Kendi yanıtınız' }).inputValue(), 'Net 10 kullan')
+
+    // Converted cannot_implement question carries the note; ordinary questions do not.
+    assert.equal(await panel.getByTestId('clarification-cannot-implement').count(), 0)
+    await open(owner, 'converted-run')
+    await panel.getByTestId('clarification-cannot-implement').getByText('Kodlayıcı görevi bu haliyle uygulayamadı; seçiminize göre devam edecek.', { exact: true }).waitFor()
+    await panel.getByRole('radio', { name: /Sıfırdan oluştur/ }).waitFor()
+    // The reference branch is plain text in the coder step evidence, with the scan warning.
+    await open(owner, 'reference-run')
+    const evidence = page.locator('.evidence').first()
+    await evidence.getByText('Kod bu daldan okundu; değişiklik çalıştırmanın hedef dalına teslim edilir.', { exact: false }).waitFor()
+    assert.equal(await evidence.getByText('Referans dal: python-<b>src</b> (abcdef1). Kod bu daldan okundu; değişiklik çalıştırmanın hedef dalına teslim edilir.', { exact: true }).count(), 1)
+    assert.equal(await evidence.locator('b').count(), 0)
+    await evidence.getByText('Depodaki diğer dallar taranamadı.', { exact: true }).waitFor()
+    await open(owner, 'waiting-run')
+    await panel.waitFor()
+    await panel.getByRole('textbox', { name: 'Kendi yanıtınız' }).waitFor()
 
     // Control characters in a pasted answer are dropped before sending.
     await panel.getByRole('textbox', { name: 'Kendi yanıtınız' }).fill('Net\u0007 10 kullan')

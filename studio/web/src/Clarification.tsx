@@ -14,8 +14,8 @@ type Gate = NonNullable<ReturnType<typeof readClarification>>
  * The coder's question and the owner's answer form. Everything the model wrote is plain text:
  * React escapes it and it is never turned into markup or links.
  */
-export function ClarificationPanel({ userId, runId, nodeId, gate, canAnswer, busy, onAnswer, onCancel }: {
-  userId: string; runId: string; nodeId: string; gate: Gate; canAnswer: boolean; busy: boolean
+export function ClarificationPanel({ userId, runId, nodeId, gate, cannotImplement, canAnswer, busy, onAnswer, onCancel }: {
+  userId: string; runId: string; nodeId: string; gate: Gate; cannotImplement?: boolean; canAnswer: boolean; busy: boolean
   onAnswer: (answer: ClarificationAnswer) => void; onCancel: () => void
 }) {
   const stored = readAnswerDraft(userId, runId, nodeId, gate.round)
@@ -34,6 +34,7 @@ export function ClarificationPanel({ userId, runId, nodeId, gate, canAnswer, bus
   return <section className="panel pending-panel" aria-labelledby="clarification-title">
     <h2 id="clarification-title">Ajanın sorusu</h2>
     <p className="muted">Kodlayıcı devam etmeden önce bir karar bekliyor (Tur {gate.round}/{gate.maxRounds}).</p>
+    {cannotImplement && <p className="muted" data-testid="clarification-cannot-implement">Kodlayıcı görevi bu haliyle uygulayamadı; seçiminize göre devam edecek.</p>}
     <p className="wrap-anywhere" style={plain} data-testid="clarification-question">{gate.question}</p>
     {canAnswer ? <form className="stack-compact" onSubmit={event => {
       event.preventDefault()

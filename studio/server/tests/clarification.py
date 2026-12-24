@@ -141,6 +141,27 @@ class Clarifications(unittest.TestCase):
         self.assertEqual({'text': typed}, failed['clarifications'][1]['answer'])
         self.assertEqual(typed, AskingRunner.calls[2]['clarification']['answers'][1]['answer']['text'])
 
+    def test_reference_branch_fields_branch_options_and_converted_question(self):
+        extra = {'referenceBranch': {'id': 'branch-1', 'name': 'python-src', 'revision': 'b' * 40},
+                 'branchSearch': {'status': 'ok', 'branches': 2, 'truncated': False}}
+        branches = question(question='Hangi dal?', options=[{'id': 'branch-1', 'label': 'python-src', 'description': ''},
+                                                          {'id': 'branch-2', 'label': 'legacy', 'description': ''}])
+        converted = question(question='Kodlayıcı görevi bu haliyle uygulayamadı: kod yok. Nasıl ilerleyelim?', allowFreeText=True,
+                             options=[{'id': 'show-code', 'label': 'Kodun yerini göstereceğim', 'description': 'Dalı yazın.'},
+                                      {'id': 'start-fresh', 'label': 'Sıfırdan oluştur', 'description': 'Baştan uygula.'}])
+        for asked, label, option in ((branches, 'python-src', 'branch-1'), (converted, 'Sıfırdan oluştur', 'start-fresh')):
+            output = {'summary': 'Needs input.', 'artifacts': [], 'kind': 'clarification', 'clarification': asked, 'snapshot': SNAPSHOT,
+                      'cli': 'codex', 'changed': False, **extra, 'questionSource': 'cannot_implement', 'reason': 'kod yok'}
+            project, _, run, waiting = self.paused_run({'_raw': output})
+            stored = self.request(self.admin, 200, f'{project}/runs/{run["id"]}')['steps']['coder']['output']
+            self.assertEqual((extra['referenceBranch'], extra['branchSearch'], 'cannot_implement', 'kod yok'),
+                             (stored['referenceBranch'], stored['branchSearch'], stored['questionSource'], stored['reason']))
+            gate = waiting['steps']['coder']['output']
+            self.request(self.admin, 200, f'{project}/runs/{run["id"]}/answer', 'POST', self.answer(gate, optionId=option))
+            self.wait_for(project, run['id'], 'succeeded')
+            sent = AskingRunner.calls[1]['clarification']['answers'][0]['answer']
+            self.assertEqual({'optionId': option, 'label': label}, sent)
+
     def test_invalid_shapes_fail_and_cancel_ends_a_waiting_question(self):
         option = question()['options'][0]
         for bad in (question(extra=1), question(options=[option, option]), question(question='a\nb'), question(options=[]),
