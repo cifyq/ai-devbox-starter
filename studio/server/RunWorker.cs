@@ -444,7 +444,10 @@ internal sealed class RunWorker(RunQueue queue, ActionOperations actions, Subflo
         var issue = issueTask ? GitHubIssueTask.FromRun(claim.Run) : null;
         if (issueTask && issue is null)
             return Result("failed", new JsonObject { ["summary"] = GitHubIssueTask.RequiresWebhook });
-        var input = issue?.Input() ?? claim.Run.Input;
+        // Jira runs give agent steps the trimmed issue fields. HTTP bodies, transforms and conditions keep the raw payload.
+        var tracker = issue is null ? TrackerTask.FromRun(claim.Run) : null;
+        var input = issue?.Input() ?? (tracker is not null && type is "council" or "coder" or "test" or "reviewer" or "staff" or "agent"
+            ? tracker.Input() : claim.Run.Input);
         SourceSpec? source = null;
         var sourceData = claim.Run.Source;
         if (staging is not null)
@@ -645,6 +648,8 @@ internal sealed class RunWorker(RunQueue queue, ActionOperations actions, Subflo
         }, Api.JsonOptions)!.AsObject();
         if (issue is not null)
             body["githubIssue"] = issue.Identity();
+        else if (tracker is not null && type == "deliver")
+            body["trackerTask"] = tracker.Identity();
         if (type == "staff")
         {
             body.Remove("source");

@@ -1,3 +1,4 @@
+using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
@@ -19,6 +20,10 @@ internal sealed partial class ExternalActions(Store store, Settings settings, IH
     public static void Configure(IServiceCollection services)
     {
         services.AddSingleton<ExternalActions>();
+        // Exists only for the server test suite, which fakes the provider APIs behind a local proxy.
+        var testProxy = Environment.GetEnvironmentVariable("STUDIO_TEST_EXTERNAL_PROXY");
+        if (!string.IsNullOrEmpty(testProxy))
+            Console.Error.WriteLine("warning: STUDIO_TEST_EXTERNAL_PROXY routes external provider calls through a proxy. Use it only in tests.");
         services.AddHttpClient(ClientName, client =>
         {
             client.Timeout = TimeSpan.FromSeconds(25);
@@ -27,7 +32,8 @@ internal sealed partial class ExternalActions(Store store, Settings settings, IH
         {
             AllowAutoRedirect = false,
             UseCookies = false,
-            UseProxy = false,
+            UseProxy = !string.IsNullOrEmpty(testProxy),
+            Proxy = string.IsNullOrEmpty(testProxy) ? null : new WebProxy(testProxy),
             ConnectTimeout = TimeSpan.FromSeconds(8)
         });
     }
