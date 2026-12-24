@@ -411,15 +411,20 @@ internal sealed class RunWorker(RunQueue queue, ActionOperations actions, Subflo
         }
         if (config["mode"]?.GetValue<string>() is "draft-pr" or "approved-pr" or "merge-pr")
         {
-            var reviewed = claim.Run.Steps.Select(pair => pair.Value?["output"]).OfType<JsonObject>()
-                .Where(output => output["skippedFindings"] is JsonArray).Select(output => ReviewRepair.Snapshot(output)).FirstOrDefault(item => item is not null);
+            var trusted = await Clarifications.OwnerSkippedReviewers(store, claim, ct);
+            var suggested = SuggestedSnapshots(claim.Graph, claim.Run.Steps);
+            var reviewed = claim.Run.Steps.Where(pair => trusted.Contains(pair.Key)).Select(pair => pair.Value?["output"]).OfType<JsonObject>()
+                .Where(output => output["skippedFindings"] is JsonArray).Select(output => ReviewRepair.Snapshot(output)).FirstOrDefault(item => item is not null) ??
+                (suggested.Count == 0 ? null : suggested[0]);
             var original = config["body"] is JsonValue text && text.TryGetValue<string>(out var configured) ? configured : $"Reviewed Studio snapshot `{reviewed}`.";
-            if (reviewed is not null && SkippedFindingsSection(claim.Run.Steps, MaxPullRequestBody - original.Length) is { } skipped)
+            var skipped = reviewed is not null ? SkippedFindingsSection(claim.Run.Steps, trusted, MaxPullRequestBody - original.Length) : null;
+            var suggestions = SuggestionsSection(claim.Run.Steps, claim.Graph, suggested, Math.Min(MaxPullRequestBody - original.Length - (skipped?.Length ?? 0), MaxSuggestionsSection));
+            if (reviewed is not null && (skipped is not null || suggestions is not null))
             {
                 node = node.DeepClone().AsObject();
                 config = node["config"] as JsonObject ?? new JsonObject();
                 node["config"] = config;
-                config["body"] = original + skipped;
+                config["body"] = original + skipped + suggestions;
             }
         }
         var result = await ExecuteRemote(claim, node, config, completed, ct, recheckMerge: recheck || stagingRecheck,
@@ -458,10 +463,10 @@ internal sealed class RunWorker(RunQueue queue, ActionOperations actions, Subflo
     }
 
     /// <summary>The pull request body section for review findings the project owner chose to skip, or null when none were skipped.</summary>
-    internal static string? SkippedFindingsSection(JsonObject steps, int limit)
+    internal static string? SkippedFindingsSection(JsonObject steps, IReadOnlySet<string> trusted, int limit)
     {
         limit = Math.Min(limit, 4000);
-        var findings = steps.Select(pair => pair.Value?["output"]).OfType<JsonObject>().Where(output => output["ownerDecision"] is JsonObject)
+        var findings = steps.Where(pair => trusted.Contains(pair.Key)).Select(pair => pair.Value?["output"]).OfType<JsonObject>().Where(output => output["ownerDecision"] is JsonObject)
             .SelectMany(output => (output["skippedFindings"] as JsonArray)?.Select(item => item is JsonValue value && value.TryGetValue<string>(out var text) ? text : null) ?? [])
             .Where(item => item is not null).Select(item => Clarifications.Collapse(item!, 300)).Where(item => item.Length > 0).ToArray();
         if (findings.Length == 0)
@@ -478,16 +483,52 @@ internal sealed class RunWorker(RunQueue queue, ActionOperations actions, Subflo
         return section.Length > header ? section.ToString() : null;
     }
 
+    private const int MaxSuggestionsSection = 2000;
+
+    private static IEnumerable<JsonObject> ReviewerOutputs(JsonObject graph, JsonObject steps) =>
+        graph["nodes"]!.AsArray().OfType<JsonObject>().Where(item => item["type"]?.GetValue<string>() == "reviewer")
+            .Select(item => steps[item["id"]!.GetValue<string>()]?["output"] as JsonObject).OfType<JsonObject>();
+
+    /// <summary>The snapshots of coder steps that a reviewer output with suggestions refers to, in step order.</summary>
+    private static List<string> SuggestedSnapshots(JsonObject graph, JsonObject steps)
+    {
+        var coders = graph["nodes"]!.AsArray().OfType<JsonObject>().Where(item => item["type"]?.GetValue<string>() == "coder")
+            .Select(item => ReviewRepair.Snapshot(steps[item["id"]!.GetValue<string>()]?["output"] as JsonObject)).Where(item => item is not null).ToHashSet();
+        return ReviewerOutputs(graph, steps).Where(output => output["suggestions"] is JsonArray)
+            .Select(output => ReviewRepair.Snapshot(output)).Where(item => item is not null && coders.Contains(item)).Select(item => item!).Distinct().ToList();
+    }
+
+    /// <summary>The pull request body section for the reviewer's non-blocking suggestions on the delivered snapshot, or null when there are none or no room.</summary>
+    internal static string? SuggestionsSection(JsonObject steps, JsonObject graph, IReadOnlyCollection<string> snapshots, int limit)
+    {
+        var items = ReviewerOutputs(graph, steps)
+            .Where(output => output["suggestions"] is JsonArray && ReviewRepair.Snapshot(output) is { } snapshot && snapshots.Contains(snapshot))
+            .SelectMany(output => ((JsonArray)output["suggestions"]!).Select(item => item is JsonValue value && value.TryGetValue<string>(out var text) ? text : null))
+            .Where(item => item is not null).Select(item => Clarifications.Collapse(item!, 300)).Where(item => item.Length > 0).Take(5).ToArray();
+        if (items.Length == 0)
+            return null;
+        var section = new StringBuilder("\n\nNon-blocking review suggestions (Studio reviewer):");
+        var header = section.Length;
+        foreach (var item in items)
+        {
+            var line = "\n- " + item;
+            if (section.Length + line.Length > Math.Min(limit, MaxSuggestionsSection))
+                break;
+            section.Append(line);
+        }
+        return section.Length > header ? section.ToString() : null;
+    }
+
     private const int MaxPullRequestBody = 16_384;
 
     /// <summary>The owner's skip decision for the snapshot being delivered, sent so the runner can accept it in place of review evidence.</summary>
-    internal static JsonObject? ReviewOverride(JsonObject graph, JsonObject completed)
+    internal static JsonObject? ReviewOverride(JsonObject graph, JsonObject completed, IReadOnlySet<string> trusted)
     {
         var coders = graph["nodes"]!.AsArray().OfType<JsonObject>().Where(item => item["type"]?.GetValue<string>() == "coder")
             .Select(item => ReviewRepair.Snapshot(completed[item["id"]!.GetValue<string>()]?["output"] as JsonObject)).Where(item => item is not null).ToHashSet();
         foreach (var (id, step) in completed)
         {
-            if (step?["output"] is not JsonObject output || output["ownerDecision"] is not JsonObject decision ||
+            if (!trusted.Contains(id) || step?["output"] is not JsonObject output || output["ownerDecision"] is not JsonObject decision ||
                 decision["decision"]?.GetValue<string>() != "skip_findings" || ReviewRepair.Snapshot(output) is not { } snapshot || !coders.Contains(snapshot))
                 continue;
             var findings = (output["skippedFindings"] as JsonArray)?.Select(item => item is JsonValue value && value.TryGetValue<string>(out var text) ? text : null)
@@ -748,7 +789,7 @@ internal sealed class RunWorker(RunQueue queue, ActionOperations actions, Subflo
         if (type == "coder" && repair is { MergeConflict: null } && staging is null &&
             await Clarifications.RepairPayload(store, claim.Run.Id, repair, ct) is { } explained)
             body["repairClarification"] = explained;
-        if (type == "deliver" && ReviewOverride(claim.Graph, completed) is { } reviewOverride)
+        if (type == "deliver" && ReviewOverride(claim.Graph, completed, await Clarifications.OwnerSkippedReviewers(store, claim, ct)) is { } reviewOverride)
             body["reviewOverride"] = reviewOverride;
         if (type == "staff")
         {

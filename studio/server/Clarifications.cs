@@ -70,6 +70,7 @@ internal static partial class Clarifications
         return gate;
     }
 
+    internal const string UnsupportedSource = "unsupported_operation";
     private const string SkipOption = "skip-finding";
     private const string ExplainOption = "explain";
     private const string ExplainLabel = "Açıklayacağım";
@@ -122,6 +123,25 @@ internal static partial class Clarifications
             ["gateToken"] = Guid.NewGuid().ToString("D"),
             ["askedAt"] = DateTimeOffset.UtcNow
         };
+    }
+
+    /// <summary>
+    /// Reviewer steps whose skipped findings were decided by the project owner: a reviewer-type node in the graph, repairState "skipped"
+    /// and a stored owner answer for that reviewer choosing skip-finding on a repair question.
+    /// </summary>
+    public static async Task<IReadOnlySet<string>> OwnerSkippedReviewers(Store store, RunQueue.Claim claim, CancellationToken ct)
+    {
+        var trusted = new HashSet<string>(StringComparer.Ordinal);
+        var reviewers = claim.Graph["nodes"]!.AsArray().OfType<JsonObject>().Where(item => item["type"]?.GetValue<string>() == "reviewer")
+            .Select(item => item["id"]!.GetValue<string>()).Where(id => Text(claim.Run.Steps[id]?["repairState"]) == "skipped").ToArray();
+        if (reviewers.Length == 0)
+            return trusted;
+        await using var db = await store.Open(ct);
+        foreach (var id in reviewers)
+            if ((await History(db, claim.Run.Id, id, ct)).Any(item => Text(item.Question["source"]) == ReviewRepair.QuestionSource &&
+                Text(item.Answer["optionId"]) == SkipOption))
+                trusted.Add(id);
+        return trusted;
     }
 
     /// <summary>Model-written text as one plain line: whitespace collapsed, control and format characters removed.</summary>
@@ -311,6 +331,12 @@ internal static partial class Clarifications
         if (optionId is not null) answer["optionId"] = optionId;
         if (answerText is not null) answer["text"] = answerText;
         var storedQuestion = (JsonObject)asked.DeepClone();
+        if (Text(gate["questionSource"]) == UnsupportedSource)
+        {
+            storedQuestion["source"] = UnsupportedSource;
+            storedQuestion["operation"] = Text(gate["operation"]) is { } operation ? Collapse(operation, 200) : null;
+            storedQuestion["report"] = Text(gate["report"]) is { } report ? Truncate(report, 4000) : null;
+        }
         if (repair)
         {
             storedQuestion["source"] = ReviewRepair.QuestionSource;
