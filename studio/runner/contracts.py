@@ -1,0 +1,110 @@
+"""Dependency-free request contracts shared by the broker, job roles and connectors.
+
+This module imports only common.py, so the broker image can validate step fields without the job modules.
+"""
+
+import json
+import re
+import unicodedata
+
+from common import JobError, object_value
+
+JIRA_KEY = re.compile(r"\A[A-Z][A-Z0-9_]*-[1-9][0-9]*\Z")
+CONTEXT_LIMIT = 16_384
+
+
+def tracker_task_key(value):
+    task = object_value(value, "Tracker task")
+    key = task.get("key")
+    if set(task) != {"provider", "key"} or task["provider"] != "jira" or not isinstance(key, str) or len(key) > 64 or not JIRA_KEY.match(key):
+        raise JobError("The tracker task reference is invalid.")
+    return key
+
+
+def validate_project_context(context):
+    """Return the v1 project context, or None when the step has none."""
+    if context is None:
+        return None
+    if not isinstance(context, dict) or context.get("version") != 1:
+        raise JobError("The project context must be a version 1 object.")
+    if len(json.dumps(context, ensure_ascii=False).encode()) > CONTEXT_LIMIT:
+        raise JobError("The project context exceeds its size limit.")
+    record = context.get("record", {})
+    memory = context.get("memory", {})
+    if not isinstance(record, dict) or not isinstance(memory, dict) or not isinstance(record.get("stack", {}), dict):
+        raise JobError("The project context record is invalid.")
+    return context
+
+
+OPTION_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
+MAX_ANSWER_TEXT = 2000
+
+
+def plain_text(value, label, low, high, *, newlines=False, owner=False):
+    """Plain text of low..high characters without control characters.
+
+    Text written by the model also rejects invisible format characters (bidi overrides, zero-width); text
+    typed by the owner (``owner=True``) may contain them, for example in emoji sequences.
+    """
+    if not isinstance(value, str) or not low <= len(value) <= high or low > 0 and not value.strip():
+        raise JobError(f"{label} must be plain text of {low} to {high} characters.")
+    for char in value:
+        category = unicodedata.category(char)
+        if category == "Cc" and not (newlines and char in "\n\t") or category == "Cf" and not owner:
+            raise JobError(f"{label} must not contain control or invisible formatting characters.")
+    return value
+
+
+def validate_options(options):
+    """Validate the offered options and return them normalized with a description on each."""
+    if not isinstance(options, list) or len(options) > 4:
+        raise JobError("A question offers at most four options.")
+    seen, result = set(), []
+    for option in options:
+        if (not isinstance(option, dict) or not {"id", "label"} <= option.keys()
+                or option.keys() - {"id", "label", "description"}):
+            raise JobError("An option needs an id and a label, and nothing else but a description.")
+        identifier = option["id"]
+        if not isinstance(identifier, str) or not OPTION_ID.fullmatch(identifier) or identifier in seen:
+            raise JobError("Option ids must be unique lowercase identifiers.")
+        seen.add(identifier)
+        result.append({"id": identifier, "label": plain_text(option["label"], "An option label", 1, 120),
+                       "description": plain_text(option.get("description", ""), "An option description", 0, 400)})
+    return result
+
+
+def validate_needs_input(value):
+    """Validate a needs_input question and return {question, options, allowFreeText}."""
+    if not isinstance(value, dict) or "question" not in value or value.keys() - {"question", "options", "allowFreeText"}:
+        raise JobError("The question must hold a question, options and allowFreeText.")
+    options = validate_options(value.get("options", []))
+    free = value.get("allowFreeText", False)
+    if not isinstance(free, bool) or not options and not free:
+        raise JobError("The question needs an option or free text.")
+    return {"question": plain_text(value["question"], "The question", 1, 1000), "options": options,
+            "allowFreeText": free}
+
+
+def validate_clarification(value):
+    """Validate the server's clarification payload (answered rounds and whether another question may be asked)."""
+    if (not isinstance(value, dict) or value.keys() != {"allowed", "round", "maxRounds", "answers"}
+            or not isinstance(value["allowed"], bool)
+            or any(type(value[key]) is not int or not 1 <= value[key] <= 10 for key in ("round", "maxRounds"))
+            or not isinstance(value["answers"], list) or len(value["answers"]) > 10):
+        raise JobError("The clarification context is invalid.")
+    for item in value["answers"]:
+        answer = item.get("answer") if isinstance(item, dict) else None
+        if (not isinstance(item, dict) or item.keys() - {"round", "question", "options", "answer", "allowFreeText"}
+                or not {"round", "question", "options", "answer"} <= item.keys()
+                or type(item["round"]) is not int or not isinstance(answer, dict)
+                or not answer or answer.keys() - {"optionId", "label", "text"}):
+            raise JobError("A clarification answer is invalid.")
+        plain_text(item["question"], "A clarification question", 1, 1000)
+        validate_options(item["options"])
+        if "optionId" in answer and (not isinstance(answer["optionId"], str) or not OPTION_ID.fullmatch(answer["optionId"])):
+            raise JobError("A clarification answer names an invalid option.")
+        if "label" in answer:
+            plain_text(answer["label"], "An answer label", 1, 120)
+        if "text" in answer:
+            plain_text(answer["text"], "An answer", 1, MAX_ANSWER_TEXT, newlines=True, owner=True)
+    return value

@@ -29,8 +29,7 @@ from common import (
     github_issue_reference, identifier, json_line, oauth_repository, object_value, origin, outcome, profile_servers, redact,
     redaction_values, relative_parts, repair_context, string_value, verification_mode,
 )
-from connectors import tracker_task_key
-import project_context
+from contracts import tracker_task_key, validate_clarification, validate_project_context
 
 
 DOCKER = ("docker", "--host", "unix:///var/run/docker.sock")
@@ -136,7 +135,9 @@ def forwarded_context(request, node_type):
     """Validated optional step fields that the broker forwards into the job payload."""
     forwarded = {}
     if node_type in PROJECT_CONTEXT_STEPS and request.get("projectContext") is not None:
-        forwarded["projectContext"] = project_context.validate(request["projectContext"])
+        forwarded["projectContext"] = validate_project_context(request["projectContext"])
+    if node_type == "coder" and request.get("clarification") is not None:
+        forwarded["clarification"] = validate_clarification(request["clarification"])
     return forwarded
 
 

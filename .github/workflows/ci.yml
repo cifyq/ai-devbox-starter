@@ -26,6 +26,9 @@ jobs:
         run: /usr/bin/python3 -B -m unittest discover -s scripts/tests
       - name: Studio runner tests
         run: /usr/bin/python3 -B -m unittest discover -s studio/runner/tests
+      # Imports each runner image's entry modules from only the files its Dockerfile COPYs.
+      - name: Studio runner image imports
+        run: /usr/bin/python3 -B studio/runner/tests/image_imports.py
 
   studio-server:
     runs-on: ubuntu-24.04

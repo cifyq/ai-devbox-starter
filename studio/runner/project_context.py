@@ -9,11 +9,11 @@ from pathlib import PurePosixPath
 import unicodedata
 
 from common import JobError
+from contracts import validate_project_context as validate
 import repository
 
 
 INSTRUCTION_FILES = ("AGENTS.md", "CLAUDE.md", ".github/copilot-instructions.md", ".studio/project.md")
-CONTEXT_LIMIT = 16_384
 
 # Bytes per section, taken out of the snapshot budget so the total prompt size stays the same.
 BUDGETS = {
@@ -116,21 +116,6 @@ def detect_stack(paths):
     found = manifests or sources
     ecosystems = sorted(found, key=lambda item: (-len(found[item]), item))
     return {"ecosystems": ecosystems, "files": [path for item in ecosystems for path in found[item]][:8]}
-
-
-def validate(context):
-    """Return the v1 project context, or None when the step has none."""
-    if context is None:
-        return None
-    if not isinstance(context, dict) or context.get("version") != 1:
-        raise JobError("The project context must be a version 1 object.")
-    if len(json.dumps(context, ensure_ascii=False).encode()) > CONTEXT_LIMIT:
-        raise JobError("The project context exceeds its size limit.")
-    record = context.get("record", {})
-    memory = context.get("memory", {})
-    if not isinstance(record, dict) or not isinstance(memory, dict) or not isinstance(record.get("stack", {}), dict):
-        raise JobError("The project context record is invalid.")
-    return context
 
 
 MARKER = "\n[Excerpt truncated]"

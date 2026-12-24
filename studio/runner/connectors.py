@@ -8,6 +8,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
+from contracts import tracker_task_key
 import project_context
 import repository
 from common import (
@@ -23,15 +24,6 @@ class NoRedirect(HTTPRedirectHandler):
 
 NO_BODY = object()
 DEFAULT_PULL_REQUEST_TITLE = "Studio workflow changes"
-JIRA_KEY = re.compile(r"\A[A-Z][A-Z0-9_]*-[1-9][0-9]*\Z")
-
-
-def tracker_task_key(value):
-    task = object_value(value, "Tracker task")
-    key = task.get("key")
-    if set(task) != {"provider", "key"} or task["provider"] != "jira" or not isinstance(key, str) or len(key) > 64 or not JIRA_KEY.match(key):
-        raise JobError("The tracker task reference is invalid.")
-    return key
 
 
 def jira_title(key, title):
