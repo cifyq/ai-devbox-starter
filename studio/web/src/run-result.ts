@@ -25,7 +25,10 @@ export function readClarification(output: unknown) {
   const round = record.round
   const maxRounds = record.maxRounds
   if (typeof round !== 'number' || typeof maxRounds !== 'number' || typeof record.gateToken !== 'string') return undefined
-  return { question: question.question, options, allowFreeText: question.allowFreeText === true, round, maxRounds, gateToken: record.gateToken }
+  const findings = Array.isArray(record.findings) ? record.findings.filter((item): item is string => typeof item === 'string' && Boolean(item.trim())) : []
+  return { question: question.question, options, allowFreeText: question.allowFreeText === true, round, maxRounds, gateToken: record.gateToken,
+    questionSource: typeof record.questionSource === 'string' ? record.questionSource : undefined,
+    findings, correctionRound: typeof record.correctionRound === 'number' ? record.correctionRound : undefined }
 }
 
 /** Turkish text for the coder failure codes. The coder's own reason, when sent, is shown as plain text next to it. */

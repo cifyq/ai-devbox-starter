@@ -14,16 +14,22 @@ type Gate = NonNullable<ReturnType<typeof readClarification>>
  * The coder's question and the owner's answer form. Everything the model wrote is plain text:
  * React escapes it and it is never turned into markup or links.
  */
-export function ClarificationPanel({ userId, runId, nodeId, gate, cannotImplement, canAnswer, busy, onAnswer, onCancel }: {
-  userId: string; runId: string; nodeId: string; gate: Gate; cannotImplement?: boolean; canAnswer: boolean; busy: boolean
+export function ClarificationPanel({ userId, runId, nodeId, gate, canAnswer, busy, onAnswer, onCancel }: {
+  userId: string; runId: string; nodeId: string; gate: Gate; canAnswer: boolean; busy: boolean
   onAnswer: (answer: ClarificationAnswer) => void; onCancel: () => void
 }) {
   const stored = readAnswerDraft(userId, runId, nodeId, gate.round)
-  const [optionId, setOptionId] = useState(stored?.optionId && gate.options.some(option => option.id === stored.optionId) ? stored.optionId : undefined)
+  const repair = gate.questionSource === 'repair_cannot_implement'
+  // A repair question with a single option (explain only) has nothing to choose, so that option starts selected.
+  const [optionId, setOptionId] = useState(stored?.optionId && gate.options.some(option => option.id === stored.optionId) ? stored.optionId
+    : repair && gate.options.length === 1 ? gate.options[0].id : undefined)
   const [text, setText] = useState(stored?.text ?? '')
   // Control characters other than newline and tab are never sent, so the server's text rule cannot reject a pasted answer.
   const trimmed = text.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '').trim()
-  const ready = Boolean(optionId || (gate.allowFreeText && trimmed))
+  // Typed text without a selection is an explanation. An explanation without text would send the coder nothing new.
+  const chosen = repair ? optionId ?? (trimmed ? 'explain' : undefined) : optionId
+  const ready = repair ? chosen === 'skip-finding' || (chosen === 'explain' && Boolean(trimmed))
+    : Boolean(optionId || (gate.allowFreeText && trimmed))
   // The request id is created once per answer form and survives a reload, so a repeated submit is the same answer.
   const [requestId] = useState(() => stored?.requestId && stored.gateToken === gate.gateToken ? stored.requestId : newRequestId())
 
@@ -34,13 +40,18 @@ export function ClarificationPanel({ userId, runId, nodeId, gate, cannotImplemen
   return <section className="panel pending-panel" aria-labelledby="clarification-title">
     <h2 id="clarification-title">Ajanın sorusu</h2>
     <p className="muted">Kodlayıcı devam etmeden önce bir karar bekliyor (Tur {gate.round}/{gate.maxRounds}).</p>
-    {cannotImplement && <p className="muted" data-testid="clarification-cannot-implement">Kodlayıcı görevi bu haliyle uygulayamadı; seçiminize göre devam edecek.</p>}
+    {gate.questionSource === 'cannot_implement' && <p className="muted" data-testid="clarification-cannot-implement">Kodlayıcı görevi bu haliyle uygulayamadı; seçiminize göre devam edecek.</p>}
+    {repair && <p className="muted" data-testid="clarification-repair-note">Kodlayıcı inceleme düzeltmesini yapamadı (düzeltme turu {gate.correctionRound ?? '?'}). Bulguları atlayıp teslime devam edebilir ya da nasıl düzeltileceğini açıklayabilirsiniz.</p>}
     <p className="wrap-anywhere" style={plain} data-testid="clarification-question">{gate.question}</p>
+    {repair && gate.findings.length > 0 && <section aria-label="İnceleme bulguları" data-testid="clarification-findings">
+      <h3>İnceleme bulguları</h3>
+      <ul className="stack-compact">{gate.findings.map((finding, index) => <li key={index} className="wrap-anywhere" style={plain}>{finding}</li>)}</ul>
+    </section>}
     {canAnswer ? <form className="stack-compact" onSubmit={event => {
       event.preventDefault()
       if (!ready || busy) return
       onAnswer({ requestId, nodeId, gateToken: gate.gateToken, round: gate.round,
-        ...(optionId ? { optionId } : {}), ...(gate.allowFreeText && trimmed ? { text: trimmed } : {}) })
+        ...(chosen ? { optionId: chosen } : {}), ...(gate.allowFreeText && trimmed ? { text: trimmed } : {}) })
     }}>
       {gate.options.length > 0 && <fieldset className="stack-compact" disabled={busy}>
         <legend className="sr-only">Seçenekler</legend>
@@ -51,9 +62,11 @@ export function ClarificationPanel({ userId, runId, nodeId, gate, cannotImplemen
             {option.description && <small className="muted wrap-anywhere" style={plain}> {option.description}</small>}</span>
         </label>)}
       </fieldset>}
-      {gate.allowFreeText && <label>Kendi yanıtınız
-        <textarea rows={3} maxLength={2000} disabled={busy} placeholder="Seçeneklerde olmayan bir yanıtı yazın" value={text}
+      {gate.allowFreeText && <label>{repair ? 'Açıklamanız' : 'Kendi yanıtınız'}
+        <textarea rows={3} maxLength={2000} disabled={busy} required={repair && chosen === 'explain'}
+          placeholder={repair ? 'Kodlayıcı bu düzeltmeyi nasıl yapmalı?' : 'Seçeneklerde olmayan bir yanıtı yazın'} value={text}
           onChange={event => { setText(event.target.value); remember({ optionId, text: event.target.value }) }} /></label>}
+      {repair && optionId === 'skip-finding' && <p className="muted" data-testid="clarification-skip-hint">Atlanan bulgular çalıştırma kaydında ve çekme isteği açıklamasında gösterilir.</p>}
       <div className="button-row">
         <button type="submit" className="button primary" disabled={busy || !ready}><Check size={17} aria-hidden="true" /> Yanıtla ve devam et</button>
         <button type="button" className="button secondary" disabled={busy} onClick={onCancel}><X size={17} aria-hidden="true" /> Çalıştırmayı iptal et</button>

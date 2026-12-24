@@ -448,7 +448,7 @@ export function RunDetail({ project, user, runId, flows, connections, onConnecti
         onFreshRun={project.role === 'owner' && flow?.publishedVersion && !usesGitHubIssueTask(flow.graph.nodes) ? () => onFreshRun(flow) : undefined}
         onRetrySame={canAct && canRestart ? () => void action.act(restart) : undefined} busy={action.busy} />}
       {clarification && run.pendingNodeId && <ClarificationPanel key={`${run.id}:${run.pendingNodeId}:${clarification.round}:${clarification.gateToken}`}
-        userId={user.id} runId={run.id} nodeId={run.pendingNodeId} gate={clarification} cannotImplement={gate?.questionSource === 'cannot_implement'} canAnswer={project.role === 'owner'} busy={action.busy}
+        userId={user.id} runId={run.id} nodeId={run.pendingNodeId} gate={clarification} canAnswer={project.role === 'owner'} busy={action.busy}
         onCancel={() => setCancelDialog(true)} onAnswer={body => void action.act(() => answer(body))} />}
       {run.status === 'waiting_approval' && !clarification && <section className="panel pending-panel"><h2>Onay gerekiyor</h2>
         {textValue(pending?.config.prompt) && <p>{textValue(pending?.config.prompt)}</p>}
@@ -575,15 +575,24 @@ function RunStep({ id, node, step, runStatus, pending, clarifications, source, r
   const catalog = node ? nodeCatalog[node.type] : undefined
   const childRunId = onChildRun && textValue(outputRecord(step?.output)?.runId)
   const state = step?.repairState === 'awaiting_confirmation' && !awaitingCorrection ? 'stopped' : step?.repairState
+  const stepOutput = outputRecord(step?.output)
+  const skipped = Array.isArray(stepOutput?.skippedFindings) ? stepOutput.skippedFindings.filter((item): item is string => typeof item === 'string' && Boolean(item.trim())) : []
+  const decision = outputRecord(stepOutput?.ownerDecision)
   const status = state === 'awaiting_confirmation' ? 'awaiting_confirmation' : pending || (repairing && (!step || step.status === 'failed' || step.status === 'pending') ? 'repairing' : step?.status) || 'pending'
   return <article className="timeline-step" id={`run-step-${id}`}>
     <span className={`node-icon ${catalog?.tone ?? 'blue'}`}>{catalog ? <catalog.icon size={17} aria-hidden="true" /> : <CircleDot size={16} aria-hidden="true" />}</span>
     <div className="step-content"><header><h3>{node?.label || id}</h3><Status status={status} /></header>
       {(step?.actor || step?.actedAt) && <p className="muted">{[step.actor, step.actedAt ? displayDate(step.actedAt) : undefined].filter(Boolean).join(' · ')}</p>}
       {step?.repairHistory?.length
-        ? <RepairHistory entries={step.repairHistory} state={state} mode={step.repairMode} kind={step.repairKind} runStatus={runStatus}
+        ? <RepairHistory awaitingAnswer={pending === 'awaiting_answer'} entries={step.repairHistory} state={state} mode={step.repairMode} kind={step.repairKind} runStatus={runStatus}
           correctionRoundLimit={correctionRoundLimit} manualCorrectionFailed={manualCorrectionFailed} hardCorrectionLimitReached={hardCorrectionLimitReached} source={source} />
         : step?.output !== undefined && step.output !== null && <Evidence output={step.output} delivery={node?.type === 'deliver'} source={source} />}
+      {skipped.length > 0 && <section className="skipped-findings" aria-label="Atlanan bulgular" data-testid="skipped-findings">
+        <h4>Atlanan bulgular</h4>
+        {decision && <p className="wrap-anywhere" style={{ whiteSpace: 'pre-wrap' }}>Proje sahibi {textValue(decision.actor) || textValue(decision.actorId)} bu bulguları düzeltmeden teslime devam etmeyi seçti.</p>}
+        {textValue(decision?.note) && <p className="wrap-anywhere" style={{ whiteSpace: 'pre-wrap' }} data-testid="skipped-note">{textValue(decision?.note)}</p>}
+        <ul className="stack-compact">{skipped.map((finding, index) => <li key={index} className="wrap-anywhere" style={{ whiteSpace: 'pre-wrap' }}>{finding}</li>)}</ul>
+      </section>}
       {clarifications && <ClarificationHistory entries={clarifications} />}
       {childRunId && <button type="button" className="text-button" onClick={() => onChildRun?.(childRunId)}>Alt çalıştırmayı aç</button>}
       {!!operations?.length && <details><summary>Sağlayıcı işlem geçmişi</summary><ol className="stack-compact mt-2">
@@ -598,7 +607,7 @@ function RunStep({ id, node, step, runStatus, pending, clarifications, source, r
   </article>
 }
 
-function repairMessage(state: Step['repairState'], runStatus: RunStatus, kind: Step['repairKind'], mode: Step['repairMode'], limit: number, manualCorrectionFailed: boolean, hardCorrectionLimitReached: boolean) {
+function repairMessage(awaitingAnswer: boolean, state: Step['repairState'], runStatus: RunStatus, kind: Step['repairKind'], mode: Step['repairMode'], limit: number, manualCorrectionFailed: boolean, hardCorrectionLimitReached: boolean) {
   if (kind === 'merge-conflict' || kind === 'staging') {
     const merge = kind === 'merge-conflict'
     if (state === 'approved') return 'Düzeltilen sürüm test ve incelemeden geçti.'
@@ -607,10 +616,12 @@ function repairMessage(state: Step['repairState'], runStatus: RunStatus, kind: S
     if (state === 'exhausted') return 'Bu çalıştırmanın iki düzeltme hakkı kullanıldı.'
     return `${merge ? 'Birleştirme' : 'Ortam doğrulama'} düzeltmesi durdu. Adım kanıtlarını inceleyin.`
   }
+  if (awaitingAnswer) return 'Düzeltme turu proje sahibinin yanıtını bekliyor.'
   if (state === 'awaiting_confirmation') return 'Yeni bir düzeltme turu için kararınız bekleniyor.'
   if (state === 'exhausted' && hardCorrectionLimitReached) return 'Bu çalıştırmanın toplam düzeltme sınırına ulaşıldı (10 tur).'
   if (state === 'exhausted') return manualCorrectionFailed ? 'Elle başlatılan düzeltme turu başarısız oldu.' :
     `Bu çalıştırmanın otomatik düzeltme sınırına ulaşıldı (${limit} tur).`
+  if (state === 'skipped') return 'Bulgular atlandı'
   if (state === 'approved') return 'İnceleyici son sürümü onayladı.'
   if (state === 'active' && active.has(runStatus)) {
     if (runStatus === 'waiting_connection') return 'Düzeltme turu bağlantı bekliyor.'
@@ -619,7 +630,8 @@ function repairMessage(state: Step['repairState'], runStatus: RunStatus, kind: S
   return 'Düzeltme turu durdu.'
 }
 
-function RepairHistory({ entries, state, kind, mode, runStatus, correctionRoundLimit, manualCorrectionFailed, hardCorrectionLimitReached, source }: {
+function RepairHistory({ awaitingAnswer, entries, state, kind, mode, runStatus, correctionRoundLimit, manualCorrectionFailed, hardCorrectionLimitReached, source }: {
+  awaitingAnswer: boolean
   entries: RepairEntry[]
   state?: Step['repairState']
   mode?: Step['repairMode']
@@ -637,7 +649,7 @@ function RepairHistory({ entries, state, kind, mode, runStatus, correctionRoundL
     else rounds.set(entry.round, [entry])
   }
   return <section className="repair-history" aria-label={kind === 'merge-conflict' ? 'Birleştirme düzeltmesi geçmişi' : kind === 'staging' ? 'Ortam doğrulama düzeltmesi geçmişi' : mode === 'manual' ? 'Düzeltme geçmişi' : 'Otomatik düzeltme geçmişi'}>
-    <p className="repair-status" role="status" aria-atomic="true">{repairMessage(state, runStatus, kind, mode, correctionRoundLimit, manualCorrectionFailed, hardCorrectionLimitReached)}</p>
+    <p className="repair-status" role="status" aria-atomic="true">{repairMessage(awaitingAnswer, state, runStatus, kind, mode, correctionRoundLimit, manualCorrectionFailed, hardCorrectionLimitReached)}</p>
     {[...rounds].map(([round, results]) => <section className="repair-round" key={round}>
       <h4>{round > 0 ? `Düzeltme turu ${round}` : kind === 'merge-conflict' ? 'İlk teslimat' : kind === 'staging' ? 'İlk ortam doğrulaması' : results.some(result => result.type === 'reviewer') ? 'İlk uygulama ve inceleme' : 'İlk uygulama ve test'}</h4>
       <ol>

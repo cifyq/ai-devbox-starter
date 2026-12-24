@@ -51,7 +51,7 @@ export interface Step {
   output?: unknown
   actor?: string
   actedAt?: string
-  repairState?: 'active' | 'approved' | 'exhausted' | 'stopped' | 'awaiting_confirmation'
+  repairState?: 'active' | 'approved' | 'exhausted' | 'stopped' | 'awaiting_confirmation' | 'skipped'
   repairMode?: CorrectionMode
   repairKind?: 'merge-conflict' | 'staging'
   repairHistory?: RepairEntry[]
@@ -86,7 +86,7 @@ export interface JiraPullRequest {
 export interface ReferenceBranch { id: string; name: string; revision: string }
 export interface BranchSearch { status: 'ok' | 'none' | 'unavailable' | 'absent'; branches: number; truncated: boolean }
 export interface ClarificationOption { id: string; label: string; description?: string }
-export interface ClarificationQuestion { question: string; options: ClarificationOption[]; allowFreeText: boolean }
+export interface ClarificationQuestion { question: string; options: ClarificationOption[]; allowFreeText: boolean; source?: string; correctionRound?: number; findings?: string[]; reason?: string }
 /** One answered question of a coder step. The server stores them per run, node and round. */
 export interface ClarificationRecord {
   nodeId: string; round: number; question: ClarificationQuestion

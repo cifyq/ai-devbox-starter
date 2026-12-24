@@ -20,7 +20,21 @@ async function clarificationSmoke(browser, base) {
   const failed = (id, errorCode, extra = {}) => ({ ...waiting(id), status: 'failed', pendingNodeId: undefined,
     steps: { trigger: { status: 'succeeded' }, coder: { status: 'failed', output: { summary: 'English engine text.', errorCode, snapshot: 'b'.repeat(40), changed: false, ...extra,
       artifacts: errorCode === 'coder_cannot_implement' ? [] : [{ type: 'notes', name: 'coder-reply-1.txt', content: 'Merhaba <script>x</script>' }] } } } })
+  // A reviewer step that paused because the repair coder could not finish the correction.
+  const reviewerGraph = { nodes: [...graph.nodes, { id: 'reviewer', type: 'reviewer', label: 'İncele', x: 0, y: 0, config: { agent: 'codex', connection: 'codex', prompt: 'x' } }],
+    edges: [...graph.edges, { source: 'coder', target: 'reviewer' }] }
+  const findings = ['src/app.py: boş girdi denetlenmiyor.', 'README <b>güncel</b> değil.']
+  const repairQuestion = (skip = true) => ({ question: 'Kodlayıcı inceleme düzeltmesini (düzeltme turu 2) yapamadı: Test ortamı eksik. Nasıl ilerleyelim?', allowFreeText: true,
+    options: [...(skip ? [{ id: 'skip-finding', label: 'Bu bulguyu atla, teslime devam et', description: 'Bu turdaki inceleme bulguları düzeltilmeden kayda geçer.' }] : []),
+      { id: 'explain', label: 'Açıklayacağım', description: 'Nasıl düzeltileceğini yanıt metnine yazın.' }] })
+  const repairRun = (id, skip = true) => ({ ...waiting(id), graph: reviewerGraph, pendingNodeId: 'reviewer',
+    steps: { trigger: { status: 'succeeded' }, coder: { status: 'succeeded' }, reviewer: { status: 'waiting_approval', repairState: 'active',
+      repairHistory: [{ round: 2, nodeId: 'coder', type: 'coder', status: 'failed', output: { summary: 'x', errorCode: 'coder_cannot_implement', reason: 'Test ortamı eksik.' } }],
+      output: { kind: 'clarification', summary: 'The coder could not finish the review correction and needs the owner’s decision.', questionSource: 'repair_cannot_implement',
+        clarification: repairQuestion(skip), reason: 'Test ortamı eksik.', correctionRound: 2, coderId: 'coder', findings, round: 1, maxRounds: 2,
+        gateToken: 'repair-token-1', askedAt: '2026-12-24T10:01:00Z', snapshot: 'a'.repeat(40) } } } })
   const runs = { 'waiting-run': waiting('waiting-run'), 'cancel-run': { ...waiting('cancel-run'), taskTitle: 'Başka görev' }, 'member-run': waiting('member-run'),
+    'repair-run': repairRun('repair-run'), 'repair-explain-run': repairRun('repair-explain-run', false),
     'cannot-run': failed('cannot-run', 'coder_cannot_implement', { reason: 'Depoda erişilemeyen bir sistem gerekiyor.' }),
     'converted-run': withOutput(waiting('converted-run'), { clarification: converted, questionSource: 'cannot_implement', reason: 'Python kodu yok.' }),
     'reference-run': withOutput(failed('reference-run', 'coder_patch_rejected'), { referenceBranch: { id: 'branch-1', name: 'python-<b>src</b>', revision: 'abcdef1234567890' }, branchSearch: { status: 'unavailable', branches: 0, truncated: false } }),
@@ -54,6 +68,19 @@ async function clarificationSmoke(browser, base) {
       if (answer && req.method() === 'POST') {
         answers.push(req.postDataJSON())
         if (answerFailure) return reply({ error: answerFailure[1] }, answerFailure[0])
+        if (answer[1].startsWith('repair')) {
+          const body = answers.at(-1)
+          const skip = body.optionId === 'skip-finding'
+          const base = runs[answer[1]]
+          const reviewer = { ...base.steps.reviewer, status: skip ? 'succeeded' : 'pending', repairState: skip ? 'skipped' : 'active',
+            output: skip ? { verdict: 'request_changes', findings, skippedFindings: findings, ownerDecision: { decision: 'skip_findings', actor: 'owner', actorId: 'project-owner',
+              decidedAt: '2026-12-24T10:06:00Z', correctionRound: 2, clarificationRound: 1, ...(body.text ? { note: body.text } : {}) } } : undefined }
+          const done = { ...base, status: 'running', pendingNodeId: undefined, steps: { ...base.steps, reviewer },
+            clarifications: [{ nodeId: 'reviewer', round: 1, question: repairQuestion(), answer: { optionId: body.optionId, label: skip ? 'Bu bulguyu atla, teslime devam et' : 'Açıklayacağım', text: body.text },
+              answeredBy: 'owner', answeredAt: '2026-12-24T10:06:00Z' }] }
+          runs[answer[1]] = done
+          return reply(done)
+        }
         const next = { ...runs[answer[1]], status: 'running', pendingNodeId: undefined,
           steps: { trigger: { status: 'succeeded' }, coder: { status: 'running' } },
           clarifications: [{ nodeId: 'coder', round: 1, question, answer: { optionId: 'scaffold-csharp', label: 'README’ye göre yeni C# projesi', text: 'Net 10 kullan' },
@@ -174,6 +201,70 @@ async function clarificationSmoke(browser, base) {
     }
     await open(owner, 'cannot-run')
     await page.getByText('Depoda erişilemeyen bir sistem gerekiyor.', { exact: true }).first().waitFor()
+    // Repair question: the reviewer's gate lists the findings and requires text before an explanation is sent.
+    await open(owner, 'repair-run')
+    await panel.waitFor()
+    await panel.getByText('Kodlayıcı inceleme düzeltmesini yapamadı (düzeltme turu 2). Bulguları atlayıp teslime devam edebilir ya da nasıl düzeltileceğini açıklayabilirsiniz.', { exact: true }).waitFor()
+    assert.equal(await panel.getByTestId('clarification-cannot-implement').count(), 0)
+    const findingList = panel.getByRole('region', { name: 'İnceleme bulguları', exact: true })
+    await findingList.getByText('src/app.py: boş girdi denetlenmiyor.', { exact: true }).waitFor()
+    assert.equal(await findingList.getByText('README <b>güncel</b> değil.', { exact: true }).count(), 1)
+    assert.equal(await panel.locator('a, b').count(), 0)
+    assert.equal(await panel.getByRole('radio').count(), 2)
+    await page.getByText('Düzeltme turu proje sahibinin yanıtını bekliyor.', { exact: true }).waitFor()
+    assert.equal(await page.getByText(/Otomatik düzeltme sınırı/).count(), 0)
+    const repairSubmit = panel.getByRole('button', { name: 'Yanıtla ve devam et', exact: true })
+    const explanation = panel.getByRole('textbox', { name: 'Açıklamanız' })
+    assert.equal(await explanation.getAttribute('placeholder'), 'Kodlayıcı bu düzeltmeyi nasıl yapmalı?')
+    assert.equal(await repairSubmit.isDisabled(), true)
+    await panel.getByRole('radio', { name: /Açıklayacağım/ }).check()
+    assert.equal(await explanation.getAttribute('required'), '')
+    assert.equal(await repairSubmit.isDisabled(), true)
+    await explanation.fill('Önce bağımlılıkları kur, sonra testleri çalıştır.')
+    assert.equal(await repairSubmit.isDisabled(), false)
+    const beforeRepair = answers.length
+    await repairSubmit.click()
+    await page.getByRole('region', { name: 'Önceki yanıtlar', exact: true }).waitFor()
+    assert.equal(answers.length, beforeRepair + 1)
+    assert.deepEqual({ ...answers.at(-1), requestId: undefined }, { requestId: undefined, nodeId: 'reviewer', gateToken: 'repair-token-1', round: 1,
+      optionId: 'explain', text: 'Önce bağımlılıkları kur, sonra testleri çalıştır.' })
+    await page.getByRole('region', { name: 'Önceki yanıtlar', exact: true }).getByText('Açıklayacağım', { exact: false }).waitFor()
+
+    // Skipping needs no text, shows the hint, and the reviewer step then lists the skipped findings with the owner's note.
+    await open(owner, 'repair-run')
+    runs['repair-run'] = repairRun('repair-run')
+    await page.reload()
+    await panel.waitFor()
+    assert.equal(await panel.getByTestId('clarification-skip-hint').count(), 0)
+    await panel.getByRole('radio', { name: /Bu bulguyu atla, teslime devam et/ }).check()
+    await panel.getByText('Atlanan bulgular çalıştırma kaydında ve çekme isteği açıklamasında gösterilir.', { exact: true }).waitFor()
+    assert.equal(await repairSubmit.isDisabled(), false)
+    await explanation.fill('Sonraki sürümde ele alınacak.')
+    await repairSubmit.click()
+    const skippedBox = page.getByRole('region', { name: 'Atlanan bulgular', exact: true })
+    await skippedBox.waitFor()
+    assert.deepEqual({ ...answers.at(-1), requestId: undefined }, { requestId: undefined, nodeId: 'reviewer', gateToken: 'repair-token-1', round: 1,
+      optionId: 'skip-finding', text: 'Sonraki sürümde ele alınacak.' })
+    await skippedBox.getByText('Proje sahibi owner bu bulguları düzeltmeden teslime devam etmeyi seçti.', { exact: true }).waitFor()
+    await skippedBox.getByText('Sonraki sürümde ele alınacak.', { exact: true }).waitFor()
+    await skippedBox.getByText('src/app.py: boş girdi denetlenmiyor.', { exact: true }).waitFor()
+    await page.getByText('Bulgular atlandı', { exact: true }).waitFor()
+
+    // Test-origin rounds offer only the explanation.
+    await open(owner, 'repair-explain-run')
+    await panel.waitFor()
+    assert.equal(await panel.getByRole('radio').count(), 1)
+    await panel.getByRole('radio', { name: /Açıklayacağım/ }).waitFor()
+    assert.equal(await panel.getByRole('radio', { name: /atla/ }).count(), 0)
+    assert.equal(await panel.getByRole('radio', { name: /Açıklayacağım/ }).isChecked(), true)
+    const onlySubmit = panel.getByRole('button', { name: 'Yanıtla ve devam et', exact: true })
+    assert.equal(await onlySubmit.isDisabled(), true)
+    await panel.getByRole('textbox', { name: 'Açıklamanız' }).fill('Testleri atlayıp yalnızca derlemeyi doğrula.')
+    assert.equal(await onlySubmit.isDisabled(), false)
+    await onlySubmit.click()
+    await page.getByRole('region', { name: 'Önceki yanıtlar', exact: true }).waitFor()
+    assert.deepEqual({ ...answers.at(-1), requestId: undefined }, { requestId: undefined, nodeId: 'reviewer', gateToken: 'repair-token-1', round: 1,
+      optionId: 'explain', text: 'Testleri atlayıp yalnızca derlemeyi doğrula.' })
     console.log('PASS: clarification question, plain-text rendering, owner-only answers with stable request id, stale and error messages, history, overview label, and coder failure labels.')
   } finally {
     await page.close()
