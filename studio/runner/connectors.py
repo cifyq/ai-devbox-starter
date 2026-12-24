@@ -22,6 +22,25 @@ class NoRedirect(HTTPRedirectHandler):
 
 NO_BODY = object()
 DEFAULT_PULL_REQUEST_TITLE = "Studio workflow changes"
+JIRA_KEY = re.compile(r"\A[A-Z][A-Z0-9_]*-[1-9][0-9]*\Z")
+
+
+def tracker_task_key(value):
+    task = object_value(value, "Tracker task")
+    key = task.get("key")
+    if set(task) != {"provider", "key"} or task["provider"] != "jira" or not isinstance(key, str) or len(key) > 64 or not JIRA_KEY.match(key):
+        raise JobError("The tracker task reference is invalid.")
+    return key
+
+
+def jira_title(key, title):
+    if re.search(rf"(?<![A-Za-z0-9_-]){re.escape(key)}(?![A-Za-z0-9_-])", title):
+        return title
+    return f"{key}: {title}"[:200]
+
+
+def jira_body(key, body):
+    return f"Jira: {key}\n\n{body}"
 
 
 def http_response(url, method="GET", headers=None, body=NO_BODY, timeout=45):
@@ -221,6 +240,10 @@ def deliver(payload):
     if mode == "merge-pr":
         from merge_delivery import merge_delivery
         return merge_delivery(payload)
+    if "trackerTask" in payload:
+        if "githubIssue" in payload:
+            raise JobError("A pull request cannot link both a GitHub issue and a tracker task.")
+        tracker_task_key(payload["trackerTask"])
     revision, base_revision = repository.snapshot(), repository.snapshot(repository.BASE)
     if revision == base_revision:
         raise JobError("The run has no changes to deliver.")
@@ -246,6 +269,12 @@ def deliver(payload):
     body = string_value(config.get("body", f"Reviewed Studio snapshot `{revision}`."), "Pull request body")
     branch = "studio/" + hashlib.sha256(payload["runId"].encode()).hexdigest()[:24]
     draft = mode == "draft-pr"
+    if "trackerTask" in payload:
+        if "githubIssue" in payload:
+            raise JobError("A pull request cannot link both a GitHub issue and a tracker task.")
+        key = tracker_task_key(payload["trackerTask"])
+        title = jira_title(key, title or DEFAULT_PULL_REQUEST_TITLE)
+        body = jira_body(key, body)
     if draft and "githubIssue" in payload:
         if conn["provider"] != "github":
             raise JobError("The GitHub issue requires a github.com pull request destination.")

@@ -9,7 +9,9 @@ from uuid import UUID
 
 import repository
 from common import JobError, SNAPSHOT_ID, artifact, azure_git_parts, origin, outcome, string_value
-from connectors import azure_authorization, checked_path, json_request, query, validate_branch
+from connectors import (
+    azure_authorization, checked_path, jira_body, jira_title, json_request, query, tracker_task_key, validate_branch,
+)
 
 
 @dataclass(frozen=True)
@@ -210,6 +212,10 @@ def merge_delivery(payload):
     source = payload["source"]
     recheck = payload.get("recheckMerge") is True
     staging = payload.get("stagingCorrection")
+    if "trackerTask" in payload:
+        if "githubIssue" in payload:
+            raise JobError("A pull request cannot link both a GitHub issue and a tracker task.")
+        tracker_key = tracker_task_key(payload["trackerTask"])
     if source["kind"] != "git":
         raise JobError("Pull request delivery requires a registered HTTPS Git repository.")
     if not recheck:
@@ -322,6 +328,8 @@ def merge_delivery(payload):
                 return changed
             title = string_value(config.get("title", "Studio workflow changes"), "Pull request title", 200)
             body = string_value(config.get("body", f"Reviewed Studio snapshot `{revision}`."), "Pull request body")
+            if "trackerTask" in payload:
+                title, body = jira_title(tracker_key, title), jira_body(tracker_key, body)
             repository.published_branch(source, revision, branch, conn)
             if changed := reconcile_target(None):
                 return changed

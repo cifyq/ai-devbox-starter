@@ -29,6 +29,7 @@ from common import (
     github_issue_reference, identifier, json_line, oauth_repository, object_value, origin, outcome, profile_servers, redact,
     redaction_values, relative_parts, repair_context, string_value, verification_mode,
 )
+from connectors import tracker_task_key
 
 
 DOCKER = ("docker", "--host", "unix:///var/run/docker.sock")
@@ -387,6 +388,10 @@ class Broker:
                                          or pull_request and config.get("mode") == "draft-pr"):
             owner, repo, number = github_issue_reference(request["githubIssue"], source)
             payload["githubIssue"] = {"repository": f"{owner}/{repo}", "issueNumber": number}
+        if "trackerTask" in request and node_type == "deliver":
+            if "githubIssue" in request:
+                raise JobError("A delivery cannot carry both a GitHub issue and a tracker task.")
+            payload["trackerTask"] = {"provider": "jira", "key": tracker_task_key(request["trackerTask"])}
         if repair is not None:
             payload["repair"] = repair
         if expected_local_revision is not None:
