@@ -81,7 +81,7 @@
 .run-state-succeeded > svg { color: var(--green-ink); }
 .run-state-failed > svg, .run-state-interrupted > svg { color: var(--error-ink); }
 .run-state-queued > svg, .run-state-running > svg, .run-state-repairing > svg { color: var(--blue-ink); }
-.run-state-waiting_approval > svg, .run-state-waiting_connection > svg, .run-state-waiting_external > svg, .run-state-awaiting_confirmation > svg { color: var(--warning-ink); }
+.run-state-waiting_approval > svg, .run-state-waiting_connection > svg, .run-state-waiting_external > svg, .run-state-awaiting_confirmation > svg, .run-state-awaiting_answer > svg { color: var(--warning-ink); }
 .run-page .status-repairing { color: var(--blue-ink); background: var(--blue-surface); }
 .run-page .pending-panel h2 + .stack-compact { margin-top: 12px; }
 

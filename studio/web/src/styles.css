@@ -345,7 +345,7 @@ select > .select-current-value { display: none; }
 .subtle-badge, .status-badge { display: inline-flex; align-items: center; gap: 5px; width: max-content; border-radius: 999px; color: var(--muted); background: var(--secondary); padding: 4px 8px; font-size: 0.74rem; line-height: 1.35; white-space: nowrap; font-weight: 700; }
 .active-badge, .status-succeeded { color: var(--green-ink); background: var(--green-surface); }
 .status-queued, .status-running { color: var(--blue-ink); background: var(--blue-surface); }
-.status-waiting_approval, .status-waiting_connection, .status-waiting_external, .status-awaiting_confirmation { color: var(--warning-ink); background: var(--warning-surface); }
+.status-waiting_approval, .status-waiting_connection, .status-waiting_external, .status-awaiting_confirmation, .status-awaiting_answer { color: var(--warning-ink); background: var(--warning-surface); }
 .status-failed, .status-interrupted, .status-rejected { color: var(--error-ink); background: var(--error-surface); }
 .studio-list { min-width: 0; overflow: hidden; border: 1px solid var(--line); border-radius: var(--radius); background: var(--white); }
 .studio-list li + li { border-top: 1px solid var(--line); }

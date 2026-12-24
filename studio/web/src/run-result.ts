@@ -12,6 +12,32 @@ export function outputRecord(value: unknown) {
   return typeof value === 'object' && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : undefined
 }
 
+/** The coder's open question on a paused step, or nothing when the output is not a clarification gate. */
+export function readClarification(output: unknown) {
+  const record = outputRecord(output)
+  const question = outputRecord(record?.clarification)
+  if (record?.kind !== 'clarification' || !question || typeof question.question !== 'string') return undefined
+  const options = (Array.isArray(question.options) ? question.options : []).flatMap(item => {
+    const option = outputRecord(item)
+    return typeof option?.id === 'string' && typeof option.label === 'string'
+      ? [{ id: option.id, label: option.label, description: typeof option.description === 'string' ? option.description : undefined }] : []
+  })
+  const round = record.round
+  const maxRounds = record.maxRounds
+  if (typeof round !== 'number' || typeof maxRounds !== 'number' || typeof record.gateToken !== 'string') return undefined
+  return { question: question.question, options, allowFreeText: question.allowFreeText === true, round, maxRounds, gateToken: record.gateToken }
+}
+
+/** Turkish text for the coder failure codes. The coder's own reason, when sent, is shown as plain text next to it. */
+export function coderFailure(code: unknown) {
+  switch (code) {
+    case 'coder_cannot_implement': return 'Kodlayıcı bu görevi uygulayamadı'
+    case 'coder_format_invalid': return 'Kodlayıcının yanıtı kullanılabilir bir diff değildi. Maskelenmiş yanıt ekte.'
+    case 'coder_patch_rejected': return 'Kodlayıcının diff’i depoya uygulanamadı. Maskelenmiş yanıt ekte.'
+    case 'clarification_invalid': return 'Kodlayıcı geçersiz bir soru gönderdi.'
+  }
+}
+
 export function correctionFormatError(code: unknown, summary: unknown) {
   if (code === 'correction_format_invalid' || summary === 'correction_format_invalid' ||
       typeof summary === 'string' && summary.includes('Provide a bounded Git diff or an explicit evidence-only correction reason.'))
@@ -125,5 +151,5 @@ export const runStatusLabels: Record<string, string> = {
   queued: 'Sırada', running: 'Çalışıyor', waiting_approval: 'Onay bekliyor', waiting_connection: 'Bağlantı bekliyor',
   waiting_external: 'Sağlayıcı bekleniyor',
   succeeded: 'Tamamlandı', failed: 'Başarısız', canceled: 'İptal edildi', interrupted: 'Kesintiye uğradı',
-  pending: 'Bekliyor', skipped: 'Atlandı', rejected: 'Reddedildi', repairing: 'Düzeltiliyor', awaiting_confirmation: 'Düzeltme bekliyor',
+  awaiting_answer: 'Yanıt bekliyor', pending: 'Bekliyor', skipped: 'Atlandı', rejected: 'Reddedildi', repairing: 'Düzeltiliyor', awaiting_confirmation: 'Düzeltme bekliyor',
 }

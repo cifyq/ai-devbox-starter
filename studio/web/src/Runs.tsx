@@ -2,7 +2,9 @@ import { useEffect, useRef, useState } from 'react'
 import { Activity, ArrowDownToLine, ArrowLeft, ArrowRight, Check, CircleDot, ExternalLink, History, Play, RotateCcw, Search, Square, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { usesGitHubIssueTask, workflowRepository } from '@/lib/workflow-source'
-import type { Artifact, Bindings, JiraIssuePreview, JiraPullRequest, Connection, CorrectionRecovery, Flow, GraphNode, Operation, Project, RepairEntry, Run, RunStatus, RunSummary, Source, Step, User } from './api'
+import type { Artifact, Bindings, ClarificationAnswer, ClarificationRecord, JiraIssuePreview, JiraPullRequest, Connection, CorrectionRecovery, Flow, GraphNode, Operation, Project, RepairEntry, Run, RunStatus, RunSummary, Source, Step, User } from './api'
+import { ClarificationHistory, ClarificationPanel, staleQuestionMessage } from './Clarification'
+import { clearAnswerDraft } from './form-drafts'
 import { DraftPullRequestNote } from './Continuity'
 import { ActiveRunWarning, JiraPreviewCard } from './JiraIntake'
 import { ApiError, defaultCorrectionRoundLimit, newRequestId, displayDate, message, projectPath, readObject, request } from './api'
@@ -13,12 +15,12 @@ import { RunConfiguration } from './RunConfiguration'
 import { identifyGitFailure, RunFailure, safeRunEvidence } from './RunFailure'
 import { describeRun, missingGrantMessage } from './run-setup'
 import type { PublishedLaunchFlow } from './run-setup'
-import { activeRunStatuses as active, runStatusLabels, awaitingCorrection as isAwaitingCorrection, correctionFormatError, deliveryPullRequest, directPullRequest, outputRecord, pullRequestStates, runDelivery, runRepair, reviewCorrectionLimitReached, unsuccessfulManualCorrection } from './run-result'
+import { activeRunStatuses as active, coderFailure, readClarification, runStatusLabels, awaitingCorrection as isAwaitingCorrection, correctionFormatError, deliveryPullRequest, directPullRequest, outputRecord, pullRequestStates, runDelivery, runRepair, reviewCorrectionLimitReached, unsuccessfulManualCorrection } from './run-result'
 import { Empty, Feedback, Loading, Modal, PageTitle, useAction, useResource } from './ui'
 import './run-history.css'
 
 const statuses = runStatusLabels
-const runStatuses = ['queued', 'running', 'waiting_approval', 'awaiting_confirmation', 'waiting_connection', 'waiting_external', 'succeeded', 'failed', 'canceled', 'interrupted'] as const
+const runStatuses = ['queued', 'running', 'waiting_approval', 'awaiting_confirmation', 'waiting_connection', 'waiting_external', 'awaiting_answer', 'succeeded', 'failed', 'canceled', 'interrupted'] as const
 const operationStates: Record<string, string> = {
   ready: 'Hazır', dispatching: 'Gönderiliyor', pending: 'Sağlayıcı bekleniyor', succeeded: 'Tamamlandı',
   failed: 'Başarısız', blocked: 'Engellendi', uncertain: 'Sağlayıcı sonucu belirsiz',
@@ -116,7 +118,7 @@ function StartRunForm({ project, flow, startDraft: form, onDraftChange, connecti
 }
 
 const outcomeReasons = {
-  approval: 'Adım onayı gerekiyor', repositoryGrant: 'Depo izni gerekiyor', connection: 'Bağlantı seçilmeli',
+  approval: 'Adım onayı gerekiyor', clarification: 'Yanıt bekliyor', repositoryGrant: 'Depo izni gerekiyor', connection: 'Bağlantı seçilmeli',
   provider: 'Sağlayıcı sonucu bekleniyor', failed: 'Başarısız adım', interrupted: 'Kesilen adım', correction: 'Düzeltme kararı gerekiyor',
 }
 function runOutcome({ outcome }: RunSummary, pullRequest?: string) {
@@ -130,6 +132,7 @@ function runOutcome({ outcome }: RunSummary, pullRequest?: string) {
 }
 
 function summaryStatus(run: RunSummary) {
+  if (run.status === 'waiting_approval' && run.outcome?.reason === 'clarification') return 'awaiting_answer'
   return run.status === 'failed' && run.outcome?.reason === 'correction' ? 'awaiting_confirmation' : run.status
 }
 
@@ -261,6 +264,10 @@ export function RunDetail({ project, user, runId, flows, connections, onConnecti
         setRefresh(previous => previous + 1)
       }
     } catch (failure) {
+      if (failure instanceof ApiError && failure.status === 409 && operation === 'answer') {
+        setRefresh(previous => previous + 1)
+        throw new Error(staleQuestionMessage)
+      }
       if (failure instanceof ApiError && failure.status === 409 && operation === 'approve') {
         setApprovalNote('')
         setRefresh(previous => previous + 1)
@@ -315,6 +322,7 @@ export function RunDetail({ project, user, runId, flows, connections, onConnecti
     .find(entry => entry?.nodeId === run.pendingNodeId && entry?.status === 'waiting_connection') : undefined
   const originalOutput = run?.pendingNodeId ? steps[run.pendingNodeId]?.output : undefined
   const gate = outputRecord(originalOutput)
+  const clarification = run?.status === 'waiting_approval' && run.pendingNodeId ? readClarification(originalOutput) : undefined
   const pinnedGrantProblem = gate?.errorCode === 'delivery_grant_required'
   const gateToken = textValue(gate?.gateToken)
   const correctionCycle = typeof gate?.stagingCorrectionCycle === 'number' ? gate.stagingCorrectionCycle : undefined
@@ -350,6 +358,10 @@ export function RunDetail({ project, user, runId, flows, connections, onConnecti
     return node.type === 'subflow' && typeof output?.runId === 'string' || node.type === 'deliver' && typeof output?.mergePolls === 'number'
   })
   const canRestart = project.role === 'owner' && (run?.capabilities?.canRestart ?? !hasReceipts)
+  async function answer(body: ClarificationAnswer) {
+    await update('answer', body)
+    clearAnswerDraft(user.id, runId, body.nodeId, body.round)
+  }
   function approve(approved: boolean) {
     if (correctionCycle && !gateToken) return
     void action.act(async () => {
@@ -378,8 +390,8 @@ export function RunDetail({ project, user, runId, flows, connections, onConnecti
   const delivery = run && runDelivery(run, graph)
   const repairRound = correctionCycle ?? repair?.round
   const repairing = Boolean(repair || run?.status === 'waiting_approval' && correctionCycle)
-  const runState = awaitingCorrection ? 'awaiting_confirmation' : run && repairing && (run.status === 'queued' || run.status === 'running') ? 'repairing' : run?.status
-  const next = run && !canRecover && (awaitingCorrection && !canAct
+  const runState = clarification ? 'awaiting_answer' : awaitingCorrection ? 'awaiting_confirmation' : run && repairing && (run.status === 'queued' || run.status === 'running') ? 'repairing' : run?.status
+  const next = run && !canRecover && !clarification && (awaitingCorrection && !canAct
     ? 'Bu çalıştırmayı başlatan kullanıcı veya proje sahibi bir sonraki düzeltme turunu başlatabilir.'
     : correctionPaused ? 'Kayıtlı düzeltme bulgularını ve test sonuçlarını inceleyin.'
     : nextRunAction(run.status, canAct, pinnedGrantProblem, repairing, Boolean(summaryRetry), delivery?.state === 'pending'))
@@ -435,7 +447,10 @@ export function RunDetail({ project, user, runId, flows, connections, onConnecti
         onWorkflow={flow ? nodeId => onWorkflow(flow.id, nodeId) : undefined}
         onFreshRun={project.role === 'owner' && flow?.publishedVersion && !usesGitHubIssueTask(flow.graph.nodes) ? () => onFreshRun(flow) : undefined}
         onRetrySame={canAct && canRestart ? () => void action.act(restart) : undefined} busy={action.busy} />}
-      {run.status === 'waiting_approval' && <section className="panel pending-panel"><h2>Onay gerekiyor</h2>
+      {clarification && run.pendingNodeId && <ClarificationPanel key={`${run.id}:${run.pendingNodeId}:${clarification.round}:${clarification.gateToken}`}
+        userId={user.id} runId={run.id} nodeId={run.pendingNodeId} gate={clarification} canAnswer={project.role === 'owner'} busy={action.busy}
+        onCancel={() => setCancelDialog(true)} onAnswer={body => void action.act(() => answer(body))} />}
+      {run.status === 'waiting_approval' && !clarification && <section className="panel pending-panel"><h2>Onay gerekiyor</h2>
         {textValue(pending?.config.prompt) && <p>{textValue(pending?.config.prompt)}</p>}
         {correctionCycle && <p className="wrap-anywhere">Düzeltme turu {correctionCycle} · Git sürümü <code>{textValue(gate?.snapshot)}</code></p>}
         {canAct && <ApprovalControls note={approvalNote} onNote={setApprovalNote} onDecide={approve}
@@ -457,7 +472,8 @@ export function RunDetail({ project, user, runId, flows, connections, onConnecti
       </section>}
       <div className="run-layout"><section className="timeline" id="run-evidence"><h2>Adımlar ve kanıtlar</h2>
         {graph.nodes.map(node => <RunStep key={node.id} id={node.id} node={node} step={steps[node.id]} runStatus={run.status} source={run.source}
-          pending={run.pendingNodeId === node.id ? run.status : undefined} operations={run.operations?.filter(operation => operation.nodeId === node.id)}
+          pending={run.pendingNodeId === node.id ? (clarification ? 'awaiting_answer' : run.status) : undefined}
+          clarifications={run.clarifications?.filter(entry => entry.nodeId === node.id)} operations={run.operations?.filter(operation => operation.nodeId === node.id)}
           repairing={repair?.historicalFailures.has(node.id)} retryLabel={node.id === retryNode?.id ? undefined : retryLabel(node)}
           correctionRoundLimit={correctionRoundLimit} manualCorrectionFailed={manualCorrectionFailed} hardCorrectionLimitReached={hardCorrectionLimitReached}
           awaitingCorrection={awaitingCorrection} retryBusy={action.busy} onRetry={() => void action.act(() => retryStep(node.id))}
@@ -537,12 +553,13 @@ function ApprovalControls({ note, onNote, onDecide, disabled }: {
 
 function formatOutput(value: unknown) { return typeof value === 'string' ? value : JSON.stringify(value, null, 2) ?? '—' }
 
-function RunStep({ id, node, step, runStatus, pending, source, repairing, operations, correctionRoundLimit, manualCorrectionFailed, hardCorrectionLimitReached, awaitingCorrection, retryLabel, retryBusy, onRetry, onChildRun }: {
+function RunStep({ id, node, step, runStatus, pending, clarifications, source, repairing, operations, correctionRoundLimit, manualCorrectionFailed, hardCorrectionLimitReached, awaitingCorrection, retryLabel, retryBusy, onRetry, onChildRun }: {
   id: string
   node?: GraphNode
   step?: Step
   runStatus: RunStatus
   pending?: string
+  clarifications?: ClarificationRecord[]
   awaitingCorrection: boolean
   source?: Source
   repairing?: boolean
@@ -567,6 +584,7 @@ function RunStep({ id, node, step, runStatus, pending, source, repairing, operat
         ? <RepairHistory entries={step.repairHistory} state={state} mode={step.repairMode} kind={step.repairKind} runStatus={runStatus}
           correctionRoundLimit={correctionRoundLimit} manualCorrectionFailed={manualCorrectionFailed} hardCorrectionLimitReached={hardCorrectionLimitReached} source={source} />
         : step?.output !== undefined && step.output !== null && <Evidence output={step.output} delivery={node?.type === 'deliver'} source={source} />}
+      {clarifications && <ClarificationHistory entries={clarifications} />}
       {childRunId && <button type="button" className="text-button" onClick={() => onChildRun?.(childRunId)}>Alt çalıştırmayı aç</button>}
       {!!operations?.length && <details><summary>Sağlayıcı işlem geçmişi</summary><ol className="stack-compact mt-2">
         {operations.map(operation => <li key={operation.operationId}>
@@ -635,7 +653,9 @@ function RepairHistory({ entries, state, kind, mode, runStatus, correctionRoundL
 function Evidence({ output, delivery, source }: { output: unknown; delivery?: boolean; source?: Source }) {
   const record = outputRecord(output)
   const artifacts = Array.isArray(record?.artifacts) ? record.artifacts as Artifact[] : []
-  const summary = correctionFormatError(record?.errorCode, record?.summary) ?? textValue(record?.summary)
+  const failure = coderFailure(record?.errorCode)
+  const reason = record?.errorCode === 'coder_cannot_implement' ? textValue(record?.reason) : ''
+  const summary = failure ?? correctionFormatError(record?.errorCode, record?.summary) ?? textValue(record?.summary)
   const findings = Array.isArray(record?.findings) ? record.findings.filter((item): item is string => typeof item === 'string' && Boolean(item.trim())) : []
   const snapshot = textValue(record?.snapshot)
   const deployed = textValue(record?.mergeSnapshot) || textValue(record?.revision)
@@ -652,6 +672,7 @@ function Evidence({ output, delivery, source }: { output: unknown; delivery?: bo
     {pullRequest && <a href={pullRequest} target="_blank" rel="noreferrer" className="text-button">Çekme isteğini aç <ExternalLink size={15} aria-hidden="true" /></a>}
     {providerLink && providerLink !== pullRequest && <a href={providerLink} target="_blank" rel="noreferrer" className="text-button">Sağlayıcıda aç <ExternalLink size={15} aria-hidden="true" /></a>}
     {summary ? <p className="wrap-anywhere">{summary}</p> : null}
+    {reason ? <p className="wrap-anywhere" style={{ whiteSpace: 'pre-wrap' }}>{reason}</p> : null}
     {snapshot ? <p className="wrap-anywhere">Git sürümü <code>{snapshot}</code></p> : null}
     {deployed && deployed !== snapshot && <p className="wrap-anywhere">Doğrulanan sürüm <code>{deployed}</code></p>}
     {findings.length > 0 ? <ul className="review-findings" aria-label="İnceleyici bulguları">

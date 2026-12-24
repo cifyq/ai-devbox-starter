@@ -133,3 +133,32 @@ export function clearFlowDrafts(userId: string) {
     }
   } catch { /* Storage is optional. */ }
 }
+
+export type AnswerDraft = { optionId?: string; text: string; requestId?: string; gateToken?: string }
+
+const answerKey = (userId: string, runId: string, nodeId: string, round: number) =>
+  `${userPrefix(userId)}answer/${encodeURIComponent(`${runId}:${nodeId}:${round}`)}`
+
+/** The owner's unsent answer survives a reload. It is keyed by run, node and round, so a new question starts empty. */
+export function readAnswerDraft(userId: string, runId: string, nodeId: string, round: number): AnswerDraft | undefined {
+  try {
+    const raw = sessionStorage.getItem(answerKey(userId, runId, nodeId, round))
+    if (!raw) return undefined
+    const saved = object(JSON.parse(raw))
+    const age = typeof saved.savedAt === 'number' ? Date.now() - saved.savedAt : NaN
+    const text = typeof saved.text === 'string' && saved.text.length <= 2000 && !/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(saved.text) ? saved.text : undefined
+    if (text === undefined || !(age >= 0 && age <= lifetime)) return undefined
+    const optionId = typeof saved.optionId === 'string' && /^[a-z0-9][a-z0-9-]{0,31}$/.test(saved.optionId) ? saved.optionId : undefined
+    const requestId = typeof saved.requestId === 'string' && /^[0-9a-f-]{36}$/i.test(saved.requestId) ? saved.requestId : undefined
+    return { optionId, text, requestId, gateToken: id(saved.gateToken) || undefined }
+  } catch { return undefined }
+}
+
+export function saveAnswerDraft(userId: string, runId: string, nodeId: string, round: number, draft: AnswerDraft) {
+  try { sessionStorage.setItem(answerKey(userId, runId, nodeId, round), JSON.stringify({ ...draft, savedAt: Date.now() })) }
+  catch { /* Storage is optional. */ }
+}
+
+export function clearAnswerDraft(userId: string, runId: string, nodeId: string, round: number) {
+  try { sessionStorage.removeItem(answerKey(userId, runId, nodeId, round)) } catch { /* Storage is optional. */ }
+}

@@ -68,7 +68,7 @@ export interface RunSummary {
   id: string; flowId: string; version: number; status: RunStatus; createdAt: string; updatedAt: string; pendingNodeId?: string; parentRunId?: string
   requestedBy?: string; taskTitle?: string; trigger?: { provider: string; eventId?: string; intake?: string; taskIdentity?: TaskIdentity; githubIssue?: { repository: string; issueNumber: number } }
   outcome?: {
-    reason?: 'approval' | 'repositoryGrant' | 'connection' | 'provider' | 'failed' | 'interrupted' | 'correction'
+    reason?: 'approval' | 'clarification' | 'repositoryGrant' | 'connection' | 'provider' | 'failed' | 'interrupted' | 'correction'
     stepLabel?: string; pullRequestUrl?: string; pullRequestState?: 'merged' | 'pending' | 'blocked' | 'draft' | 'open'; hasDiff: boolean
   }
 }
@@ -82,7 +82,16 @@ export interface JiraPullRequest {
   flowId: string; key: string; requestId: string; expectedVersion: number; connectionIds: Bindings
   gitHubSourceConnectionId: string | null; allowActive: boolean
 }
-export interface Run extends RunSummary { input?: unknown; steps?: Record<string, Step>; connectionIds?: Bindings; error?: string; graph?: Graph; source?: Source; operations?: Operation[]; capabilities?: RecoveryCapabilities; approvals?: Record<string, { approved: boolean; input?: unknown; actor?: string; actedAt?: string; gateToken?: string; snapshot?: string; stagingCorrectionCycle?: number }> }
+export interface ClarificationOption { id: string; label: string; description?: string }
+export interface ClarificationQuestion { question: string; options: ClarificationOption[]; allowFreeText: boolean }
+/** One answered question of a coder step. The server stores them per run, node and round. */
+export interface ClarificationRecord {
+  nodeId: string; round: number; question: ClarificationQuestion
+  answer: { optionId?: string; label?: string; text?: string }; answeredBy?: string; answeredAt?: string
+}
+/** Body of POST /runs/{run}/answer. `requestId` makes a repeated submit a no-op. */
+export interface ClarificationAnswer { requestId: string; nodeId: string; gateToken: string; round: number; optionId?: string; text?: string }
+export interface Run extends RunSummary { clarifications?: ClarificationRecord[]; input?: unknown; steps?: Record<string, Step>; connectionIds?: Bindings; error?: string; graph?: Graph; source?: Source; operations?: Operation[]; capabilities?: RecoveryCapabilities; approvals?: Record<string, { approved: boolean; input?: unknown; actor?: string; actedAt?: string; gateToken?: string; snapshot?: string; stagingCorrectionCycle?: number }> }
 export type TriggerFilter = Partial<Record<'event' | 'repository' | 'type' | 'state' | 'label', string>>
 export interface Trigger { id: string; name: string; flowId: string; provider: string; url: string; filter?: TriggerFilter; taskResourceId?: string }
 
