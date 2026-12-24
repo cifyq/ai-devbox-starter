@@ -40,6 +40,19 @@ async function clarificationSmoke(browser, base) {
     'reference-run': withOutput(failed('reference-run', 'coder_patch_rejected'), { referenceBranch: { id: 'branch-1', name: 'python-<b>src</b>', revision: 'abcdef1234567890' }, branchSearch: { status: 'unavailable', branches: 0, truncated: false } }),
     'format-run': failed('format-run', 'coder_format_invalid'), 'patch-run': failed('patch-run', 'coder_patch_rejected'),
     'invalid-run': failed('invalid-run', 'clarification_invalid') }
+  // Unsupported operation: the gate, the report and the failure carry plain text only.
+  const report = 'Silinebilecek dallar:\n- <b>eski-dal</b> https://evil.example/x\nSahibi doğrulamalı.'
+  const unsupportedQuestion = (codePart) => ({ question: 'Bu görev Studio\'nun yapamadığı bir işlem istiyor: uzak dalları silme. Nasıl ilerleyelim?', allowFreeText: true,
+    options: codePart ? [{ id: 'code-only', label: 'Yalnızca kod değişikliği kısmını yap', description: 'Desteklenmeyen işlem yapılmaz.' }] : [] })
+  const unsupportedGate = (id, codePart) => withOutput(waiting(id), { clarification: unsupportedQuestion(codePart), questionSource: 'unsupported_operation',
+    operation: 'uzak dalları silme', codePart, report })
+  runs['unsupported-code-run'] = unsupportedGate('unsupported-code-run', true)
+  runs['unsupported-only-run'] = unsupportedGate('unsupported-only-run', false)
+  runs['unsupported-failed-run'] = failed('unsupported-failed-run', 'unsupported_operation', { reason: 'uzak dalları silme', report })
+  runs['unsupported-history-run'] = { ...waiting('unsupported-history-run'), status: 'running', pendingNodeId: undefined,
+    steps: { trigger: { status: 'succeeded' }, coder: { status: 'running' } },
+    clarifications: [{ nodeId: 'coder', round: 1, question: { ...unsupportedQuestion(true), source: 'unsupported_operation', operation: 'uzak dalları silme', report },
+      answer: { optionId: 'code-only', label: 'Yalnızca kod değişikliği kısmını yap' }, answeredBy: 'owner', answeredAt: '2026-12-24T10:05:00Z' }] }
   const answers = []
   const cancels = []
   const reads = []
@@ -201,6 +214,40 @@ async function clarificationSmoke(browser, base) {
     }
     await open(owner, 'cannot-run')
     await page.getByText('Depoda erişilemeyen bir sistem gerekiyor.', { exact: true }).first().waitFor()
+    // Unsupported operation gate: note, plain-text report, code-only option only when the task has a code part.
+    const unsupportedNote = 'Rapor yalnızca öneridir ve bu çalıştırmada uygulanmaz. İşlemi raporu inceleyerek kendiniz yapabilir, ardından çalıştırmayı iptal edebilirsiniz.'
+    await open(owner, 'unsupported-code-run')
+    await panel.waitFor()
+    await panel.getByTestId('clarification-unsupported').getByText(unsupportedNote, { exact: true }).waitFor()
+    assert.equal(await panel.getByTestId('clarification-cannot-implement').count(), 0)
+    const gateReport = panel.getByRole('region', { name: 'Kodlayıcının raporu', exact: true })
+    await gateReport.getByRole('heading', { name: 'Kodlayıcının raporu', exact: true }).waitFor()
+    const gateText = gateReport.locator('p')
+    assert.equal(await gateText.textContent(), report)
+    assert.equal(await gateText.evaluate(node => getComputedStyle(node).whiteSpace), 'pre-wrap')
+    assert.equal(await panel.locator('a, b').count(), 0)
+    assert.equal(await panel.getByRole('radio', { name: /Yalnızca kod değişikliği kısmını yap/ }).count(), 1)
+    await open(owner, 'unsupported-only-run')
+    await panel.getByTestId('clarification-unsupported').waitFor()
+    assert.equal(await panel.getByRole('radio').count(), 0)
+    await panel.getByRole('textbox', { name: 'Kendi yanıtınız' }).waitFor()
+    await panel.getByRole('button', { name: 'Çalıştırmayı iptal et', exact: true }).waitFor()
+    // Answered unsupported question keeps the report in the history details.
+    await open(owner, 'unsupported-history-run')
+    const unsupportedHistory = page.getByRole('region', { name: 'Önceki yanıtlar', exact: true })
+    await unsupportedHistory.waitFor()
+    const reportDetails = unsupportedHistory.locator('details').filter({ hasText: 'Kodlayıcının raporu' })
+    await reportDetails.locator('summary').click()
+    assert.equal(await reportDetails.getByTestId('history-report').textContent(), report)
+    assert.equal(await reportDetails.locator('b, a').count(), 0)
+    // A failed coder step names the operation and shows the report as plain text.
+    await open(owner, 'unsupported-failed-run')
+    await page.getByText("Görev Studio'nun yapamadığı bir işlem istiyor", { exact: true }).first().waitFor()
+    await page.getByText('uzak dalları silme', { exact: true }).first().waitFor()
+    const failureReport = page.locator('.evidence').first().getByTestId('coder-report')
+    await failureReport.getByRole('heading', { name: 'Kodlayıcının raporu', exact: true }).waitFor()
+    assert.equal(await failureReport.locator('p').textContent(), report)
+    assert.equal(await page.locator('.evidence').first().locator('b, a').count(), 0)
     // Repair question: the reviewer's gate lists the findings and requires text before an explanation is sent.
     await open(owner, 'repair-run')
     await panel.waitFor()

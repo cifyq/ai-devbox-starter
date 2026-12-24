@@ -20,6 +20,7 @@ export function ClarificationPanel({ userId, runId, nodeId, gate, canAnswer, bus
 }) {
   const stored = readAnswerDraft(userId, runId, nodeId, gate.round)
   const repair = gate.questionSource === 'repair_cannot_implement'
+  const unsupported = gate.questionSource === 'unsupported_operation'
   // A repair question with a single option (explain only) has nothing to choose, so that option starts selected.
   const [optionId, setOptionId] = useState(stored?.optionId && gate.options.some(option => option.id === stored.optionId) ? stored.optionId
     : repair && gate.options.length === 1 ? gate.options[0].id : undefined)
@@ -42,7 +43,12 @@ export function ClarificationPanel({ userId, runId, nodeId, gate, canAnswer, bus
     <p className="muted">Kodlayıcı devam etmeden önce bir karar bekliyor (Tur {gate.round}/{gate.maxRounds}).</p>
     {gate.questionSource === 'cannot_implement' && <p className="muted" data-testid="clarification-cannot-implement">Kodlayıcı görevi bu haliyle uygulayamadı; seçiminize göre devam edecek.</p>}
     {repair && <p className="muted" data-testid="clarification-repair-note">Kodlayıcı inceleme düzeltmesini yapamadı (düzeltme turu {gate.correctionRound ?? '?'}). Bulguları atlayıp teslime devam edebilir ya da nasıl düzeltileceğini açıklayabilirsiniz.</p>}
+    {unsupported && <p className="muted" data-testid="clarification-unsupported">Rapor yalnızca öneridir ve bu çalıştırmada uygulanmaz. İşlemi raporu inceleyerek kendiniz yapabilir, ardından çalıştırmayı iptal edebilirsiniz.</p>}
     <p className="wrap-anywhere" style={plain} data-testid="clarification-question">{gate.question}</p>
+    {unsupported && gate.report && <section aria-label="Kodlayıcının raporu" data-testid="clarification-report">
+      <h3>Kodlayıcının raporu</h3>
+      <p className="wrap-anywhere" style={plain}>{gate.report}</p>
+    </section>}
     {repair && gate.findings.length > 0 && <section aria-label="İnceleme bulguları" data-testid="clarification-findings">
       <h3>İnceleme bulguları</h3>
       <ul className="stack-compact">{gate.findings.map((finding, index) => <li key={index} className="wrap-anywhere" style={plain}>{finding}</li>)}</ul>
@@ -84,6 +90,7 @@ export function ClarificationHistory({ entries }: { entries: ClarificationRecord
       {[...entries].sort((a, b) => a.round - b.round).map(entry => <li key={`${entry.nodeId}-${entry.round}`}>
         <p className="muted">Tur {entry.round}{entry.answeredBy ? ` · ${entry.answeredBy}` : ''}{entry.answeredAt ? ` · ${displayDate(entry.answeredAt)}` : ''}</p>
         <p className="wrap-anywhere" style={plain}>{entry.question.question}</p>
+        {entry.question.report && <details><summary>Kodlayıcının raporu</summary><p className="wrap-anywhere" style={plain} data-testid="history-report">{entry.question.report}</p></details>}
         <p className="wrap-anywhere" style={plain}><strong>{entry.answer.label ?? entry.answer.optionId}</strong>
           {entry.answer.text && <>{entry.answer.label || entry.answer.optionId ? ' · ' : ''}{entry.answer.text}</>}</p>
       </li>)}

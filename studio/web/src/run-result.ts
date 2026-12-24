@@ -28,6 +28,8 @@ export function readClarification(output: unknown) {
   const findings = Array.isArray(record.findings) ? record.findings.filter((item): item is string => typeof item === 'string' && Boolean(item.trim())) : []
   return { question: question.question, options, allowFreeText: question.allowFreeText === true, round, maxRounds, gateToken: record.gateToken,
     questionSource: typeof record.questionSource === 'string' ? record.questionSource : undefined,
+    operation: typeof record.operation === 'string' ? record.operation : undefined,
+    report: typeof record.report === 'string' && record.report.trim() ? record.report : undefined,
     findings, correctionRound: typeof record.correctionRound === 'number' ? record.correctionRound : undefined }
 }
 
@@ -35,6 +37,7 @@ export function readClarification(output: unknown) {
 export function coderFailure(code: unknown) {
   switch (code) {
     case 'coder_cannot_implement': return 'Kodlayıcı bu görevi uygulayamadı'
+    case 'unsupported_operation': return "Görev Studio'nun yapamadığı bir işlem istiyor"
     case 'coder_format_invalid': return 'Kodlayıcının yanıtı kullanılabilir bir diff değildi. Maskelenmiş yanıt ekte.'
     case 'coder_patch_rejected': return 'Kodlayıcının diff’i depoya uygulanamadı. Maskelenmiş yanıt ekte.'
     case 'clarification_invalid': return 'Kodlayıcı geçersiz bir soru gönderdi.'

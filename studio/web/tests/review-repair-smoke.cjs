@@ -137,6 +137,39 @@ async function reviewRepairSmoke(browser, base) {
     await acceptance.last().getByText('Test çıktısı', { exact: true }).click()
     await acceptance.last().getByText('GET /__verification_missing returned HTTP 404', { exact: true }).waitFor()
 
+    // Non-blocking suggestions and the verification retry note are plain text, in an approved step and in the repair history.
+    const suggestions = ['<b>Önbellek</b> süresini ayarlanabilir yapın.', 'Hata günlüğüne\nistek kimliğini ekleyin.']
+    const retryError = 'Verification criterion must be nonempty text of at most 240 characters: check-1 has 251.'
+    const suggestionNote = 'İnceleyici bunları onayı engellemeyen iyileştirme önerileri olarak kaydetti; kodlayıcıya gönderilmez.'
+    run.status = 'succeeded'
+    run.steps.coder = { status: 'succeeded', output: { snapshot: repairedSnapshot, verificationRetry: { error: retryError, fixed: true } } }
+    run.steps.review = { status: 'succeeded', output: { verdict: 'approve', findings: [], suggestions, snapshot: repairedSnapshot } }
+    await page.reload()
+    const stepSuggestions = page.locator('#run-step-review').getByTestId('review-suggestions')
+    await stepSuggestions.waitFor()
+    assert.equal(await stepSuggestions.getByRole('heading', { name: 'Öneriler (engellemez)', exact: true }).count(), 1)
+    await stepSuggestions.getByText(suggestionNote, { exact: true }).waitFor()
+    const items = stepSuggestions.getByRole('listitem')
+    assert.deepEqual(await items.allTextContents(), suggestions)
+    assert.equal(await items.first().evaluate(node => getComputedStyle(node).whiteSpace), 'pre-wrap')
+    assert.equal(await stepSuggestions.locator('b').count(), 0)
+    const retryLine = page.locator('#run-step-coder').getByTestId('verification-retry')
+    assert.equal(await retryLine.textContent(), `Kodlayıcının test tanımı test öncesinde reddedildi ve aynı adımda bir kez düzeltildi (düzeltme turu sayılmaz): ${retryError}`)
+    run.steps.coder.output.verificationRetry.fixed = false
+    await page.reload()
+    assert.equal(await page.locator('#run-step-coder').getByTestId('verification-retry').textContent(),
+      `Kodlayıcının test tanımı reddedildi; tek düzeltme denemesi de kullanılamadı. Ayrıntı test adımında: ${retryError}`)
+    run.steps.review = { status: 'succeeded', repairState: 'approved', repairHistory: [
+      { ...fixed, round: 0, output: { snapshot: initialSnapshot } }, reviewStep(0, 'succeeded', { verdict: 'approve', findings: [], suggestions, snapshot: initialSnapshot }) ] }
+    await page.reload()
+    const historySuggestions = history.getByTestId('review-suggestions')
+    await historySuggestions.getByText(suggestionNote, { exact: true }).waitFor()
+    assert.deepEqual(await historySuggestions.getByRole('listitem').allTextContents(), suggestions)
+    run.steps.review.repairHistory[1].output.suggestions = []
+    await page.reload()
+    await history.getByText('İnceleyici son sürümü onayladı.').waitFor()
+    assert.equal(await page.getByTestId('review-suggestions').count(), 0)
+
     run.status = 'failed'
     const unresolved = { ...requestedChange, findings: ['İnceleme bulgusu devam ediyor.'], snapshot: repairedSnapshot }
     run.steps.review = { status: 'failed', output: unresolved, repairState: 'exhausted',

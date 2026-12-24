@@ -666,9 +666,14 @@ function Evidence({ output, delivery, source }: { output: unknown; delivery?: bo
   const record = outputRecord(output)
   const artifacts = Array.isArray(record?.artifacts) ? record.artifacts as Artifact[] : []
   const failure = coderFailure(record?.errorCode)
-  const reason = record?.errorCode === 'coder_cannot_implement' ? textValue(record?.reason) : ''
+  const unsupportedFailure = record?.errorCode === 'unsupported_operation'
+  const report = unsupportedFailure ? textValue(record?.report) : ''
+  const reason = record?.errorCode === 'coder_cannot_implement' || unsupportedFailure ? textValue(record?.reason) : ''
   const summary = failure ?? correctionFormatError(record?.errorCode, record?.summary) ?? textValue(record?.summary)
   const findings = Array.isArray(record?.findings) ? record.findings.filter((item): item is string => typeof item === 'string' && Boolean(item.trim())) : []
+  const suggestions = Array.isArray(record?.suggestions) ? record.suggestions.filter((item): item is string => typeof item === 'string' && Boolean(item.trim())) : []
+  const retry = outputRecord(record?.verificationRetry)
+  const retryError = retry && typeof retry.fixed === 'boolean' ? textValue(retry.error) : ''
   const snapshot = textValue(record?.snapshot)
   const reference = outputRecord(record?.referenceBranch)
   const referenceName = textValue(reference?.name)
@@ -689,6 +694,7 @@ function Evidence({ output, delivery, source }: { output: unknown; delivery?: bo
     {providerLink && providerLink !== pullRequest && <a href={providerLink} target="_blank" rel="noreferrer" className="text-button">Sağlayıcıda aç <ExternalLink size={15} aria-hidden="true" /></a>}
     {summary ? <p className="wrap-anywhere">{summary}</p> : null}
     {reason ? <p className="wrap-anywhere" style={{ whiteSpace: 'pre-wrap' }}>{reason}</p> : null}
+    {report ? <section aria-label="Kodlayıcının raporu" data-testid="coder-report"><h4>Kodlayıcının raporu</h4><p className="wrap-anywhere" style={{ whiteSpace: 'pre-wrap' }}>{report}</p></section> : null}
     {referenceName ? <p className="wrap-anywhere">Referans dal: <code>{referenceName}</code>{referenceRevision ? ` (${referenceRevision.slice(0, 7)})` : ''}. Kod bu daldan okundu; değişiklik çalıştırmanın hedef dalına teslim edilir.</p> : null}
     {branchScanFailed ? <p>Depodaki diğer dallar taranamadı.</p> : null}
     {snapshot ? <p className="wrap-anywhere">Git sürümü <code>{snapshot}</code></p> : null}
@@ -696,6 +702,14 @@ function Evidence({ output, delivery, source }: { output: unknown; delivery?: bo
     {findings.length > 0 ? <ul className="review-findings" aria-label="İnceleyici bulguları">
       {[...new Set(findings)].map(finding => <li key={finding}>{finding}</li>)}
     </ul> : null}
+    {suggestions.length > 0 ? <section aria-label="İnceleyici önerileri" data-testid="review-suggestions">
+      <h4>Öneriler (engellemez)</h4>
+      <p className="muted">İnceleyici bunları onayı engellemeyen iyileştirme önerileri olarak kaydetti; kodlayıcıya gönderilmez.</p>
+      <ul className="stack-compact">{[...new Set(suggestions)].map(item => <li key={item} className="wrap-anywhere" style={{ whiteSpace: 'pre-wrap' }}>{item}</li>)}</ul>
+    </section> : null}
+    {retry && typeof retry.fixed === 'boolean' ? <p className="wrap-anywhere" style={{ whiteSpace: 'pre-wrap' }} data-testid="verification-retry">{retry.fixed
+      ? `Kodlayıcının test tanımı test öncesinde reddedildi ve aynı adımda bir kez düzeltildi (düzeltme turu sayılmaz): ${retryError}`
+      : `Kodlayıcının test tanımı reddedildi; tek düzeltme denemesi de kullanılamadı. Ayrıntı test adımında: ${retryError}`}</p> : null}
     {Array.isArray(record?.checks) ? <><HttpChecks checks={record.checks} /><ExternalChecks checks={record.checks} /></> : null}
     {record?.errorCode === 'invalid_verification' ? <p>Proje testleri çalıştırılamadı. Kodlayıcının hazırladığı test tanımını ve dosyalarını kontrol edin.</p> : null}
     {Array.isArray(record?.verification) ? <ProjectVerification checks={record.verification} /> : null}
