@@ -6,7 +6,7 @@ import { Input } from '@/components/ui/input'
 import { usesGitHubIssueTask } from '@/lib/workflow-source'
 import type { Flow } from './api'
 import { displayDate } from './api'
-import { githubIssuePreview, githubIssueTemplateId, lifecycleDetail, lifecycleName, manualTaskPreview, manualTaskTemplateId, templates } from './catalog'
+import { githubIssuePreview, githubIssueTemplateId, jiraTaskDetail, jiraTaskName, jiraTaskTemplateId, lifecycleDetail, lifecycleName, manualTaskPreview, manualTaskTemplateId, templates } from './catalog'
 import type { weatherTemplate } from './catalog'
 import { GitHubIssueReadiness } from './GitHubIssueReadiness'
 import { publishedGitHubIssueIntake } from './github-issue-intake'
@@ -88,6 +88,11 @@ function TemplateLibrary({ hasFlows, weather, lifecycleAvailable, onTemplate }: 
         <span className="template-copy"><strong>{lifecycleName}</strong><small>{lifecycleDetail}</small></span>
         <ArrowDownRight size={17} aria-hidden="true" />
       </Button>}
+      <Button className="workflow-template" variant="ghost" type="button" onClick={() => onTemplate(jiraTaskTemplateId)}>
+        <span className="template-icon"><GitGraph size={20} aria-hidden="true" /></span>
+        <span className="template-copy"><strong>{jiraTaskName}</strong><small>{jiraTaskDetail}</small></span>
+        <ArrowDownRight size={17} aria-hidden="true" />
+      </Button>
     </div>
   </details>
 }

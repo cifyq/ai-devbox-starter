@@ -9,11 +9,11 @@ import { Input } from '@/components/ui/input'
 import { githubRepository } from '@/lib/github-source'
 import { gitDeliveryProvider, repositoryAlias, sameGitRepository, workflowCheckout, workflowRepository } from '@/lib/workflow-source'
 import type { WorkflowRepositoryChoice } from '@/lib/workflow-source'
-import type { AgentProfile, Bindings, Connection, Flow, Graph, NativeAgent, Project, Source, User } from './api'
+import type { AgentProfile, Bindings, Connection, Flow, Graph, JiraIssuePreview, NativeAgent, Project, Source, User } from './api'
 import { ApiError, message, projectPath, request } from './api'
 import { AgentProfiles } from './AgentProfiles'
 import { Auth } from './Auth'
-import { githubIssueName, githubIssueTemplate, githubIssueTemplateId, lifecycleDetail, lifecycleGraph, lifecycleName,
+import { githubIssueName, githubIssueTemplate, githubIssueTemplateId, isJiraTaskGraph, jiraDeliveries, jiraDeployAutomatic, jiraDeployAvailable, jiraDeployChoiceNote, jiraGraphResource, jiraDeployNote, jiraEffectiveDelivery, type JiraDelivery, jiraTaskDetail, jiraTaskGraph, jiraTaskName, jiraTaskNoActionsNote, jiraTaskNoResourceNote, jiraTaskResources, jiraWriteBackAvailable, jiraTaskStatusWarning, jiraTaskTemplateId, lifecycleDetail, lifecycleGraph, lifecycleName,
   manualTaskName, manualTaskTemplate, manualTaskTemplateId, providerNames, pullRequestConnection, pullRequestTarget,
   sampleDetail, sampleGraph, sampleName, sourceNames, templates, weatherTemplate } from './catalog'
 import type { ConnectionDefaultsValue } from './ConnectionDefaults'
@@ -33,6 +33,10 @@ import type { PublishedLaunchFlow } from './run-setup'
 import { AgentCatalog, Connections, InviteDialog, ProjectDialog, Triggers } from './Settings'
 import { FirstRunSetup, ProjectSetup } from './Setup'
 import { isManualTask, TaskComposer } from './TaskComposer'
+import type { TaskChange } from './TaskComposer'
+import { DraftPullRequestNote } from './Continuity'
+import { normalizeJiraKey } from './JiraIntake'
+import type { JiraIntakeState } from './JiraIntake'
 import { ThemeToggle } from './Theme'
 import { profileRevisionKey, readTestedAgents, rememberTestedAgents } from './profileState'
 import { Brand, CompactSelectValue, Empty, Feedback, Loading, Modal, PageTitle, useAction, useResource } from './ui'
@@ -323,6 +327,8 @@ type TaskJourney = {
   error?: string
 }
 
+const noJiraIntake = { intake: undefined, jiraKey: undefined, jiraPreview: undefined, allowActive: undefined }
+
 function emptyTask(project: Project): TaskJourney {
   return {
     settings: { template: manualTaskTemplateId, name: '', inheritedRepository: draftRepositoryIdentity(project.source), deliveryId: '', writeGrantId: '' },
@@ -347,6 +353,7 @@ function templateName(id: string) {
   if (id === githubIssueTemplateId) return githubIssueName
   if (id === 'weather') return weatherTemplate().name
   if (id === 'lifecycle') return lifecycleName
+  if (id === jiraTaskTemplateId) return jiraTaskName
   if (id === 'sample') return sampleName
   if (id === 'empty') return ''
   return templates[id]?.name ?? ''
@@ -464,7 +471,7 @@ function ProjectWorkspace({ project, user, route, navigate, onProject, onDirtyCh
 
   function recoverTaskDraft(flow: Flow) {
     setTask(current => ({ ...current, created: flow, refreshVersion: (current.refreshVersion ?? 0) + 1,
-      launchTarget: undefined, launch: { ...current.launch, bindings: {} },
+      launchTarget: undefined, launch: { ...current.launch, ...noJiraIntake, bindings: {} },
       error: 'Görev akışı değişti. Devam etmeden önce güncel ayarları kontrol edin.' }))
     flows.reload()
   }
@@ -475,7 +482,13 @@ function ProjectWorkspace({ project, user, route, navigate, onProject, onDirtyCh
     if (project.role !== 'owner') return
     if (taskPending.current || !inWorkflowLibrary || route.form || origin !== routeLink(getRoute()) ||
       (form?.kind === 'run' && form.fromTask && form.pending)) return
-    if (!launch.title || !launch.description) {
+    if (launch.intake === 'jira') {
+      const preview = launch.jiraPreview
+      if (!preview || preview.key !== normalizeJiraKey(launch.jiraKey ?? '') || (preview.activeRuns.length > 0 && !launch.allowActive)) {
+        setTask(current => ({ ...current, error: 'Önce Jira görevini getirin.' }))
+        return
+      }
+    } else if (!launch.title || !launch.description) {
       setTask(current => ({ ...current, error: 'Görev başlığını ve kabul ölçütlerini yazın.' }))
       return
     }
@@ -570,6 +583,18 @@ function ProjectWorkspace({ project, user, route, navigate, onProject, onDirtyCh
       if (journey.kind === 'run' && journey.fromTask) setTask(emptyTask(project))
       if (isActiveForm(journey) && !navigate(destination, true)) navigate({ ...journey.origin, form: undefined }, true)
     } catch (failure) {
+      // A Jira key start explains its own 409 (active run, moved issue, reconnect). Those messages are shown as sent.
+      const jiraPull = journey.kind === 'run' && journey.draft.intake === 'jira'
+      if (jiraPull && failure instanceof ApiError && failure.status === 409) {
+        // Show the server text as sent and reload the published snapshot so the next start uses the current version.
+        if (journey.kind === 'run' && journey.fromTask) {
+          setTask(current => ({ ...current, refreshVersion: (current.refreshVersion ?? 0) + 1 }))
+          flows.reload()
+        }
+        updateForm(journey, current => current.kind === 'run'
+          ? { ...current, pending: false, refreshVersion: current.refreshVersion + 1, error: message(failure) } : current)
+        return
+      }
       if (journey.kind === 'run' && journey.fromTask && failure instanceof ApiError && failure.status === 409) {
         setTask(current => ({ ...current, launch: { ...current.launch, bindings: {} },
           refreshVersion: (current.refreshVersion ?? 0) + 1,
@@ -632,9 +657,9 @@ function ProjectWorkspace({ project, user, route, navigate, onProject, onDirtyCh
           task={{ ...task, created: taskFlow }} taskPreviewPaused={activeForm?.kind === 'run' && activeForm.fromTask}
           savedFlows={flowList.filter(flow => flow.publishedVersion && (isManualTask(flow.graph) || flow.draftDiffersFromPublished))}
           onTaskChange={change => editTask(current => ({ ...current, launch: { ...current.launch, ...change }, error: undefined }))}
-          onResetTask={() => editTask(() => emptyTask(project))}
+          onResetTask={() => editTask(() => emptyTask(project))} onOpenRun={id => go('runs', id)}
           onSelectTaskFlow={selectedId => editTask(current => ({ ...current, selectedId, error: undefined, launchTarget: undefined,
-            launch: { ...current.launch, bindings: {} } }))}
+            launch: { ...current.launch, ...noJiraIntake, bindings: {} } }))}
           onDraftChange={changes => editTask(current => ({ ...current, settings: { ...reconcileFlowDraft(current.settings, project.source), ...changes } }))}
           busy={Boolean(task.pending || (form?.kind === 'run' && form.fromTask && form.pending))}
           submitError={task.error} repositoryChanged={false}
@@ -759,7 +784,7 @@ const nativeAgents: NativeAgent[] = ['codex', 'claude', 'copilot']
 function FlowDialog({ project, draft, repositoryChanged, busy, submitError, onDraftChange: edit, coders, readyCoder,
   connections: loadedConnections, connectionsError, profilesPending, onReloadConnections, actions, resources, lifecycleAvailable,
   onClose, onSourceSettings, onConnections, onResources, onRepositoryGrant, onSubmit, task, savedFlows = [],
-  onTaskChange, onSelectTaskFlow, onPrepare, onResetTask, taskPreviewPaused }: {
+  onTaskChange, onSelectTaskFlow, onPrepare, onResetTask, onOpenRun, taskPreviewPaused }: {
   project: Project; draft: FlowDraft; repositoryChanged: boolean; busy: boolean; submitError?: string
   onDraftChange: (changes: Partial<FlowDraft>) => void; profilesPending: boolean
   coders: AgentProfile[]; readyCoder?: AgentProfile; connections?: Connection[]; connectionsError?: string; onReloadConnections: () => void
@@ -768,7 +793,8 @@ function FlowDialog({ project, draft, repositoryChanged, busy, submitError, onDr
   onSubmit: (create: () => Promise<Flow>) => void
   onRepositoryGrant: (grant: IntegrationResource) => void
   task?: TaskJourney; savedFlows?: Flow[]; taskPreviewPaused?: boolean
-  onTaskChange?: (change: { title?: string; description?: string }) => void
+  onTaskChange?: (change: TaskChange) => void
+  onOpenRun?: (id: string) => void
   onSelectTaskFlow?: (id: string) => void
   onPrepare?: (selected?: Flow) => void
   onResetTask?: () => void
@@ -780,6 +806,9 @@ function FlowDialog({ project, draft, repositoryChanged, busy, submitError, onDr
     projectPath(project.id, `/flows/${encodeURIComponent(publishedFlow.id)}/published`) : null,
   `${publishedFlow?.publishedVersion}/${task?.refreshVersion ?? 0}`)
   const snapshot = published.value && isManualTask(published.value.graph) ? published.value : undefined
+  const pullResource = snapshot && isJiraTaskGraph(snapshot.graph) ? jiraGraphResource(snapshot.graph, resources) : undefined
+  const [jiraFetch, setJiraFetch] = useState<{ pending: boolean; error?: string }>({ pending: false })
+  const jiraFetchId = useRef(0)
   const invalidDraft = Boolean(task?.created && !publishedFlow && !isManualTask(task.created.graph))
   const savedError = task?.selectedId && !selected ? 'Seçilen akış artık kullanılamıyor.'
     : published.error || (published.value && !snapshot ? 'Bu sürüm panel görevini desteklemiyor.' : undefined)
@@ -793,7 +822,8 @@ function FlowDialog({ project, draft, repositoryChanged, busy, submitError, onDr
   const preferredAgent = nativeAgents.find(agent =>
     sharedNative.some(connection => connection.provider === agent && connection.id === shared?.[agent]))
   const codexCandidates = sharedNative.filter(connection => connection.provider === 'codex')
-  const issueTask = template === githubIssueTemplateId
+  const jiraTask = template === jiraTaskTemplateId
+  const issueTask = template === githubIssueTemplateId || jiraTask
   const manualTask = template === manualTaskTemplateId
   const usesCoder = issueTask || manualTask || template === 'sample'
   const modelConnectionsError = connectionsError || defaults.error
@@ -843,10 +873,20 @@ function FlowDialog({ project, draft, repositoryChanged, busy, submitError, onDr
   const provider = manualTask && !manualPr ? undefined : candidateProvider
   const lifecycle = lifecycleAvailable || template === 'lifecycle'
     ? { name: lifecycleName, detail: lifecycleDetail, graph: lifecycleGraph(actions, resources, branch) } : undefined
+  const jiraResources = jiraTaskResources(resources)
+  const jiraDeployOk = jiraDeployAvailable(actions, resources)
+  const jiraDelivery = jiraEffectiveDelivery(draft.jiraDelivery, actions, resources)
+  const jiraResource = jiraResources.find(resource => resource.id === draft.jiraResourceId) ?? (jiraResources.length === 1 ? jiraResources[0] : undefined)
+  const jiraWriteBack = jiraResources.length > 0 && jiraWriteBackAvailable(actions)
+  const jiraWarning = jiraTask && jiraWriteBack ? jiraTaskStatusWarning(jiraResource, jiraDelivery) : undefined
+  const jira = { name: jiraTaskName, detail: jiraTaskDetail,
+      graph: jiraTaskGraph({ actions, resources, resourceId: jiraResource?.id, delivery: jiraDelivery, agent: issueAgent, profile: coder, base: branch }) }
+  const jiraNote = jiraTask && !jiraWriteBack ? (jiraResources.length ? jiraTaskNoActionsNote : jiraTaskNoResourceNote) : undefined
+  const jiraNeedsResource = jiraWriteBack && jiraResources.length > 1 && !jiraResource
   const choices: Record<string, { name: string; detail: string; graph: Graph }> = {
     [manualTaskTemplateId]: manualTaskTemplate(manualAgent, coder, manualPr, branch),
     [githubIssueTemplateId]: githubIssueTemplate(issueAgent, branch, coder),
-    weather, ...templates, ...(lifecycle ? { lifecycle } : {}),
+    weather, ...templates, ...(lifecycle ? { lifecycle } : {}), [jiraTaskTemplateId]: jira,
   }
   const modelReady = (!manualTask && !issueTask) || modelConnectionsReady
   const issueNeedsAgent = issueTask && modelConnectionsReady && !coder && !issueModel
@@ -870,6 +910,7 @@ function FlowDialog({ project, draft, repositoryChanged, busy, submitError, onDr
     if (!modelReady) return
     onSubmit(async () => {
       if (issueTask && !github) throw new Error('Bu şablon için bir GitHub deposu seçin.')
+      if (jiraTask && jiraNeedsResource) throw new Error('Bu şablon için bir Jira görev kaynağı seçin.')
       if (usesCoder && coderId && !coder) throw new Error('Seçilen kodlayıcı profili artık kullanılamıyor. Başka bir profil seçin.')
       if (template === 'sample' && !coder) throw new Error('Örnek için bir Kodlayıcı profili seçin.')
       if (provider === 'github' && deliveryId && !selectedDelivery) throw new Error('Seçilen GitHub bağlantısı artık kullanılamıyor. Başka bir bağlantı seçin.')
@@ -968,7 +1009,7 @@ function FlowDialog({ project, draft, repositoryChanged, busy, submitError, onDr
           : <p className="muted text-sm">Tetikleyiciyi etkinleştirmeden önce <button type="button" className="text-button" onClick={onConnections}>Bağlantılar</button> bölümünde {codexCandidates.length > 1
           ? 'proje Codex bağlantılarından birini varsayılan olarak seçin.'
           : 'bir proje Codex bağlantısı ekleyin.'}</p>))}
-      {issueTask && <p className="muted text-sm">GitHub Issue ile otomatik çalıştırma, kodlama ve inceleme için proje kapsamlı ajan bağlantısı kullanır.</p>}
+      {issueTask && <p className="muted text-sm">{jiraTask ? 'Jira görevi' : 'GitHub Issue'} ile otomatik çalıştırma, kodlama ve inceleme için proje kapsamlı ajan bağlantısı kullanır.</p>}
       {issueNeedsRepositoryGrants &&
         <p className="muted text-sm">Webhook için <button type="button" className="text-button" onClick={onResources}>Proje kaynakları</button> bölümünde özel depo okuma ve çekme isteği yazma izinlerini ayrı ayrı kaydedebilirsiniz.</p>}
       {manualTask && modelConnectionsReady && !coder && (manualModel
@@ -984,6 +1025,22 @@ function FlowDialog({ project, draft, repositoryChanged, busy, submitError, onDr
     </>}
     {(template === 'weather' || template === 'lifecycle') && inheritedModels.length > 0 &&
       <p className="muted text-sm">Varsayılan ajan bağlantıları <strong>{inheritedModels.join(', ')}</strong></p>}
+    {jiraTask && <>
+      {jiraWriteBack && <label>Jira görev kaynağı<select value={jiraResource?.id ?? ''} disabled={busy} required
+        onChange={event => edit({ jiraResourceId: event.target.value })}>
+        {!jiraResource && <option value="">Kaynak seçin</option>}
+        {jiraResources.map(resource => <option key={resource.id} value={resource.id}>{resource.name}</option>)}
+      </select></label>}
+      <label>Teslimat<select value={jiraDelivery} disabled={busy}
+        onChange={event => edit({ jiraDelivery: Object.hasOwn(jiraDeliveries, event.target.value) ? event.target.value as JiraDelivery : 'draft-pr' })}>
+        {Object.entries(jiraDeliveries).map(([id, item]) => <option key={id} value={id} disabled={id === 'deploy' && !jiraDeployOk}>{item.option}</option>)}
+      </select></label>
+      {!jiraDeployOk && <p className="muted text-sm">{jiraDeployNote}</p>}
+      {jiraDelivery === 'deploy' && !jiraDeployAutomatic(actions, resources) && <p className="muted text-sm" role="status">{jiraDeployChoiceNote}</p>}
+      {jiraNote && <p className="muted text-sm" role="status">{jiraNote}</p>}
+      {jiraWarning && <p className="muted text-sm" role="alert">{jiraWarning}</p>}
+      <p className="muted text-sm">Panel görevlerinde Jira adımları atlanır. Jira’dan başlatmak için akışı yayımladıktan sonra Tetikleyiciler bölümünde sağlayıcısı Jira, olayı <code>jira:issue_created</code> olan ve bu görev kaynağına bağlı bir tetikleyici ekleyin.</p>
+    </>}
     {template === 'lifecycle' && <p className="muted text-sm">Yayımlamadan önce görev kimliği eşlemesini ve işlem hattı kaynaklarını kontrol edin.</p>}
   </>
 
@@ -1021,9 +1078,33 @@ function FlowDialog({ project, draft, repositoryChanged, busy, submitError, onDr
       : needsPublish ? 'Taslak kaydedildi. Akışı yayımladıktan sonra çalıştırmayı onaylayın.'
         : modelConnectionsError ? 'Bağlantıları ayarlardan yeniden yükleyin.'
           : modelConnectionsReady ? 'Bir akış taslağı hazırlanır. Çalıştırmayı daha sonra onaylarsınız.' : 'Ajan bağlantıları kontrol ediliyor.'
-    return <TaskComposer title={task.launch.title} description={task.launch.description} onTaskChange={onTaskChange}
-      onSubmit={submit} busy={busy} disabled={Boolean(ownerOnly || savedError || unavailable || (!task.created && !publishedFlow && !modelReady))}
-      action={action} detail={detail} error={savedError || submitError || (!task.created && !publishedFlow ? modelConnectionsError : undefined)}
+    const launch = task.launch
+    const jiraIntake = launch.intake === 'jira' && pullResource ? 'jira' : 'panel'
+    const jiraBlocked = jiraIntake === 'jira' && (!launch.jiraPreview || (launch.jiraPreview.activeRuns.length > 0 && !launch.allowActive))
+    const jiraState: JiraIntakeState | undefined = pullResource && publishedFlow ? {
+      projectKey: typeof pullResource.config.projectKey === 'string' ? pullResource.config.projectKey : '',
+      intake: jiraIntake, keyValue: launch.jiraKey ?? '', preview: launch.jiraPreview, allowActive: launch.allowActive === true,
+      pending: jiraFetch.pending, error: jiraFetch.error, disabled: busy, onOpenRun,
+      onIntake: intake => { jiraFetchId.current += 1; setJiraFetch({ pending: false }); onTaskChange({ intake, jiraPreview: undefined, allowActive: false }) },
+      onKey: key => { jiraFetchId.current += 1; setJiraFetch({ pending: false }); onTaskChange({ jiraKey: key, jiraPreview: undefined, allowActive: false }) },
+      onAllowActive: allowActive => onTaskChange({ allowActive }),
+      onFetch: () => {
+        const key = normalizeJiraKey(launch.jiraKey ?? '')
+        const attempt = ++jiraFetchId.current
+        setJiraFetch({ pending: true })
+        request<JiraIssuePreview>(projectPath(project.id, `/flows/${encodeURIComponent(publishedFlow.id)}/jira-issues/${encodeURIComponent(key)}`))
+          .then(preview => {
+            if (attempt !== jiraFetchId.current) return
+            setJiraFetch({ pending: false })
+            onTaskChange({ jiraPreview: preview, allowActive: false })
+          })
+          .catch(failure => { if (attempt === jiraFetchId.current) setJiraFetch({ pending: false, error: message(failure) }) })
+      },
+    } : undefined
+    return <TaskComposer jira={jiraState} notice={publishedFlow ? <DraftPullRequestNote project={project} flowId={publishedFlow.id} /> : undefined}
+      title={task.launch.title} description={task.launch.description} onTaskChange={onTaskChange}
+      onSubmit={submit} busy={busy} disabled={Boolean(ownerOnly || savedError || unavailable || jiraBlocked || (!task.created && !publishedFlow && !modelReady))}
+      action={jiraIntake === 'jira' ? 'Jira görevini çalıştır' : action} detail={detail} error={savedError || submitError || (!task.created && !publishedFlow ? modelConnectionsError : undefined)}
       repository={unavailable ? '—' : actual?.repository ?? workflowSourceLabel(source)}
       branch={branchSummary}
       agent={unavailable ? '—' : [agentName, model, agentStatus].filter(Boolean).join(' · ')}
@@ -1045,7 +1126,7 @@ function FlowDialog({ project, draft, repositoryChanged, busy, submitError, onDr
       <div className="flow-creation-footer">
         <Feedback error={submitError} />
         <Button type="submit" className="justify-self-start"
-          disabled={busy || !modelReady || (issueTask && !github) || (template === 'lifecycle' && !lifecycleAvailable)}>
+          disabled={busy || !modelReady || (issueTask && !github) || (template === 'lifecycle' && !lifecycleAvailable) || (jiraTask && jiraNeedsResource)}>
           <Plus aria-hidden="true" /> {busy ? 'Taslak oluşturuluyor…' : 'Taslak oluştur'}
         </Button>
       </div>

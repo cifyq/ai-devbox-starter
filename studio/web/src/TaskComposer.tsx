@@ -3,10 +3,18 @@ import type { FormEventHandler, ReactNode } from 'react'
 import { ArrowRight, Bot, GitBranch, PackageCheck } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import type { Flow, Graph } from './api'
+import type { StartRunDraft } from './Runs'
 import { Input } from '@/components/ui/input'
+import { isJiraTaskGraph } from './catalog'
+import { JiraKeyFields, JiraSourceToggle } from './JiraIntake'
+import type { JiraIntakeState } from './JiraIntake'
 import { Feedback } from './ui'
 
 export function isManualTask(graph: Graph) {
+  return isStrictManualTask(graph) || isJiraTaskGraph(graph)
+}
+
+function isStrictManualTask(graph: Graph) {
   const types = ['trigger', 'coder', 'test', 'reviewer', 'deliver']
   const steps = types.map(type => graph.nodes.find(node => node.type === type))
   const [trigger, , , , delivery] = steps
@@ -17,24 +25,30 @@ export function isManualTask(graph: Graph) {
       edge.source === steps[index - 1]?.id && edge.target === step.id && !edge.when)))
 }
 
+export type TaskChange = Partial<Pick<StartRunDraft, 'title' | 'description' | 'intake' | 'jiraKey' | 'jiraPreview' | 'allowActive'>>
+
 export function TaskComposer({ title, description, onTaskChange, onSubmit, busy, disabled, action, detail, error,
-  repository, branch, agent, delivery, children, savedFlows, selectedId, onSelectFlow, draftName, onConnections, onReset, onRetry }: {
-  title: string; description: string; onTaskChange: (change: { title?: string; description?: string }) => void
+  repository, branch, agent, delivery, children, savedFlows, selectedId, onSelectFlow, draftName, onConnections, onReset, onRetry, jira, notice }: {
+  title: string; description: string; onTaskChange: (change: TaskChange) => void
   onSubmit: FormEventHandler<HTMLFormElement>; busy: boolean; disabled: boolean; action: string; detail: string; error?: string
   repository: string; branch?: string; agent: string; delivery: string; children?: ReactNode
   savedFlows: Flow[]; selectedId: string; onSelectFlow: (id: string) => void; draftName?: string
   onConnections?: () => void; onReset?: () => void; onRetry?: () => void
+  jira?: JiraIntakeState; notice?: ReactNode
 }) {
   const [settingsOpen, setSettingsOpen] = useState(false)
   return <section className="task-composer" aria-labelledby="task-composer-title">
     <h2 id="task-composer-title">Ne yapılmasını istiyorsunuz?</h2>
     <form className="task-composer-form" aria-busy={busy} onSubmit={onSubmit}>
       <div className="task-composer-inputs">
+        {jira && <JiraSourceToggle state={jira} />}
+        {jira?.intake === 'jira' ? <JiraKeyFields state={jira} /> : <>
         <label>Görev başlığı<Input required maxLength={120} placeholder="Sepet toplamını düzelt"
           disabled={busy} value={title} onChange={event => onTaskChange({ title: event.target.value })} /></label>
         <label>Görev açıklaması ve kabul ölçütleri<textarea required rows={3}
           placeholder="Beklenen davranışı ve tamamlandığını nasıl doğrulayacağımızı yazın."
           disabled={busy} value={description} onChange={event => onTaskChange({ description: event.target.value })} /></label>
+        </>}
       </div>
       <div className="task-composer-options">
         <dl className="task-composer-summary" aria-label="Görev ayarları özeti">
@@ -64,6 +78,7 @@ export function TaskComposer({ title, description, onTaskChange, onSubmit, busy,
           </details>}
       </div>
       <div className="task-composer-footer">
+        {notice}
         <Feedback error={error} onRetry={onRetry} />
         <p aria-live="polite" className="muted">{detail}</p>
         <Button type="submit" size="lg" disabled={busy || disabled}>{action}<ArrowRight aria-hidden="true" /></Button>

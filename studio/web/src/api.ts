@@ -66,11 +66,21 @@ export interface CorrectionRecovery {
 export interface RecoveryCapabilities { canRestart: boolean; retryableNodeIds: string[]; correction?: CorrectionRecovery; correctionAvailable?: boolean }
 export interface RunSummary {
   id: string; flowId: string; version: number; status: RunStatus; createdAt: string; updatedAt: string; pendingNodeId?: string; parentRunId?: string
-  requestedBy?: string; taskTitle?: string; trigger?: { provider: string; eventId?: string; taskIdentity?: TaskIdentity; githubIssue?: { repository: string; issueNumber: number } }
+  requestedBy?: string; taskTitle?: string; trigger?: { provider: string; eventId?: string; intake?: string; taskIdentity?: TaskIdentity; githubIssue?: { repository: string; issueNumber: number } }
   outcome?: {
     reason?: 'approval' | 'repositoryGrant' | 'connection' | 'provider' | 'failed' | 'interrupted' | 'correction'
     stepLabel?: string; pullRequestUrl?: string; pullRequestState?: 'merged' | 'pending' | 'blocked' | 'draft' | 'open'; hasDiff: boolean
   }
+}
+/** Preview of a Jira issue the panel can start a run from: GET /flows/{flow}/jira-issues/{key}. */
+export interface JiraIssuePreview {
+  key: string; title: string; issueType?: string; status?: string; url: string; resourceId: string; projectKey: string
+  activeRuns: { id: string; status: string; createdAt: string }[]
+}
+/** Body of POST /runs/jira. `requestId` makes a repeated submit return the run it already started. */
+export interface JiraPullRequest {
+  flowId: string; key: string; requestId: string; expectedVersion: number; connectionIds: Bindings
+  gitHubSourceConnectionId: string | null; allowActive: boolean
 }
 export interface Run extends RunSummary { input?: unknown; steps?: Record<string, Step>; connectionIds?: Bindings; error?: string; graph?: Graph; source?: Source; operations?: Operation[]; capabilities?: RecoveryCapabilities; approvals?: Record<string, { approved: boolean; input?: unknown; actor?: string; actedAt?: string; gateToken?: string; snapshot?: string; stagingCorrectionCycle?: number }> }
 export type TriggerFilter = Partial<Record<'event' | 'repository' | 'type' | 'state' | 'label', string>>
@@ -118,4 +128,14 @@ export function readObject(value: string): Record<string, unknown> {
   catch { throw new Error('Geçerli bir JSON nesnesi girin.') }
   if (typeof result !== 'object' || result === null || Array.isArray(result)) throw new Error('Bir JSON nesnesi girin.')
   return result as Record<string, unknown>
+}
+
+/** A random v4 UUID. `crypto.randomUUID` exists only in secure contexts, so plain HTTP on a LAN address needs the fallback. */
+export function newRequestId() {
+  if (typeof crypto.randomUUID === 'function') return crypto.randomUUID()
+  const bytes = crypto.getRandomValues(new Uint8Array(16))
+  bytes[6] = (bytes[6] & 0x0f) | 0x40
+  bytes[8] = (bytes[8] & 0x3f) | 0x80
+  const hex = Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('')
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
 }

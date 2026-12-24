@@ -1,9 +1,11 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Activity, ArrowDownToLine, ArrowLeft, ArrowRight, Check, CircleDot, ExternalLink, History, Play, RotateCcw, Search, Square, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { usesGitHubIssueTask, workflowRepository } from '@/lib/workflow-source'
-import type { Artifact, Bindings, Connection, CorrectionRecovery, Flow, GraphNode, Operation, Project, RepairEntry, Run, RunStatus, RunSummary, Source, Step, User } from './api'
-import { ApiError, defaultCorrectionRoundLimit, displayDate, message, projectPath, readObject, request } from './api'
+import type { Artifact, Bindings, JiraIssuePreview, JiraPullRequest, Connection, CorrectionRecovery, Flow, GraphNode, Operation, Project, RepairEntry, Run, RunStatus, RunSummary, Source, Step, User } from './api'
+import { DraftPullRequestNote } from './Continuity'
+import { ActiveRunWarning, JiraPreviewCard } from './JiraIntake'
+import { ApiError, defaultCorrectionRoundLimit, newRequestId, displayDate, message, projectPath, readObject, request } from './api'
 import { nodeCatalog, providerNames } from './catalog'
 import { BindingFields, textValue } from './NodeSettings'
 import { ConnectionDialog } from './Settings'
@@ -11,16 +13,11 @@ import { RunConfiguration } from './RunConfiguration'
 import { identifyGitFailure, RunFailure, safeRunEvidence } from './RunFailure'
 import { describeRun, missingGrantMessage } from './run-setup'
 import type { PublishedLaunchFlow } from './run-setup'
-import { activeRunStatuses as active, awaitingCorrection as isAwaitingCorrection, correctionFormatError, deliveryPullRequest, directPullRequest, outputRecord, pullRequestStates, runDelivery, runRepair, reviewCorrectionLimitReached, unsuccessfulManualCorrection } from './run-result'
+import { activeRunStatuses as active, runStatusLabels, awaitingCorrection as isAwaitingCorrection, correctionFormatError, deliveryPullRequest, directPullRequest, outputRecord, pullRequestStates, runDelivery, runRepair, reviewCorrectionLimitReached, unsuccessfulManualCorrection } from './run-result'
 import { Empty, Feedback, Loading, Modal, PageTitle, useAction, useResource } from './ui'
 import './run-history.css'
 
-const statuses: Record<string, string> = {
-  queued: 'Sırada', running: 'Çalışıyor', waiting_approval: 'Onay bekliyor', waiting_connection: 'Bağlantı bekliyor',
-  waiting_external: 'Sağlayıcı bekleniyor',
-  succeeded: 'Tamamlandı', failed: 'Başarısız', canceled: 'İptal edildi', interrupted: 'Kesintiye uğradı',
-  pending: 'Bekliyor', skipped: 'Atlandı', rejected: 'Reddedildi', repairing: 'Düzeltiliyor', awaiting_confirmation: 'Düzeltme bekliyor',
-}
+const statuses = runStatusLabels
 const runStatuses = ['queued', 'running', 'waiting_approval', 'awaiting_confirmation', 'waiting_connection', 'waiting_external', 'succeeded', 'failed', 'canceled', 'interrupted'] as const
 const operationStates: Record<string, string> = {
   ready: 'Hazır', dispatching: 'Gönderiliyor', pending: 'Sağlayıcı bekleniyor', succeeded: 'Tamamlandı',
@@ -37,7 +34,11 @@ function Status({ status }: { status: string }) {
   return <span className={`status-badge status-${status}`}><CircleDot size={13} aria-hidden="true" />{statuses[status] ?? status}</span>
 }
 
-export type StartRunDraft = { title: string; description: string; input: string; bindings: Bindings }
+export type StartRunDraft = {
+  title: string; description: string; input: string; bindings: Bindings
+  /** `jira` starts the run from a Jira issue key through POST /runs/jira instead of the typed title and description. */
+  intake?: 'panel' | 'jira'; jiraKey?: string; jiraPreview?: JiraIssuePreview; allowActive?: boolean
+}
 export const staleLaunchMessage = 'Yayımlanan akış değişti. Akış düzenleyicisine dönüp çalıştıracağınız sürümü tekrar seçin.'
 
 type StartRunProps = {
@@ -66,30 +67,43 @@ function StartRunForm({ project, flow, startDraft: form, onDraftChange, connecti
     snapshot?: PublishedLaunchFlow; launchVersion?: number; versionChanged: boolean; loading: boolean; loadError?: string
   }) {
   const { bindings } = form
+  // Created on the first Jira submit and kept for this dialog opening, so a repeated submit reuses the run the first request started.
+  const requestId = useRef<string | undefined>(undefined)
+  const jira = form.intake === 'jira' && form.jiraPreview ? form.jiraPreview : undefined
   const edit = (values: Partial<StartRunDraft>) => onDraftChange(current => ({ ...current, ...values }))
   const setup = snapshot && describeRun(snapshot, project, bindings, connections)
   const disabled = busy || versionChanged
 
   return <Modal title="Görevi çalıştır" onClose={onClose} canClose={!busy}>
     <p className="muted">{flow.name}{launchVersion ? ` · Yayımlanan v${launchVersion} sürümü` : ''}</p>
-    <Feedback error={loadError} />
+    <Feedback error={jira && submitError ? undefined : loadError} />
     {loading && <Loading />}
     <form aria-busy={busy} onSubmit={event => {
       event.preventDefault()
       if (!snapshot || !setup || setup.blocked || busy) return
       onSubmit(async () => {
+        if (jira) return request<Run>(projectPath(project.id, '/runs/jira'), 'POST', {
+          flowId: flow.id, key: jira.key, requestId: (requestId.current ??= newRequestId()), expectedVersion: snapshot.version, connectionIds: bindings,
+          gitHubSourceConnectionId: null, allowActive: form.allowActive === true,
+        } satisfies JiraPullRequest)
         const input = { ...readObject(form.input), title: form.title.trim(), description: form.description.trim() }
         return request<Run>(projectPath(project.id, '/runs'), 'POST', { flowId: flow.id, input, connectionIds: bindings, expectedVersion: snapshot.version })
       })
     }}>
+      <DraftPullRequestNote project={project} flowId={flow.id} />
+      {jira ? <>
+        <JiraPreviewCard preview={jira} />
+        <ActiveRunWarning preview={jira} allow={form.allowActive === true} />
+      </> : <>
       <label>Görev başlığı<input required maxLength={200} disabled={disabled} value={form.title} onChange={event => edit({ title: event.target.value })} /></label>
       <label>Görev açıklaması<textarea rows={3} disabled={disabled} placeholder="Beklenen davranışı ve doğrulanacak durumları yazın." value={form.description} onChange={event => edit({ description: event.target.value })} /></label>
       <details>
         <summary>Ek görev girdisi (JSON)</summary>
         <textarea aria-label="Ek görev girdisi (JSON)" className="code-input" rows={3} placeholder={'{"send": true}'}
           disabled={disabled} value={form.input} onChange={event => edit({ input: event.target.value })} />
-      </details>
-      <Feedback error={versionChanged ? undefined : submitError || (setup?.choices.length ? connectionsError : undefined)} />
+      </details></>}
+      <Feedback error={versionChanged && !jira ? undefined : submitError || (setup?.choices.length ? connectionsError : undefined)} />
+      {jira && submitError && <p className="muted text-sm">Durum değişmiş olabilir. Pencereyi kapatıp görevi Jira’dan yeniden getirin.</p>}
       {setup && snapshot ? <RunConfiguration key={snapshot.version} setup={setup} project={project} busy={busy}
         onConnections={onConnections} onSettings={onSettings} onResources={onResources} onWorkflow={onWorkflow}
         onChange={(alias, id) => onDraftChange(current => {
@@ -154,7 +168,8 @@ export function RunList({ project, flows, onRun, onFlows }: { project: Project; 
         <ul aria-label="Çalıştırma geçmişi">{rows.map(run => {
           const id = run.id.slice(0, 8)
           const name = flowNames.get(run.flowId)
-          const suffix = run.trigger?.githubIssue?.issueNumber ? ` · GitHub #${run.trigger.githubIssue.issueNumber}` : ''
+          const suffix = run.trigger?.githubIssue?.issueNumber ? ` · GitHub #${run.trigger.githubIssue.issueNumber}`
+            : run.trigger?.intake === 'pull' && run.trigger.taskIdentity ? ` · Jira’dan panelde alındı · ${run.trigger.taskIdentity.taskId}` : ''
           const pullRequest = directPullRequest(run.outcome?.pullRequestUrl)
           const pullRequestNumber = pullRequest?.split('/').at(-1)
           const result = runOutcome(run, pullRequest)
@@ -257,7 +272,7 @@ export function RunDetail({ project, user, runId, flows, connections, onConnecti
 
   async function restart() {
     const key = `studio-restart:${user.id}:${runId}`
-    const requestId = sessionStorage.getItem(key) || crypto.randomUUID()
+    const requestId = sessionStorage.getItem(key) || newRequestId()
     sessionStorage.setItem(key, requestId)
     await update('restart', { requestId })
     sessionStorage.removeItem(key)
@@ -265,7 +280,7 @@ export function RunDetail({ project, user, runId, flows, connections, onConnecti
 
   async function retryStep(nodeId: string) {
     const key = `studio-retry:${user.id}:${runId}:${nodeId}`
-    const requestId = sessionStorage.getItem(key) || crypto.randomUUID()
+    const requestId = sessionStorage.getItem(key) || newRequestId()
     sessionStorage.setItem(key, requestId)
     await update('retry', { nodeId, requestId })
     sessionStorage.removeItem(key)
@@ -274,7 +289,7 @@ export function RunDetail({ project, user, runId, flows, connections, onConnecti
   async function recoverCorrection(recovery: CorrectionRecovery, mode: CorrectionAction, connectionId?: string) {
     const { ownerId: nodeId, historyLength } = recovery
     const key = `studio-correction:${JSON.stringify([user.id, runId, nodeId, historyLength, mode, connectionId])}`
-    const requestId = sessionStorage.getItem(key) || crypto.randomUUID()
+    const requestId = sessionStorage.getItem(key) || newRequestId()
     sessionStorage.setItem(key, requestId)
     try {
       await update('retry', { nodeId, requestId, mode, historyLength, connectionId })
@@ -454,6 +469,7 @@ export function RunDetail({ project, user, runId, flows, connections, onConnecti
       </section><aside className="run-context panel"><h2>Çalıştırma bilgileri</h2><dl className="metadata">
         <div><dt>Kimlik</dt><dd className="wrap-anywhere">{run.id}</dd></div><div><dt>Son güncelleme</dt><dd>{displayDate(run.updatedAt)}</dd></div><div><dt>Tetikleyici</dt><dd>{providerNames[run.trigger?.provider ?? ''] ?? 'Panel'}</dd></div>
         {run.trigger?.eventId && <div><dt>Olay kimliği</dt><dd className="wrap-anywhere">{run.trigger.eventId}</dd></div>}
+        {run.trigger?.intake === 'pull' && run.trigger.taskIdentity && <div><dt>Kaynak</dt><dd className="wrap-anywhere">Jira’dan panelde alındı · {run.trigger.taskIdentity.taskId}</dd></div>}
         {run.trigger?.taskIdentity && <div><dt>Görev kimliği</dt><dd className="wrap-anywhere">{run.trigger.taskIdentity.taskId}</dd></div>}
         {run.parentRunId && <div><dt>Önceki çalıştırma</dt><dd><button type="button" className="text-button" onClick={() => onRun(run.parentRunId!)}>{run.parentRunId.slice(0, 8)}</button></dd></div>}
       </dl><details><summary>Görev girdisi</summary><pre>{formatOutput(run.input)}</pre></details></aside></div>

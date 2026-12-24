@@ -185,6 +185,33 @@ WeatherForecast uygulaması HTTP isteklerine hazır olmadan bir çıkış koduyl
 
 **Çalıştırmalar → Adımlar ve kanıtlar** altında inceleme adımına gidin. İlk denemeyi, her turun kodlayıcı ve test çıktısını, inceleme kararını ve indirilebilir dosyaları burada bulabilirsiniz. Kodlayıcının düzeltme çıktısı kapsamı sınırlı bir Git farkı veya neden yalnızca kanıt sunduğunu açıklayan geçerli bir gerekçe içermelidir.
 
+### Jira görevinden PR
+
+**Akışlar → Akış oluştur → Jira görevi → PR** şablonu görevi uygular, proje testlerini çalıştırır, bağımsız inceleme yapar ve değişikliği seçtiğiniz **Teslimat** moduyla teslim eder. Görevi üç yoldan başlatabilirsiniz ve her görevde birini seçersiniz.
+
+- **Jira’da açılan görev:** İmzalı Jira webhook’u akışı başlatır. Başlangıçta `in_progress` geçişi yapılmaz.
+- **Panelde yazılan görev:** Akışı yayımladıktan sonra **Akışlar** sayfasında başlığı ve açıklamayı girin, **Ayarları değiştir → Görev akışı** altında bu akışı seçip **Çalıştırmayı hazırla** ile başlatın. Akış düzenleyicisindeki **Görevi çalıştır** düğmesi de aynı işi görür. Yalnızca proje sahipleri akışı yayımlayabilir ve çalıştırma başlatabilir.
+- **Jira görevini numarasıyla başlat:** Akış bir Jira kaynağına yazıyorsa görev alanında **Görev kaynağı → Jira’dan al** seçeneği görünür. **Jira görev numarası** alanına `OPS-7` gibi bir numara yazıp **Görevi getir** ile kartı kontrol edin. Kart görevin başlığını, türünü ve durumunu gösterir. Kart gelmeden **Jira görevini çalıştır** düğmesi açılmaz. Çalıştırma, görevi Jira’dan yeniden okuyarak başlar ve webhook ile açılmış gibi çalışır: sonuç aynı göreve yorum olarak yazılır ve durumu güncellenir. Aynı görev için devam eden bir çalıştırma varsa Studio uyarır. **Yine de yeni çalıştırma başlat** kutusunu işaretlemeden başlatılamaz. Çalıştırma ayrıntısında **Jira’dan panelde alındı** etiketi görünür. Yeniden başlatılan bir çalıştırma görevi tekrar okumaz ve ilk alınan girdiyi kullanır. Bağlantı görevi başlatan sahibin görebildiği bağlantıdır. Başka bir sahip yeniden başlatırsa bağlantısı görünmeyen kişisel bir bağlantı **Bağlantı bekliyor** durumuna düşer.
+
+Jira adımları yalnızca görev kimliği olan Jira kaynaklı çalıştırmalarda işler. Panelde yazılan görevde atlanır ve çalıştırma yine başarıyla tamamlanır.
+
+**Teslimat** modları:
+
+- **Taslak çekme isteği aç, ardından İncelemede:** PR taslak olarak açılır, Jira’ya PR bağlantısı ve test özetiyle yorum eklenir ve görev `in_review` durumuna geçer.
+- **Birleştir, ardından Tamamlandı:** PR birleştirilir. Birleştirme doğrulanınca Jira’ya yorum eklenir ve görev `done` durumuna geçer.
+- **Birleştir ve dağıt, staging doğrulandıktan sonra Tamamlandı:** PR birleştirilir, **Dağıtım onayı** istenir, işlem hattı birleştirme commit’iyle çalışır ve staging doğrulanır. Jira yorumu ve `done` durumu yalnızca staging doğrulandıktan sonra yazılır. Staging düzeltmesi sonrasında onay yeniden istenir. Dağıtım onayı reddedilirse çalıştırma Jira’ya hiçbir şey yazmadan sona erer.
+
+Bu mod, **Görevden dağıtıma** akışıyla aynı işlem hattı ve staging adımlarını kullanır ve **Bildirim gönder** adımı eklemez. **Birleştir ve dağıt** için **Proje kaynakları** altında bir işlem hattı ve bir staging kaynağı kayıtlı olmalı, **Pipeline çalıştır** ile **Staging’i doğrula** eylemleri bulunmalı. Tam olarak bir işlem hattı ve bir staging kaynağı varsa şablon varsayılan olarak bu modla açılır, aksi halde **Birleştir** ile açılır. Birden fazla işlem hattı veya staging kaynağı varsa yine seçebilirsiniz. Bu durumda yayımlamadan önce tuvalde **Pipeline çalıştır** ve **Staging’i doğrula** adımlarında kaynağı seçin. **Taslak çekme isteği aç** her durumda seçilebilir.
+
+Şablon projede Jira görev kaynağı olmasa da kullanılabilir. Bu durumda Jira’ya yazma adımları eklenmez, Jira tetikleyicisi kurulamaz ve akış yalnızca panelde yazılan görevlerle çalışır. Yazma adımları için **Göreve sonuç ekle** ile **Görevi güncelle** eylemleri ve sağlayıcısı Jira olan bir görev kaynağı gerekir. **Jira görev kaynağı** listesinde yalnızca Jira kaynakları yer alır.
+
+**Önceki işin üzerine kurma.** Her görev, yapılandırılan hedef dalın o andaki en güncel hâlinden başlar. Birleştirilmemiş bir taslak PR’ın değişiklikleri sonraki görevde görünmez. Ardışık görevlerin birbirinin üzerine kurulması için **Birleştir** veya **Birleştir ve dağıt** modunu seçin. Bu modlarda iş hedef dala girer ve sonraki görev onu görür. Taslak modunda bir görev taslak olarak kaldıysa Studio, görev başlatılırken bunu bir not olarak gösterir. Not başlatmayı engellemez. Birden çok görev aynı anda çalışırsa ve hedef dal bu sırada ilerlerse, geç kalan çalıştırma teslimatta başarısız olabilir. Bu durumda yeni bir çalıştırma başlatın.
+
+Jira tetikleyicisini kurmak için:
+
+1. **Proje kaynakları** altında Jira görev kaynağının **Durum ve geçiş eşlemeleri (JSON)** alanına `in_review` karşılığını ekleyin, örneğin `{"in_review":"In Review","done":"Done"}`. **Birleştir** ve **Birleştir ve dağıt** modları için `done` da gerekir. Eşleme eksikse şablon hangi durumun eklenmesi gerektiğini gösterir.
+2. Akışı yayımlayın. Ardından **Tetikleyiciler** bölümünde sağlayıcısı **Jira**, olayı `jira:issue_created` olan bir tetikleyici ekleyin ve aynı Jira görev kaynağını bağlayın. Numarayla başlatma için tetikleyici gerekmez.
+
 ## Onaylı HTTP akışı
 
 1. Yönetici, iş konteynerinin ulaşabildiği hedef kökeni `.env` içinde `STUDIO_HTTP_TARGETS=https://servis.example` olarak ayarlasın ve `docker compose up -d studio` ile değişikliği uygulayın. Birden çok köken virgülle ayrılır. Özel test servisi kullanıyorsanız kökeni birebir yazın ve Docker iş ağından erişimini denetleyin.

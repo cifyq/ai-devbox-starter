@@ -96,6 +96,20 @@ export function pullRequestTarget(source?: Source) {
   return { base: ref, required: false }
 }
 
+function codingSteps(task: string, agent: NativeAgent, profile?: AgentProfile, inputs = `${task} başlığını ve açıklamasını`): Array<[NodeType, string, GraphNode['config']]> {
+  return [
+    ['coder', 'Görevi uygula', {
+      ...(profile ? { profileId: profile.id, profileRevision: profile.revision } : { agent, connection: agent }),
+      prompt: `${inputs} temel alarak depodaki istenen davranışı uygula. Mevcut proje kurallarını izle. Kabul ölçütlerini doğrulayan proje testlerini ekle veya güncelle ve hangi kontrollerin çalıştırılacağını .studio/verification.json dosyasına kaydet.`,
+    }],
+    ['test', 'Proje kabul testleri', { recipe: 'project' }],
+    ['reviewer', 'Bağımsız inceleme', {
+      agent: profile?.agent ?? agent, connection: profile?.agent ?? agent,
+      prompt: `${task} kabul ölçütlerine göre kod farkını ve proje testi kanıtlarını bağımsız olarak değerlendir. Somut bulguları ve kararını bildir.`,
+    }],
+  ]
+}
+
 function codingTaskTemplate({
   issue, agent, profile, draftPullRequest, base,
 }: {
@@ -104,15 +118,7 @@ function codingTaskTemplate({
   const task = issue ? 'GitHub görevinin' : 'Panelde girilen görevin'
   const steps: Array<[NodeType, string, GraphNode['config']]> = [
     ['trigger', issue ? 'GitHub görevi açıldı' : 'Panel görevi', issue ? { githubIssueTask: true } : {}],
-    ['coder', 'Görevi uygula', {
-      ...(profile ? { profileId: profile.id, profileRevision: profile.revision } : { agent, connection: agent }),
-      prompt: `${task} başlığını ve açıklamasını temel alarak depodaki istenen davranışı uygula. Mevcut proje kurallarını izle. Kabul ölçütlerini doğrulayan proje testlerini ekle veya güncelle ve hangi kontrollerin çalıştırılacağını .studio/verification.json dosyasına kaydet.`,
-    }],
-    ['test', 'Proje kabul testleri', { recipe: 'project' }],
-    ['reviewer', 'Bağımsız inceleme', {
-      agent: profile?.agent ?? agent, connection: profile?.agent ?? agent,
-      prompt: `${task} kabul ölçütlerine göre kod farkını ve proje testi kanıtlarını bağımsız olarak değerlendir. Somut bulguları ve kararını bildir.`,
-    }],
+    ...codingSteps(task, agent, profile),
     ['deliver', draftPullRequest ? 'Taslak çekme isteği aç' : 'Kod farkını teslim et', draftPullRequest
       ? { mode: 'draft-pr', connection: pullRequestConnection, ...(base ? { base } : {}) } : { mode: 'diff' }],
   ]
@@ -212,6 +218,159 @@ export function lifecycleGraph(actions: LifecycleAction[], resources: Integratio
   return {
     nodes: steps.map(([id, type, label, config], index) => ({ id, type, label, config, x: index % 4 * 266, y: Math.floor(index / 4) * 186 })),
     edges: steps.slice(1).map(([target], index) => ({ source: steps[index][0], target, ...(target === 'approve' || target === 'pipeline' ? { when: 'true' as const } : {}) })),
+  }
+}
+
+export const jiraTaskTemplateId = 'jira-task'
+export const jiraTaskName = 'Jira görevi → PR'
+export const jiraTaskDetail = 'Jira’da açılan görevi veya panelde girdiğiniz görevi uygular, proje testlerini çalıştırır ve bağımsız incelemeden sonra çekme isteği açar. Jira kaynaklı çalıştırmalarda sonucu göreve yorum olarak ekler ve görevi günceller.'
+export const jiraTaskNoResourceNote = 'Jira’ya sonuç yazma ve Jira tetikleyicisi için projede sağlayıcısı Jira olan bir görev kaynağı gerekir. Kaynak olmadan akış yalnızca panelde girilen görevlerle çalışır.'
+export const jiraTaskNoActionsNote = 'Jira’ya sonuç yazmak için Göreve sonuç ekle ve Görevi güncelle eylemleri gerekir. Bu eylemler olmadan akış yalnızca panelde girilen görevlerle çalışır.'
+
+/**
+ * Delivery modes of the jira-task template. A new mode needs an entry here and, if it adds nodes, a branch in `jiraTailIds`.
+ * `deliver` is the deliver node's own mode: the deploy mode merges first and then continues with the lifecycle nodes.
+ */
+export const jiraDeliveries = {
+  'draft-pr': { option: 'Taslak çekme isteği aç, ardından İncelemede', deliver: 'Taslak çekme isteği aç', deliverMode: 'draft-pr',
+    status: 'in_review', statusLabel: 'Görevi incelemeye al' },
+  'merge-pr': { option: 'Birleştir, ardından Tamamlandı', deliver: 'Birleştir', deliverMode: 'merge-pr',
+    status: 'done', statusLabel: 'Görevi tamamla' },
+  'deploy': { option: 'Birleştir ve dağıt, staging doğrulandıktan sonra Tamamlandı', deliver: 'Birleştir', deliverMode: 'merge-pr',
+    status: 'done', statusLabel: 'Görevi tamamla' },
+} as const
+export type JiraDelivery = keyof typeof jiraDeliveries
+export const jiraDeployNote = 'Birleştir ve dağıt için Proje kaynakları bölümünde bir işlem hattı ve bir staging kaynağı kaydedin.'
+const mergedGate = { source: 'deliver', path: 'mergeState', operator: 'equals', value: 'merged' }
+
+export const jiraDeployChoiceNote = 'Birden fazla işlem hattı veya staging kaynağı var. Yayımlamadan önce tuvalde Pipeline çalıştır ve Staging’i doğrula adımlarında kaynağı seçin.'
+
+/** Deploy can be chosen when both actions exist and at least one pipeline and one staging resource are registered. */
+export function jiraDeployAvailable(actions: LifecycleAction[], resources: IntegrationResource[]) {
+  return ['pipeline.run', 'staging.verify'].every(id => actions.some(action => action.id === id)) &&
+    ['pipeline', 'staging'].every(kind => resources.some(resource => resource.kind === kind))
+}
+
+/** The template can fill both deploy resources itself only when there is exactly one of each. */
+export function jiraDeployAutomatic(actions: LifecycleAction[], resources: IntegrationResource[]) {
+  return jiraDeployAvailable(actions, resources) &&
+    ['pipeline', 'staging'].every(kind => resources.filter(resource => resource.kind === kind).length === 1)
+}
+
+/** The mode a new jira-task draft starts with, and the mode a stored choice falls back to. */
+export function jiraDefaultDelivery(actions: LifecycleAction[], resources: IntegrationResource[]): JiraDelivery {
+  return jiraDeployAutomatic(actions, resources) ? 'deploy' : 'merge-pr'
+}
+
+export function jiraEffectiveDelivery(chosen: JiraDelivery | undefined, actions: LifecycleAction[], resources: IntegrationResource[]): JiraDelivery {
+  const fallback = jiraDefaultDelivery(actions, resources)
+  return !chosen ? fallback : chosen === 'deploy' && !jiraDeployAvailable(actions, resources) ? fallback : chosen
+}
+
+export function jiraTaskResources(resources: IntegrationResource[]) {
+  return resources.filter(resource => resource.kind === 'task' && resource.provider === 'jira')
+}
+
+export function jiraWriteBackAvailable(actions: LifecycleAction[]) {
+  return ['task.comment', 'task.update'].every(id => actions.some(action => action.id === id))
+}
+
+/** Internal statuses the flow moves the issue to. They must be mapped on the Jira task resource. */
+export function jiraTaskStatuses(delivery: JiraDelivery) {
+  return [jiraDeliveries[delivery].status]
+}
+
+export function jiraTaskStatusWarning(resource: IntegrationResource | undefined, delivery: JiraDelivery) {
+  if (!resource) return undefined
+  const map = resource.config.statusMap
+  const mapped = map && typeof map === 'object' && !Array.isArray(map) ? map as Record<string, unknown> : {}
+  const missing = jiraTaskStatuses(delivery).filter(status => typeof mapped[status] !== 'string' || !(mapped[status] as string).trim())
+  if (!missing.length) return undefined
+  const example = missing.map(status => `"${status}":"${status === 'done' ? 'Done' : 'In Review'}"`).join(', ')
+  return `“${resource.name}” kaynağının durum eşlemesinde ${missing.map(status => `\`${status}\``).join(', ')} yok. `
+    + `Proje kaynakları bölümünde statusMap alanına Jira karşılığını ekleyin (örneğin ${example}); aksi halde görev durumu güncellenemez.`
+}
+
+const jiraCore = ['trigger', 'coder', 'test', 'reviewer', 'deliver']
+
+/** Node ids after `deliver`, in graph order. */
+function jiraTailIds(delivery: JiraDelivery, writeBack: boolean) {
+  return [
+    ...(delivery === 'deploy' ? ['merged', 'approve', 'pipeline', 'verify'] : delivery === 'merge-pr' && writeBack ? ['merged'] : []),
+    ...(writeBack ? ['jira', 'comment', 'status'] : []),
+  ]
+}
+
+/** True for jira-task graphs the panel task composer can also start (any Jira delivery mode, with or without write-back). */
+export function isJiraTaskGraph(graph: Graph) {
+  const ids = graph.nodes.map(node => node.id)
+  const deliver = graph.nodes.find(node => node.id === 'deliver')
+  const trigger = graph.nodes.find(node => node.id === 'trigger')
+  if (deliver?.type !== 'deliver' || trigger?.type !== 'trigger' || trigger.config.githubIssueTask) return false
+  const types = (id: string) => graph.nodes.find(node => node.id === id)?.type
+  return (Object.keys(jiraDeliveries) as JiraDelivery[]).some(delivery => jiraDeliveries[delivery].deliverMode === deliver.config.mode &&
+    [false, true].some(writeBack => {
+      const expected = [...jiraCore, ...jiraTailIds(delivery, writeBack)]
+      return ids.length === expected.length && expected.every(id => ids.includes(id)) &&
+        (!writeBack || (types('jira') === 'condition' && types('comment') === 'action' && types('status') === 'action')) &&
+        (delivery !== 'deploy' || (types('merged') === 'condition' && types('approve') === 'approval' && types('pipeline') === 'action' && types('verify') === 'action'))
+    }))
+}
+
+/** The Jira task resource a jira-task graph writes back to, when it has one. */
+export function jiraGraphResource(graph: Graph, resources: IntegrationResource[]) {
+  const ids = new Set(graph.nodes.filter(node => node.type === 'action' && ['task.comment', 'task.update'].includes(String(node.config.action)))
+    .map(node => node.config.resourceId))
+  if (ids.size !== 1) return undefined
+  return jiraTaskResources(resources).find(resource => ids.has(resource.id))
+}
+
+export function jiraTaskGraph({ actions, resources, resourceId, delivery, agent = 'codex', profile, base }: {
+  actions: LifecycleAction[]; resources: IntegrationResource[]; resourceId?: string; delivery: JiraDelivery
+  agent?: NativeAgent; profile?: AgentProfile; base?: string
+}): Graph {
+  const jira = jiraTaskResources(resources)
+  const chosen = jira.find(resource => resource.id === resourceId) ?? (jira.length === 1 ? jira[0] : undefined)
+  const writeBack = Boolean(chosen) && jiraWriteBackAvailable(actions)
+  const mode = jiraDeliveries[delivery]
+  const deploy = delivery === 'deploy'
+  const action = (id: string, inputs: Record<string, unknown>, extra: Record<string, unknown> = {}): GraphNode['config'] => {
+    const item = actions.find(candidate => candidate.id === id)
+    const own = id.startsWith('task.') ? (chosen ? [chosen] : [])
+      : resources.filter(resource => item?.resourceKinds.includes(resource.kind))
+    return { action: id, version: item?.version ?? 1, resourceId: own.length === 1 ? own[0].id : undefined, inputs, ...extra }
+  }
+  const taskId = { from: 'trigger', path: 'taskId' }
+  // Jira runs send { task, description } and panel runs send { title, description }.
+  const coding = codingSteps('Görevin', agent, profile, 'Görevin başlığını (`task` veya `title` alanı) ve açıklamasını (`description` alanı)')
+  type Step = [string, NodeType, string, GraphNode['config']]
+  const steps: Step[] = [
+    ['trigger', 'trigger', 'Görev', {}],
+    ...coding.map(([type, label, config]): Step => [type, type, label, config]),
+    ['deliver', 'deliver', mode.deliver, { mode: mode.deliverMode, connection: pullRequestConnection, ...(base ? { base } : {}) }],
+  ]
+  if (deploy || (delivery === 'merge-pr' && writeBack)) steps.push(['merged', 'condition', 'Birleştirme tamamlandı mı?', mergedGate])
+  if (deploy) steps.push(
+    // Same chain as the lifecycle template. Write-back follows verify so staging repair stays available.
+    ['approve', 'approval', 'Dağıtım onayı', { prompt: 'Birleştirilen sürümü seçili ortama dağıtmak ister misiniz?' }],
+    ['pipeline', 'action', 'Dağıtım işlem hattı', action('pipeline.run', { revision: { from: 'deliver', path: 'mergeSnapshot' }, ref: { from: 'deliver', path: 'targetRef' } })],
+    ['verify', 'action', 'Ortamı doğrula', action('staging.verify', { revision: { from: 'pipeline', path: 'revision' } }, { repairOnFailure: true })])
+  if (writeBack) steps.push(
+    // Panel tasks carry no task identity, so the Jira write-back is skipped for them.
+    ['jira', 'condition', 'Jira görevi mi?', { source: 'trigger', path: 'taskId', operator: 'exists' }],
+    ['comment', 'action', 'Sonucu Jira’ya ekle', action('task.comment', deploy ? {
+      taskId, text: { from: 'verify', path: 'summary' }, revision: { from: 'verify', path: 'revision' },
+      testSummary: { from: 'test', path: 'summary' }, pullRequestUrl: { from: 'deliver', path: 'pullRequestUrl' },
+    } : {
+      taskId, revision: { from: 'deliver', path: 'snapshot' },
+      testSummary: { from: 'test', path: 'summary' }, pullRequestUrl: { from: 'deliver', path: 'pullRequestUrl' },
+    })],
+    ['status', 'action', mode.statusLabel, action('task.update', { taskId, status: mode.status })])
+  const gated = new Set(steps.filter(([, type]) => type === 'condition' || type === 'approval').map(([id]) => id))
+  return {
+    nodes: steps.map(([id, type, label, config], index) => ({ id, type, label, config, x: index % 4 * 266, y: Math.floor(index / 4) * 186 })),
+    edges: steps.slice(1).map(([target], index) => ({ source: steps[index][0], target,
+      ...(gated.has(steps[index][0]) ? { when: 'true' as const } : {}) })),
   }
 }
 

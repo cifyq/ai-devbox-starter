@@ -120,3 +120,10 @@ export function runRepair(steps: Record<string, Step>, status: Run['status'], pe
   const historicalFailures = new Set([ownerId, ...(step.repairHistory ?? []).filter(entry => entry.status === 'failed').map(entry => entry.nodeId)])
   return { round: round && round > 0 ? round : undefined, ownerId, historicalFailures }
 }
+
+export const runStatusLabels: Record<string, string> = {
+  queued: 'Sırada', running: 'Çalışıyor', waiting_approval: 'Onay bekliyor', waiting_connection: 'Bağlantı bekliyor',
+  waiting_external: 'Sağlayıcı bekleniyor',
+  succeeded: 'Tamamlandı', failed: 'Başarısız', canceled: 'İptal edildi', interrupted: 'Kesintiye uğradı',
+  pending: 'Bekliyor', skipped: 'Atlandı', rejected: 'Reddedildi', repairing: 'Düzeltiliyor', awaiting_confirmation: 'Düzeltme bekliyor',
+}
