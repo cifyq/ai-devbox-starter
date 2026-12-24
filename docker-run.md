@@ -36,9 +36,9 @@ home_volume=ai_devbox_home
     --security-opt seccomp=unconfined \
     "${credentials_args[@]}" \
     --tmpfs /run/devbox:mode=1777 \
-    -p 3000:3000 \
-    -p 3001:3001 \
-    -p 5173:5173 \
+    -p 127.0.0.1:3000:3000 \
+    -p 127.0.0.1:3001:3001 \
+    -p 127.0.0.1:5173:5173 \
     -v "${PWD}/workspace:/workspace" \
     -v /var/run/docker.sock:/var/run/docker.sock \
     -v "$home_volume:/root" \

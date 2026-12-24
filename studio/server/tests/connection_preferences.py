@@ -112,7 +112,8 @@ class ConnectionPreferences(github.GitHubAppFixture):
         ], studio.edge('trigger', 'test')))
         other, _ = self.publish(project, studio.graph([studio.node('trigger')]))
         self.request(self.admin, 400, project + '/runs', 'POST', {'flowId': other['id'], 'githubSourceConnectionId': connection})
-        self.request(self.member, 400, project + '/runs', 'POST', {'flowId': flow['id'], 'githubSourceConnectionId': connection})
+        with self.member_as_owner(project):
+            self.request(self.member, 400, project + '/runs', 'POST', {'flowId': flow['id'], 'githubSourceConnectionId': connection})
         for body in ({}, {'githubSourceConnectionId': connection}):
             run = self.request(self.admin, 201, project + '/runs', 'POST', {'flowId': flow['id'], **body})
             completed = self.wait_for(project, run['id'], 'succeeded')
@@ -154,10 +155,12 @@ class ConnectionPreferences(github.GitHubAppFixture):
         self.assertEqual({'codex': shared_model, 'review-model': shared_model}, original['suggestedConnectionIds'])
         self.assertEqual('github-read', original['graph']['nodes'][0]['config']['repositoryConnection'])
         member_publish = f'{project}/flows/{flow["id"]}/publish'
-        self.request(self.member, 200, member_publish, 'POST', {'revision': flow['revision']})
+        self.request(self.member, 403, member_publish, 'POST', {'revision': flow['revision']})
+        self.request(self.admin, 200, member_publish, 'POST', {'revision': flow['revision']})
         published = self.request(self.admin, 200, member_publish.removesuffix('publish') + 'published')
         self.assertEqual(expected_shared, published['connectionIds'])
-        requester = self.request(self.member, 201, project + '/runs', 'POST', {'flowId': flow['id']})
+        with self.member_as_owner(project):
+            requester = self.request(self.member, 201, project + '/runs', 'POST', {'flowId': flow['id']})
         self.assertEqual(expected_member, requester['connectionIds'])
         self.wait_for(project, requester['id'], 'succeeded', client=self.member)
         dispatched = [call for call in studio.Runner.calls if call['runId'] == requester['id']]
@@ -249,9 +252,10 @@ class ConnectionPreferences(github.GitHubAppFixture):
         self.assertEqual({'personal': {'claude': claude, 'codex': private_codex}, 'shared': {'codex': extra_codex}}, update)
         self.assertEqual({**expected, 'design': private_codex}, self.request(self.member, 200, published)['connectionIds'])
         self.assertEqual(extra_codex, self.request(self.member, 200, published + '?scope=project')['connectionIds']['design'])
-        override = self.request(self.member, 201, project + '/runs', 'POST', {
-            'flowId': flow['id'], 'connectionIds': {'design': codex},
-        })
+        with self.member_as_owner(project):
+            override = self.request(self.member, 201, project + '/runs', 'POST', {
+                'flowId': flow['id'], 'connectionIds': {'design': codex},
+            })
         self.assertEqual(codex, override['connectionIds']['design'])
 
     def test_fresh_runs_resolve_current_defaults_while_restart_keeps_the_snapshot_and_explicit_pins(self):
@@ -396,7 +400,7 @@ class ConnectionPreferences(github.GitHubAppFixture):
         definition = self.draft_graph()
         old = self.request(self.member, 201, project + '/flows', 'POST', {'name': 'Repo A chooses defaults', 'graph': definition})
         path = f'{project}/flows/{old["id"]}'
-        self.request(self.member, 200, path + '/publish', 'POST', {'revision': old['revision']})
+        self.request(self.admin, 200, path + '/publish', 'POST', {'revision': old['revision']})
         first = self.start_run(project, old, client=self.member)
         self.wait_for(project, first['id'], 'succeeded', client=self.member)
         self.assertEqual((source, personal), (first['source'], first['connectionIds']['delivery']))

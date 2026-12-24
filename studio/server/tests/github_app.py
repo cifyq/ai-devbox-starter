@@ -146,6 +146,7 @@ class GitHubAppFixture(unittest.TestCase):
     stop = staticmethod(studio.ControlPlane.stop)
     publish = studio.ControlPlane.publish
     wait_for = studio.ControlPlane.wait_for
+    member_as_owner = studio.ControlPlane.member_as_owner
 
     @classmethod
     def setUpClass(cls):

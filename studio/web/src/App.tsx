@@ -472,6 +472,7 @@ function ProjectWorkspace({ project, user, route, navigate, onProject, onDirtyCh
   async function prepareTask(create?: () => Promise<Flow>, selected?: Flow) {
     const launch = { ...task.launch, title: task.launch.title.trim(), description: task.launch.description.trim() }
     const origin = routeLink(route)
+    if (project.role !== 'owner') return
     if (taskPending.current || !inWorkflowLibrary || route.form || origin !== routeLink(getRoute()) ||
       (form?.kind === 'run' && form.fromTask && form.pending)) return
     if (!launch.title || !launch.description) {
@@ -1014,13 +1015,14 @@ function FlowDialog({ project, draft, repositoryChanged, busy, submitError, onDr
     const preparing = Boolean(publishedFlow || task.created?.publishedVersion)
     const needsPublish = Boolean(task.created && !task.created.publishedVersion)
     const action = preparing ? 'Çalıştırmayı hazırla' : needsPublish ? 'Akışı yayımla' : 'Görev ver'
-    const detail = published.pending ? 'Yayımlanan ayarlar yükleniyor…' : preparing
+    const ownerOnly = project.role !== 'owner'
+    const detail = ownerOnly ? 'Görevleri yalnızca proje sahipleri başlatabilir ve akışları yayımlayabilir.' : published.pending ? 'Yayımlanan ayarlar yükleniyor…' : preparing
       ? snapshot ? `Başlatmadan önce yayımlanan v${snapshot.version} ayarlarını kontrol edin.` : 'Başlatmadan önce yayımlanan ayarları kontrol edin.'
       : needsPublish ? 'Taslak kaydedildi. Akışı yayımladıktan sonra çalıştırmayı onaylayın.'
         : modelConnectionsError ? 'Bağlantıları ayarlardan yeniden yükleyin.'
           : modelConnectionsReady ? 'Bir akış taslağı hazırlanır. Çalıştırmayı daha sonra onaylarsınız.' : 'Ajan bağlantıları kontrol ediliyor.'
     return <TaskComposer title={task.launch.title} description={task.launch.description} onTaskChange={onTaskChange}
-      onSubmit={submit} busy={busy} disabled={Boolean(savedError || unavailable || (!task.created && !publishedFlow && !modelReady))}
+      onSubmit={submit} busy={busy} disabled={Boolean(ownerOnly || savedError || unavailable || (!task.created && !publishedFlow && !modelReady))}
       action={action} detail={detail} error={savedError || submitError || (!task.created && !publishedFlow ? modelConnectionsError : undefined)}
       repository={unavailable ? '—' : actual?.repository ?? workflowSourceLabel(source)}
       branch={branchSummary}
@@ -1028,7 +1030,7 @@ function FlowDialog({ project, draft, repositoryChanged, busy, submitError, onDr
       onConnections={unconfigured && !manualOptions.length ? onConnections : undefined}
       onRetry={published.error ? published.reload : undefined}
       delivery={unavailable ? '—' : actual?.delivery ?? (manualPr ? 'Taslak çekme isteği' : 'Kod farkı')}
-      draftName={task.created?.name} onReset={onResetTask} savedFlows={savedFlows} selectedId={task.selectedId} onSelectFlow={onSelectTaskFlow}>
+      draftName={task.created?.name} onReset={onResetTask} savedFlows={ownerOnly ? [] : savedFlows} selectedId={task.selectedId} onSelectFlow={onSelectTaskFlow}>
       {!publishedFlow && settings}
     </TaskComposer>
   }

@@ -24,6 +24,7 @@ const { githubOAuthRepositorySmoke } = require('./github-oauth-repository-smoke.
 const { githubConnectionSetupSmoke } = require('./github-connection-setup-smoke.cjs')
 const { projectSettingsSmoke } = require('./project-settings-smoke.cjs')
 const { firstTaskSmoke } = require('./first-task-smoke.cjs')
+const { memberTaskSmoke } = require('./member-task-smoke.cjs')
 
 function playwrightPath() {
   const npmEnv = { ...process.env }
@@ -188,6 +189,7 @@ async function smoke() {
     await githubIssueTemplateSmoke(browser, base)
     await githubAutomationSmoke(browser, base)
     await firstTaskSmoke(browser, base)
+    await memberTaskSmoke(browser, base)
     await weatherTemplateSmoke(browser, base)
     await workflowRoutingSmoke(browser, base)
     await lifecycleSmoke(browser, base)

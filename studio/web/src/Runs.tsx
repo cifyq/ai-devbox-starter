@@ -334,7 +334,7 @@ export function RunDetail({ project, user, runId, flows, connections, onConnecti
     const output = outputRecord(steps[node.id]?.output)
     return node.type === 'subflow' && typeof output?.runId === 'string' || node.type === 'deliver' && typeof output?.mergePolls === 'number'
   })
-  const canRestart = run?.capabilities?.canRestart ?? !hasReceipts
+  const canRestart = project.role === 'owner' && (run?.capabilities?.canRestart ?? !hasReceipts)
   function approve(approved: boolean) {
     if (correctionCycle && !gateToken) return
     void action.act(async () => {
@@ -418,7 +418,7 @@ export function RunDetail({ project, user, runId, flows, connections, onConnecti
       {(!canRecover && !correctionPaused || gitFailure) && <RunFailure run={run} graph={graph} gitFailure={gitFailure} project={project} user={user}
         onSourceSettings={onSourceSettings} onGitHubSettings={onGitHubSettings} onConnections={onConnections}
         onWorkflow={flow ? nodeId => onWorkflow(flow.id, nodeId) : undefined}
-        onFreshRun={flow?.publishedVersion && !usesGitHubIssueTask(flow.graph.nodes) ? () => onFreshRun(flow) : undefined}
+        onFreshRun={project.role === 'owner' && flow?.publishedVersion && !usesGitHubIssueTask(flow.graph.nodes) ? () => onFreshRun(flow) : undefined}
         onRetrySame={canAct && canRestart ? () => void action.act(restart) : undefined} busy={action.busy} />}
       {run.status === 'waiting_approval' && <section className="panel pending-panel"><h2>Onay gerekiyor</h2>
         {textValue(pending?.config.prompt) && <p>{textValue(pending?.config.prompt)}</p>}

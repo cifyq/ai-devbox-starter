@@ -269,7 +269,7 @@ export function Triggers({ project, flows, flowId, connections, flowsPending, fl
       {visibleTriggers.map(trigger => <TriggerRow key={trigger.id} trigger={trigger}
         flow={flows.find(flow => flow.id === trigger.flowId)}
         taskResource={resources.value?.find(item => item.id === trigger.taskResourceId)}
-        onTask={() => setTaskTrigger(trigger)} />)}
+        onTask={project.role === 'owner' ? () => setTaskTrigger(trigger) : undefined} />)}
     </ul> : empty && scopedIntake ? null : empty ? <Empty icon={<Radio size={24} />} title="Henüz tetikleyici yok"
       action={canAdd ? addButton : !visibleFlows.length && <Button type="button" variant="outline"
         onClick={scopedFlow ? () => onEditFlow(scopedFlow.id) : onFlows}>{scopedFlow ? 'Akışa dön' : 'Akışlara git'}</Button>}>
@@ -284,7 +284,7 @@ export function Triggers({ project, flows, flowId, connections, flowsPending, fl
 }
 
 function TriggerRow({ trigger, flow, taskResource, onTask }: {
-  trigger: ListedTrigger; flow?: Flow; taskResource?: IntegrationResource; onTask: () => void
+  trigger: ListedTrigger; flow?: Flow; taskResource?: IntegrationResource; onTask?: () => void
 }) {
   const intake = publishedGitHubIssueIntake(flow)
   const mismatch = intake && !matchesPublishedIssue(trigger, intake.repository, taskResource?.config.repository)
@@ -294,7 +294,7 @@ function TriggerRow({ trigger, flow, taskResource, onTask }: {
         <span className="studio-list-icon"><Radio size={17} aria-hidden="true" /></span>
         <div><h2>{trigger.name}</h2><small>{providerNames[trigger.provider] ?? trigger.provider} · {flow?.name ?? trigger.flowId}</small></div>
       </div>
-      {trigger.provider === 'task' && !intake &&
+      {trigger.provider === 'task' && !intake && onTask &&
         <Button type="button" variant="outline" onClick={onTask}>Görev gönder</Button>}
     </div>
     {mismatch ? <p className="muted">Bu tetikleyici yayımlanan akışın beklediği GitHub Issue olayıyla eşleşmiyor.</p>

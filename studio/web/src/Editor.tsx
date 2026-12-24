@@ -607,19 +607,21 @@ function EditorCanvas({ project, flow, connections, profiles, profilesError, rep
       </div>
       <div className="editor-actions">
         <Button variant="ghost" className="save-action" type="button" disabled={action.busy || invalidJson || !dirty} onClick={() => void action.act(async () => { await saveDraft() }, 'Taslak kaydedildi.')}><Save aria-hidden="true" /><span>Kaydet</span></Button>
-        <Button variant="outline" className="publish-action" type="button" disabled={action.busy || invalidJson} onClick={() => void action.act(async () => {
+        {project.role === 'owner' && <Button variant="outline" className="publish-action" type="button" disabled={action.busy || invalidJson} onClick={() => void action.act(async () => {
           await publishDraft()
-        }, 'Akış yayımlandı.')}><Send aria-hidden="true" /><span>Yayımla</span></Button>
+        }, 'Akış yayımlandı.')}><Send aria-hidden="true" /><span>Yayımla</span></Button>}
+        {project.role !== 'owner' && alternateLaunch && <span className="muted" role="status">Yalnızca proje sahipleri yayımlayabilir.</span>}
         {published.pending ? <span className="muted" role="status">Yayımlanan sürüm yükleniyor…</span>
           : published.error ? <Button className="run-action" type="button" variant="outline" onClick={published.reload}>Yayımlanan sürümü yeniden yükle</Button>
           : staleRelease ? <Button className="run-action" type="button" variant="outline" onClick={() => window.location.reload()}>Akışı yeniden yükle</Button>
           : startIssueTask ? <Button className="run-action" type="button" variant="outline" disabled={!record.publishedVersion || action.busy}
           title={record.publishedVersion ? undefined : 'Tetikleyiciyi ayarlamak için önce yayımlayın'}
           onClick={onOpenTriggers}><Radio aria-hidden="true" /><span>Tetikleyicileri aç</span></Button>
+          : project.role !== 'owner' ? <span className="muted" role="status">Görevleri yalnızca proje sahipleri başlatabilir.</span>
           : <Button className="run-action" type="button" variant={alternateLaunch ? 'outline' : 'default'} disabled={!released || action.busy}
             onClick={() => onRun(record, alternateLaunch ? released?.version : undefined)}><Play aria-hidden="true" />
             <span>{alternateLaunch && released ? `Yayımlanan v${released.version} sürümünü çalıştır` : 'Görevi çalıştır'}</span></Button>}
-        {alternateLaunch && !staleRelease && <Button className="run-action publish-launch" type="button"
+        {alternateLaunch && !staleRelease && project.role === 'owner' && <Button className="run-action publish-launch" type="button"
           variant={released && startIssueTask ? 'outline' : 'default'} disabled={action.busy || invalidJson}
           onClick={publishAndLaunch}>{draftIssueTask ? <Radio aria-hidden="true" /> : <Play aria-hidden="true" />}
           <span>{draftIssueTask ? 'Yayımla ve tetikleyicileri aç' : 'Yayımla ve çalıştır'}</span></Button>}

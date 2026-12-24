@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Test GitHub source setup with disposable Studio, PostgreSQL, and GitHub fixtures."""
 import concurrent.futures
+import contextlib
 import json
 import pathlib
 import ssl
@@ -123,6 +124,7 @@ class GitHubSource(unittest.TestCase):
     stop = staticmethod(studio.ControlPlane.stop)
     publish = studio.ControlPlane.publish
     wait_for = studio.ControlPlane.wait_for
+    member_as_owner = studio.ControlPlane.member_as_owner
 
     @classmethod
     def setUpClass(cls):
@@ -200,7 +202,8 @@ class GitHubSource(unittest.TestCase):
         self.assertIsNone(self.request(self.member, 200, github_source)['connectionId'])
 
         def dispatch(client):
-            run = self.request(client, 201, endpoint, 'POST', {'flowId': flow['id'], 'expectedVersion': 1})
+            with self.member_as_owner(project) if client is self.member else contextlib.nullcontext():
+                run = self.request(client, 201, endpoint, 'POST', {'flowId': flow['id'], 'expectedVersion': 1})
             self.wait_for(project, run['id'], 'succeeded', client=client)
             return run
 

@@ -198,7 +198,7 @@ image, run `docker compose up --wait --no-build --pull never` to start it offlin
 Use the same project name for both commands. Checkouts with the same project
 name can share the default hostname. Use distinct project names, such as
 `devbox-a` and `devbox-b`, to keep their images and home volumes separate.
-Both use the container name `ai-devbox` and host ports 3000, 3001 and 5173.
+Both use the container name `ai-devbox` and host ports 3000, 3001 and 5173 (bound to `127.0.0.1`).
 To switch, run `docker compose -p devbox-a down` in the first checkout before
 running `docker compose -p devbox-b up --wait` in the second. The first
 project's named home volume survives `down`.
@@ -324,7 +324,7 @@ cannot mask it.
 ## Workspace and ports
 
 - `./workspace` is mounted at `/workspace`.
-- Ports `3000`, `3001`, and `5173` are mapped to the host.
+- Ports `3000`, `3001`, and `5173` are published on the host loopback (`127.0.0.1`) only.
 - The Docker socket is mounted, allowing nested Docker CLI workflows against
   the host daemon.
 

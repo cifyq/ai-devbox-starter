@@ -249,7 +249,7 @@ internal static class Flows
         var actor = ctx.User();
         await using var db = await store.Open(ct);
         await using var tx = await db.BeginTransactionAsync(ct);
-        var project = await Projects.Require(db, projectId, actor, ct);
+        var project = await Projects.Require(db, projectId, actor, ct, owner: true);
         var flow = await db.One($"SELECT {Fields} FROM studio_flows WHERE project_id=@p0 AND id=@p1 FOR UPDATE",
             Read, ct, projectId, flowId) ?? throw ApiError.Missing();
         if (flow.Revision != body.Revision)

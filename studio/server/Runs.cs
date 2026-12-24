@@ -72,7 +72,7 @@ internal static class Runs
         var project = await Projects.Require(db, projectId, actor, ct);
         var run = await Find(db, projectId, runId, ct, includeTaskTitle: true);
         var version = await Version(db, projectId, run, ct);
-        var capabilities = await Capabilities(db, actor, run, version, project.Role == "owner" || run.RequestedBy == actor.Id, ct);
+        var capabilities = await Capabilities(db, actor, run, version, project.Role == "owner" || run.RequestedBy == actor.Id, project.Role == "owner", ct);
         run = (await Visible(db, projectId, actor, run, ct)) with
         {
             Graph = AgentProfiles.ForDisplay(version.Graph, version.Profiles),
@@ -88,7 +88,7 @@ internal static class Runs
         var actor = ctx.User();
         await using var db = await store.Open(ct);
         await using var tx = await db.BeginTransactionAsync(ct);
-        await Projects.Require(db, projectId, actor, ct);
+        await Projects.Require(db, projectId, actor, ct, owner: true);
         if (body.ExpectedVersion is <= 0)
             throw ApiError.BadRequest("Provide a positive published version.");
         var published = await Flows.Current(db, projectId, body.FlowId, ct, actor.Id, lockFlow: body.ExpectedVersion is not null);
@@ -222,7 +222,7 @@ internal static class Runs
         var actor = ctx.User();
         await using var db = await store.Open(ct);
         await using var tx = await db.BeginTransactionAsync(ct);
-        var previous = await RequireAction(db, projectId, runId, actor, ct);
+        var previous = await RequireAction(db, projectId, runId, actor, ct, ownerOnly: true);
         if (await Subflows.IsManagedChild(db, previous.Id, ct))
             throw ApiError.Conflict("A managed subflow cannot be restarted separately. Use the existing child run or start a new workflow run.");
         var version = await Version(db, projectId, previous, ct);
@@ -462,14 +462,14 @@ internal static class Runs
             row => Tuple.Create(row.GetInt64(0)), ct, runId, nodeId))!.Item1 < 2;
 
     private static async Task<RecoveryCapabilities> Capabilities(NpgsqlConnection db, User actor, Run run, PublishedVersion version,
-        bool canAct, CancellationToken ct)
+        bool canAct, bool owner, CancellationToken ct)
     {
         var pausedCorrection = run.Status == "failed" && run.Steps.Any(step => ReadText(step.Value?["repairState"]) == "awaiting_confirmation");
         var unavailable = new RecoveryCapabilities(false, [], CorrectionAvailable: pausedCorrection ? false : null);
         if ((!canAct && !pausedCorrection) || run.Status is not ("succeeded" or "failed" or "interrupted" or "canceled") ||
             await Subflows.HasCanceledAncestor(db, run.Id, ct))
             return unavailable;
-        var restart = canAct && (!Graph.RequiresGitHubIssue(version.Graph) || GitHubIssueTask.FromRun(run) is not null &&
+        var restart = owner && canAct && (!Graph.RequiresGitHubIssue(version.Graph) || GitHubIssueTask.FromRun(run) is not null &&
                 await FindRestart(db, run.Id, null, ct) is null) &&
             !await Subflows.IsManagedChild(db, run.Id, ct) && !await HasRestartFence(db, run, version, ct) &&
             await CanReuseCheckout(db, version.ProjectId, run, actor, ct);
@@ -565,9 +565,9 @@ internal static class Runs
         return visible;
     }
 
-    private static async Task<Run> RequireAction(NpgsqlConnection db, Guid projectId, Guid runId, User actor, CancellationToken ct)
+    private static async Task<Run> RequireAction(NpgsqlConnection db, Guid projectId, Guid runId, User actor, CancellationToken ct, bool ownerOnly = false)
     {
-        var project = await Projects.Require(db, projectId, actor, ct);
+        var project = await Projects.Require(db, projectId, actor, ct, owner: ownerOnly);
         var run = await Find(db, projectId, runId, ct, lockRow: true);
         if (run.RequestedBy != actor.Id && project.Role != "owner")
             throw ApiError.Forbidden("Only the run requester or a project owner can perform this action.");

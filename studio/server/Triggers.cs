@@ -244,7 +244,7 @@ internal static class Triggers
         var actor = ctx.User();
         await using var db = await store.Open(ct);
         await using var tx = await db.BeginTransactionAsync(ct);
-        await Projects.Require(db, projectId, actor, ct);
+        await Projects.Require(db, projectId, actor, ct, owner: true);
         var trigger = await Lock(db, projectId, triggerId, ct);
         if (trigger.Provider != "task")
             throw ApiError.BadRequest("Choose a task trigger for a Studio task event.");

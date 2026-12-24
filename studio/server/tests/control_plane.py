@@ -2,6 +2,7 @@
 """Exercise the Studio HTTP API with a disposable PostgreSQL database and a runner fixture."""
 import base64
 import concurrent.futures
+import contextlib
 import hashlib
 import hmac
 import http.client
@@ -450,8 +451,18 @@ class ControlPlane(unittest.TestCase):
         self.assertEqual(1, published['publishedVersion'])
         return flow, path
 
+    @contextlib.contextmanager
+    def member_as_owner(self, project):
+        # Only owners start runs. Tests about a second user's personal bindings promote that user for the start only.
+        self.request(self.admin, 200, project + '/members', 'POST', {'username': 'member', 'role': 'owner'})
+        try:
+            yield
+        finally:
+            self.request(self.admin, 200, project + '/members', 'POST', {'username': 'member', 'role': 'member'})
+
     def start(self, project, flow, input=None, client=None):
-        return self.request(client or self.admin, 201, project + '/runs', 'POST', {'flowId': flow['id'], 'input': input})
+        with self.member_as_owner(project) if client is self.member else contextlib.nullcontext():
+            return self.request(client or self.admin, 201, project + '/runs', 'POST', {'flowId': flow['id'], 'input': input})
 
     def wait_for(self, project, run_id, expected, client=None):
         for _ in range(100):
@@ -892,11 +903,13 @@ class ControlPlane(unittest.TestCase):
                           'deliveryConnections': []}, current)
         self.assertEqual(draft_graph, self.request(self.member, 200, path)['graph'])
         request = {'flowId': flow['id'], 'expectedVersion': current['version']}
-        old_run = self.request(self.member, 201, project + '/runs', 'POST', request)
+        with self.member_as_owner(project):
+            old_run = self.request(self.member, 201, project + '/runs', 'POST', request)
         completed = self.wait_for(project, old_run['id'], 'succeeded')
         self.assertEqual(published_graph, completed['graph'])
         self.request(self.admin, 200, path + '/publish', 'POST', {'revision': draft['revision']})
-        self.request(self.member, 409, project + '/runs', 'POST', request)
+        with self.member_as_owner(project):
+            self.request(self.member, 409, project + '/runs', 'POST', request)
         current = self.request(self.member, 200, path + '/published')
         self.assertEqual(2, current['version'])
         self.assertEqual(draft_graph, current['graph'])
@@ -1009,9 +1022,10 @@ class ControlPlane(unittest.TestCase):
         draft = self.request(self.admin, 200, flow_path + '/draft', 'PUT', {'graph': definition, 'revision': flow['revision']})
         self.request(self.admin, 409, flow_path + '/publish', 'POST', {'revision': draft['revision']})
         self.request(self.admin, 200, project + '/members', 'POST', {'username': 'member', 'role': 'member'})
-        run = self.request(self.member, 201, project + '/runs', 'POST', {
-            'flowId': flow['id'], 'connectionIds': {'profile-model': replacement['id'], 'profile-mcp-0': replacement['id']},
-        })
+        with self.member_as_owner(project):
+            run = self.request(self.member, 201, project + '/runs', 'POST', {
+                'flowId': flow['id'], 'connectionIds': {'profile-model': replacement['id'], 'profile-mcp-0': replacement['id']},
+            })
         completed = self.wait_for(project, run['id'], 'succeeded', self.member)
         self.assertEqual(visible['graph'], completed['graph'])
         call = next(call for call in reversed(Runner.calls) if call['runId'] == run['id'])
@@ -1120,9 +1134,10 @@ class ControlPlane(unittest.TestCase):
         })
         self.assertEqual('key', literal['authMode'])
         for connection, mode in ((connected['connection'], 'device'), (literal, 'key')):
-            run = self.request(self.member, 201, project + '/runs', 'POST', {
-                'flowId': flow['id'], 'connectionIds': {'review-account': connection['id']},
-            })
+            with self.member_as_owner(project):
+                run = self.request(self.member, 201, project + '/runs', 'POST', {
+                    'flowId': flow['id'], 'connectionIds': {'review-account': connection['id']},
+                })
             finished = self.wait_for(project, run['id'], 'succeeded', self.member)
             call = next(call for call in Runner.calls if call['runId'] == run['id'])
             self.assertEqual([{
@@ -1319,8 +1334,15 @@ class ControlPlane(unittest.TestCase):
             'graph': member_draft['graph'], 'revision': member_draft['revision'],
             'connectionIds': {'planner-agent': shared['id']},
         })
-        published = self.request(self.member, 200, project + '/flows/' + member_draft['id'] + '/publish', 'POST', {
+        self.request(self.member, 403, project + '/flows/' + member_draft['id'] + '/publish', 'POST', {
             'revision': edited['revision'],
+        })
+        # Draft bindings are per user, so the owner binds the shared connection before publishing the member's draft.
+        owner_edit = self.request(self.admin, 200, project + '/flows/' + member_draft['id'] + '/draft', 'PUT', {
+            'graph': edited['graph'], 'revision': edited['revision'], 'connectionIds': {'planner-agent': shared['id']},
+        })
+        published = self.request(self.admin, 200, project + '/flows/' + member_draft['id'] + '/publish', 'POST', {
+            'revision': owner_edit['revision'],
         })
         self.assertEqual({'planner-agent': shared['id']}, published['connectionIds'])
         self.assertEqual({'planner-agent': shared['id']},
@@ -2702,6 +2724,30 @@ class ControlPlane(unittest.TestCase):
                     self.request(self.admin, 409, run_url + '/retry', 'POST', body)
                 self.assertEqual(calls, self.repair_calls(run))
 
+
+    def test_99_user_started_runs_are_owner_only(self):
+        project = self.project()
+        flow, path = self.publish(project, graph([node('trigger')]))
+        self.request(self.admin, 200, project + '/members', 'POST', {'username': 'member', 'role': 'member'})
+        trigger = self.request(self.admin, 201, project + '/triggers', 'POST', {
+            'flowId': flow['id'], 'name': 'panel', 'provider': 'task', 'secret': 'owner-only-secret',
+        })
+        fire = f'{project}/triggers/{trigger["id"]}/fire'
+        self.request(self.member, 403, project + '/runs', 'POST', {'flowId': flow['id']})
+        self.request(self.member, 403, fire, 'POST', {'eventId': 'member-event', 'input': {'task': 'x'}})
+        self.request(self.admin, 202, fire, 'POST', {'eventId': 'owner-event', 'input': {'task': 'x'}})
+        owned = self.start(project, flow)
+        self.wait_for(project, owned['id'], 'succeeded')
+        # A restart creates a new run, so it is owner-only even for the run's requester.
+        with self.member_as_owner(project):
+            requested = self.start(project, flow, client=self.member)
+            self.wait_for(project, requested['id'], 'succeeded')
+        self.assertTrue(self.request(self.admin, 200, f'{project}/runs/{owned["id"]}')['capabilities']['canRestart'])
+        self.assertTrue(self.request(self.admin, 200, f'{project}/runs/{requested["id"]}')['capabilities']['canRestart'])
+        self.assertFalse(self.request(self.member, 200, f'{project}/runs/{requested["id"]}')['capabilities']['canRestart'])
+        restart = f'{project}/runs/{requested["id"]}/restart'
+        self.request(self.member, 403, restart, 'POST', {'requestId': str(uuid.uuid4())})
+        self.request(self.admin, 201, restart, 'POST', {'requestId': str(uuid.uuid4())})
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

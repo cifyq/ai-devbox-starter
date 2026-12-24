@@ -1,0 +1,84 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  python-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      # The Dockerfile runs these suites with the system interpreter.
+      - name: Agent toolkit tests
+        run: /usr/bin/python3 -B -m unittest discover -s agent-toolkit/tests
+      - name: Script tests
+        run: /usr/bin/python3 -B -m unittest discover -s scripts/tests
+      - name: Studio runner tests
+        run: /usr/bin/python3 -B -m unittest discover -s studio/runner/tests
+
+  studio-server:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      PGPASSWORD: postgres
+      STUDIO_TEST_DATABASE: Host=127.0.0.1;Port=5432;Username=postgres;Password=postgres;Database=studio_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - name: Restore (locked)
+        run: dotnet restore studio/server/Studio.Server.csproj --locked-mode
+      - name: Build (Studio.Engine is a project dependency)
+        run: dotnet build studio/server/Studio.Server.csproj -c Release --no-restore
+      - name: Control-plane tests
+        env:
+          STUDIO_TEST_DLL: ${{ github.workspace }}/studio/server/bin/Release/net10.0/Studio.Server.dll
+        working-directory: studio/server/tests
+        run: |
+          # Each module bootstraps Studio and needs an empty database.
+          for module in $(ls *.py | sed 's/\.py$//' | grep -v '^control_plane$'; echo control_plane); do
+            psql -h 127.0.0.1 -U postgres -qc "DROP DATABASE IF EXISTS studio_test" -c "CREATE DATABASE studio_test"
+            echo "::group::$module"
+            python3 -B -m unittest "$module" || { echo "::endgroup::"; exit 1; }
+            echo "::endgroup::"
+          done
+
+  studio-web:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: studio/web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: studio/web/package-lock.json
+      - run: npm ci
+      - run: npm run check

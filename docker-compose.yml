@@ -17,9 +17,9 @@ services:
       - apparmor:unconfined
       - seccomp:unconfined
     ports:
-      - "3001:3001"
-      - "5173:5173"
-      - "3000:3000"
+      - "127.0.0.1:3001:3001"
+      - "127.0.0.1:5173:5173"
+      - "127.0.0.1:3000:3000"
     volumes:
       - ./workspace:/workspace
       - /var/run/docker.sock:/var/run/docker.sock

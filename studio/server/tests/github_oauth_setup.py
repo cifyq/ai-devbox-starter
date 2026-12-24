@@ -135,7 +135,7 @@ class GitHubOAuthSetup(unittest.TestCase):
                 self.assertEqual(self.request(self.admin, 200, '/api/auth/me')['id'], grant['ownerId'])
 
         durable = core_integrity.CoreIntegrity.sql("""
-            SELECT github_slug,convert_from(client_secret,'LATIN1') LIKE '%fixture-secret-github%'
+            SELECT github_slug,position(convert_to('fixture-secret-github','UTF8') in client_secret) > 0
             FROM studio_oauth_apps WHERE provider='github';
             """)
         self.assertEqual('studio-integration|f', durable)

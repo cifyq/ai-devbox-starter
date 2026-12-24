@@ -80,10 +80,11 @@ class WorkflowRouting(unittest.TestCase):
         for changed_graph in (self.definition(), self.definition({**source, 'ref': 'other'})):
             self.draft(403, path, published, changed_graph, self.member)
 
-        # A regular member may continue to edit and publish a workflow whose source was already approved.
+        # A regular member may continue to edit a workflow whose source was already approved, but only an owner publishes it.
         self.request(self.admin, 200, project + '/members', 'POST', {'username': 'member', 'role': 'member'})
         revised = self.draft(200, path, published, definition, self.member, name='Ordinary edit')
-        self.assertEqual(3, self.publish_draft(200, path, revised, self.member)['publishedVersion'])
+        self.publish_draft(403, path, revised, self.member)
+        self.assertEqual(3, self.publish_draft(200, path, revised)['publishedVersion'])
         removal = self.draft(200, path, revised, self.definition())
         self.publish_draft(403, path, removal, self.member)
         self.assertEqual(4, self.publish_draft(200, path, removal)['publishedVersion'])
