@@ -1,6 +1,8 @@
 """Create or inspect one provider's native device login in a private job."""
 
 from contextlib import contextmanager
+import errno
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -110,7 +112,43 @@ def publish_file(directory, name, data):
             file.unlink(missing_ok=True)
 
 
+ACCOUNT_ENTRIES = {"codex": {"auth.json", "auth.json.lock", "auth.lock"}, "copilot": {"config.json"}}
+ACCOUNT_COMMON = {".studio-volume", ".studio-linked"}
+
+
+def inspect_account(provider, directory):
+    """Refuse any symlink or other non-regular entry. An agent session holds this volume writable, so a link, directory
+    or FIFO it left behind must never be followed or linked into a later job. Extra regular files (the leftover of an
+    interrupted atomic write) are harmless, and the fixed names are opened without following links."""
+    fixed = ACCOUNT_COMMON | ACCOUNT_ENTRIES[provider]
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            if not stat.S_ISREG(entry.stat(follow_symlinks=False).st_mode):
+                raise JobError("The device connection storage contains unexpected entries.")
+            if entry.name in fixed:
+                descriptor = os.open(entry.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                try:
+                    if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                        raise JobError("The device connection storage contains unexpected entries.")
+                finally:
+                    os.close(descriptor)
+
+
+def account_identity(provider, credential):
+    """A digest of who the credential belongs to, stable across token refreshes."""
+    if provider == "copilot":
+        identity = credential.get("lastLoggedInUser")
+        parts = [identity.get("host"), identity.get("login")] if isinstance(identity, dict) else None
+    else:
+        tokens = credential.get("tokens")
+        parts = [tokens.get("account_id")] if isinstance(tokens, dict) else None
+    if not parts or not all(isinstance(part, str) and part for part in parts):
+        raise JobError("The stored device credentials have no account identity.")
+    return hashlib.sha256(json.dumps(parts).encode()).hexdigest()
+
+
 def verified_credential(provider, directory=ACCOUNT_STORAGE):
+    inspect_account(provider, directory)
     with (directory / ".studio-linked").open("rb") as stream:
         if stream.read(32) != provider.encode():
             raise JobError("This device connection has not been linked.")
@@ -254,15 +292,18 @@ def main():
         if provider not in DEVICE_URLS:
             raise JobError("Unsupported device provider.")
         if operation == "verify":
-            verified_credential(provider)
-            report({"status": "connected"})
+            _, credential = verified_credential(provider)
+            report({"status": "connected", "identity": account_identity(provider, credential)})
         elif operation == "login":
             login(provider)
         else:
             raise JobError("Unsupported device operation.")
     except (TimeoutError, subprocess.TimeoutExpired):
         report({"status": "expired"})
-    except (OSError, JobError, ValueError, TypeError, KeyError, AttributeError):
+    except OSError as exc:
+        # A link or a vanished file is evidence of tampering; any other storage error says nothing about the account.
+        report({"status": "failed" if exc.errno in (errno.ELOOP, errno.ENOENT) else "error"})
+    except (JobError, ValueError, TypeError, KeyError, AttributeError):
         report({"status": "failed"})
 
 

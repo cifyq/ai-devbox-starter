@@ -1,6 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from http.server import ThreadingHTTPServer
+import errno
 import io
 import json
 import os
@@ -178,8 +179,39 @@ class AccountValidation(unittest.TestCase):
             self.assertEqual(account_login.verified_credential("codex", base)[1]["tokens"]["access_token"], "fixture-token")
             (base / "auth.json").rename(base / "real.json")
             (base / "auth.json").symlink_to(base / "real.json")
-            with self.assertRaises(OSError):
+            with self.assertRaises(JobError):
                 account_login.verified_credential("codex", base)
+
+    def test_a_session_cannot_leave_links_extra_files_or_another_identity_in_the_account(self):
+        credential = '{"tokens":{"access_token":"t","account_id":"acct-1"}}'
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            (base / "auth.json").write_text(credential)
+            (base / ".studio-linked").write_text("codex")
+            (base / "auth.json.lock").write_text("")
+            _, original = account_login.verified_credential("codex", base)
+            identity = account_login.account_identity("codex", original)
+            (base / "auth.json").write_text(credential.replace("t\"", "refreshed\""))
+            _, refreshed = account_login.verified_credential("codex", base)
+            self.assertEqual(identity, account_login.account_identity("codex", refreshed))
+            (base / "auth.json").write_text(credential.replace("acct-1", "acct-2"))
+            self.assertNotEqual(identity, account_login.account_identity("codex", account_login.verified_credential("codex", base)[1]))
+            (base / "tmpabc").write_text("interrupted write")
+            account_login.verified_credential("codex", base)
+            for name, make in (("auth.lock", lambda path: path.symlink_to("/run/studio-account/auth.json")),
+                               ("dir", lambda path: path.mkdir()), ("pipe", os.mkfifo)):
+                with self.subTest(name=name):
+                    make(base / name)
+                    with self.assertRaises(JobError):
+                        account_login.verified_credential("codex", base)
+                    (base / name).unlink() if name != "dir" else (base / name).rmdir()
+
+    def test_helper_reports_tampering_as_failed_and_other_storage_errors_as_error(self):
+        for code, status in ((errno.ELOOP, "failed"), (errno.ENOENT, "failed"), (errno.EIO, "error"), (errno.EMFILE, "error")):
+            with self.subTest(code=code), patch.object(account_login, "verified_credential", side_effect=OSError(code, "x")), \
+                    patch.object(account_login, "report") as report, patch.object(sys, "argv", ["login", "verify", "codex"]):
+                account_login.main()
+                report.assert_called_once_with({"status": status})
 
 
 @unittest.skipUnless(os.environ.get("STUDIO_TEST_JOB_IMAGE"), "set STUDIO_TEST_JOB_IMAGE for the Docker smoke")

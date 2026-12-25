@@ -153,6 +153,21 @@ def rejected_authentication(cli, output, *, safe_auth_retry=False):
     return bool(re.match(r"(?:unexpected status|HTTP) (?:401|403)\b", message, re.I))
 
 
+def open_account(cli, conn):
+    """(mounted account path or None, verified original credential, secrets to withhold) for a connection grant."""
+    account_id = device_grant(conn)
+    if not account_id:
+        return None, None, []
+    account = ACCOUNT_MOUNTS / account_id
+    if conn["provider"] != cli:
+        raise JobError("The personal device connection uses the wrong provider.")
+    try:
+        _, original = verified_credential(cli, account)
+    except (OSError, ValueError, JobError):
+        raise MissingConnection(f"Reconnect the personal {cli} device account.") from None
+    return account, original, list(account_secrets(cli, original))
+
+
 def native_turn(cli, payload):
     conn = payload["connection"]
     model = payload.get("model")
@@ -160,17 +175,8 @@ def native_turn(cli, payload):
     codex_advisory = cli == "codex" and payload.get("codex_advisory") is True
     if not shutil.which(cli):
         raise JobError(f"The job image has no {cli} executable.")
-    account_id = device_grant(conn)
-    account = ACCOUNT_MOUNTS / account_id if account_id else None
-    private_secrets = []
+    account, original, private_secrets = open_account(cli, conn)
     if account:
-        if conn["provider"] != cli:
-            raise JobError("The personal device connection uses the wrong provider.")
-        try:
-            _, original = verified_credential(cli, account)
-        except (OSError, ValueError, JobError):
-            raise MissingConnection(f"Reconnect the personal {cli} device account.") from None
-        private_secrets.extend(account_secrets(cli, original))
         scrubbed = redact(payload["prompt"], redaction_values([{"secret": value} for value in private_secrets]))
         if scrubbed != payload["prompt"]:
             raise JobError("The task text contains material from the selected device credential.")

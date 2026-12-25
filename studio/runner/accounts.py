@@ -37,6 +37,7 @@ class Accounts:
         self.attempts = {}
         self.forgotten = OrderedDict()
         self.closed = False
+        self.identities = {}
 
     def key(self, project, connection, provider):
         if not isinstance(provider, str) or provider not in DEVICE_PROVIDERS:
@@ -73,14 +74,26 @@ class Accounts:
             args.extend(("--tmpfs", "/tmp:rw,nosuid,nodev,exec,size=512m,mode=1777"))
         return [*args, "--entrypoint", "/usr/bin/python3"]
 
-    def verify(self, key, provider):
+    def inspect(self, key, provider):
+        """(connected, identity digest or None). The helper opens the volume read-only with no network."""
         if not self.owned(key, provider):
-            return False
+            return False, None
         probe = self.docker("run", "--network", "none", *self.arguments(key, provider, "verify"), self.image,
                             "-IB", "/opt/studio/account_login.py", "verify", provider, check=False)
-        if probe.returncode or probe.stdout.strip() not in (b'{"status":"connected"}', b'{"status":"failed"}'):
+        try:
+            data = json.loads(probe.stdout)
+        except ValueError:
+            data = None
+        if probe.returncode or not isinstance(data, dict) or data.get("status") not in ("connected", "failed"):
             raise JobError("The device connection storage could not be inspected.")
-        return probe.stdout.strip() == b'{"status":"connected"}'
+        return data["status"] == "connected", data.get("identity")
+
+    def verify(self, key, provider):
+        return self.inspect(key, provider)[0]
+
+    def invalidate(self, key):
+        """Drop the stored account so the next use asks the owner to reconnect."""
+        self.docker("volume", "rm", self.volume(key), check=False)
 
     def reconcile(self):
         under = ("--filter", "label=devbox.studio.account=true",
@@ -234,6 +247,9 @@ class Accounts:
         account = device_grant(grant)
         provider = grant["provider"]
         key = self.key(project, account, provider)
-        if not self.verify(key, provider):
+        connected, identity = self.inspect(key, provider)
+        if not connected:
             raise MissingConnection(f"Reconnect the personal {provider} device account.")
+        # The caller holds the account's usage lock; an agent session reads this as the pre-session identity.
+        self.identities[key] = identity
         return f"type=volume,source={self.volume(key)},target={ACCOUNT_MOUNTS / account}"

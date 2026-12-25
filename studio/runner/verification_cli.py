@@ -1,0 +1,88 @@
+"""Let an agent validate (and optionally run) the project's verification checks in its own checkout.
+
+Usage: verification_cli.py check [--run] [--dir DIRECTORY]. The definitions and runner arguments are the ones the
+trusted coder job uses, so a passing result here predicts the preflight; the trusted job still checks the result.
+"""
+
+import argparse
+import json
+from pathlib import Path
+import sys
+import tempfile
+import time
+
+sys.path[:0] = ["/opt/studio"]
+
+import verification
+from common import JobError
+
+CHECK_SECONDS = 300
+TOTAL_SECONDS = 900
+
+
+def validate(directory):
+    return verification.definitions(directory)
+
+
+def run_checks(directory, checks, deadline=None):
+    from job import run_command, tail
+    deadline = deadline or time.monotonic() + TOTAL_SECONDS
+    results = []
+    for check in checks:
+        with tempfile.TemporaryDirectory() as temporary, tempfile.TemporaryFile() as log:
+            target = verification.regular_file(directory, check["path"])
+            reports = Path(temporary) / "test-results"
+            help_text = ""
+            if check["kind"] == "dotnet-test":
+                with tempfile.TemporaryFile() as help_log:
+                    run_command(["dotnet", "test", "--help"], directory, help_log, 15)
+                    help_text = tail(help_log)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise JobError("Verification exceeded its time limit.")
+            try:
+                code = run_command(verification.arguments(check, target, reports, help_text), directory, log,
+                                   min(CHECK_SECONDS, remaining))
+            except JobError as exc:
+                results.append({"id": check["id"], "passed": False, "exitCode": None, "detail": str(exc)})
+                continue
+            output = tail(log, 24_000)
+            passed = code == 0
+            if passed and ((check["kind"] == "dotnet-test" and not verification.has_passing_report(reports))
+                           or (check["kind"] == "node-test" and not verification.has_passing_node_test(output, target))):
+                passed = False
+            results.append({"id": check["id"], "passed": passed, "exitCode": code, "detail": output[-960:]})
+    return results
+
+
+def check(directory, run=False):
+    """(report dictionary, exit status)."""
+    try:
+        checks = validate(directory)
+    except verification.InvalidVerification as exc:
+        return {"valid": False, "error": str(exc)}, 1
+    report = {"valid": True, "checks": [{key: item[key] for key in ("id", "kind", "path", "criterion")} for item in checks]}
+    if not run:
+        return report, 0
+    try:
+        report["results"] = run_checks(directory, checks)
+    except (JobError, OSError) as exc:
+        report["error"] = str(exc) if isinstance(exc, JobError) else "A check could not be started."
+        return report, 1
+    return report, 0 if all(item["passed"] for item in report["results"]) else 1
+
+
+def main(argv=None):
+    cli = argparse.ArgumentParser(prog="verification_cli.py")
+    commands = cli.add_subparsers(dest="command", required=True)
+    verify = commands.add_parser("check")
+    verify.add_argument("--run", action="store_true")
+    verify.add_argument("--dir", default=".")
+    args = cli.parse_args(argv)
+    report, status = check(Path(args.dir).resolve(), args.run)
+    print(json.dumps(report, indent=2))
+    return status
+
+
+if __name__ == "__main__":
+    sys.exit(main())

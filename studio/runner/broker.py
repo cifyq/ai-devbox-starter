@@ -17,6 +17,7 @@ import tarfile
 import tempfile
 import threading
 import time
+from urllib.parse import urlsplit
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -192,6 +193,93 @@ def repository_oauth_grant(raw, source, purpose, required=False):
     return dict(grant, repositoryLocation=envelope["location"], repositoryPurpose=purpose)
 
 
+AGENT_LABEL = "devbox.studio.agent=true"
+AGENT_PROXY = {"host": "egress", "port": 3128}
+AGENT_HOSTS = {"codex": ("api.openai.com", "chatgpt.com", "auth.openai.com"), "claude": ("api.anthropic.com",)}
+AGENT_CLIS = frozenset(AGENT_HOSTS)
+AGENT_GRACE_SECONDS = 180
+AGENT_CONTEXT_KEYS = ("agentContext",)
+HARDENING = ("--security-opt", "no-new-privileges", "--cap-drop", "ALL", "--user", "10001:10001", "--read-only")
+
+
+def agent_limits(config):
+    limits = config.get("agentLimits", {})
+    if not isinstance(limits, dict) or limits.keys() - {"timeoutSeconds", "maxBudgetUsd"}:
+        raise JobError("The agent limits are invalid.")
+    seconds = limits.get("timeoutSeconds", 900)
+    budget = limits.get("maxBudgetUsd", 5)
+    if (type(seconds) is not int or not 120 <= seconds <= 1500 or isinstance(budget, bool)
+            or not isinstance(budget, (int, float)) or not 0.5 <= budget <= 50):
+        raise JobError("The agent limits are outside the supported range.")
+    return {"timeoutSeconds": seconds, "maxBudgetUsd": budget}
+
+
+def agent_hosts(cli, conn, http_origins):
+    """Egress allowlist entries for the session: the configured endpoint alone, or the provider's fixed hosts."""
+    endpoint = conn.get("endpoint")
+    if endpoint is None:
+        return list(AGENT_HOSTS[cli])
+    if origin(endpoint) not in http_origins or urlsplit(endpoint).query:
+        raise JobError("The connection endpoint is outside the administrator HTTP allowlist.")
+    parts = urlsplit(endpoint)
+    host = parts.hostname.lower()
+    host = f"[{host}]" if ":" in host else host
+    if parts.scheme != "https":
+        raise JobError("An agent connection endpoint must use HTTPS.")
+    return [f"{host}:{parts.port}!private" if parts.port not in (None, 443) else f"{host}!private"]
+
+
+# Moby releases that fix CVE-2024-29018 (internal networks forwarding external DNS lookups).
+DOCKER_FIXES = {25: (0, 4), 23: (0, 11)}  # per fixed series; 26.0.0 and newer are all fixed
+IMPORTER_CHECK = ("import sys; sys.path.insert(0, '/opt/studio'); import roles; "
+                  "sys.exit(0 if callable(getattr(roles, 'import_agent_result', None)) else 3)")
+
+
+def docker_version_allows_internal_networks(version):
+    found = re.match(r"(\d+)\.(\d+)\.(\d+)(-[^+]*)?", version.strip())
+    if not found:
+        return False
+    major, minor, patch = (int(part) for part in found.groups()[:3])
+    final = found.group(4) is None
+    if major >= 26:
+        return final or (major, minor, patch) > (26, 0, 0)
+    fixed = DOCKER_FIXES.get(major)
+    return fixed is not None and ((minor, patch) > fixed or (minor, patch) == fixed and final)
+
+
+def agent_context(value):
+    if value is None:
+        return {}
+    files = object_value(value, "Agent context")
+    if len(files) > 16 or sum(len(str(item).encode()) for item in files.values()) > 256 * 1024:
+        raise JobError("The agent context is too large.")
+    return files
+
+
+def job_arguments(name, namespace, network, *, volume=None, writable=False, account_mount=None, agent=False):
+    args = ["create", "--rm", "--interactive", "--init", "--name", name, "--network", network, *HARDENING,
+            "--pids-limit", "512" if agent else "256", "--cpus", "2", "--memory", "4g" if agent else "3g",
+            "--memory-swap", "4g" if agent else "3g", "--log-driver", "none",
+            "--tmpfs", f"/tmp:rw,nosuid,nodev,exec,size={'4g' if agent else '2g'},mode=1777",
+            "--label", "devbox.studio.job=true", "--label", f"devbox.studio.deployment={namespace}"]
+    if agent:
+        args.extend(("--label", AGENT_LABEL, "--entrypoint", "/usr/bin/python3"))
+    if volume:
+        args.extend(("--mount", f"type=volume,source={volume},target=/state" + ("" if writable else ",readonly")))
+    if account_mount:
+        args.extend(("--mount", account_mount))
+    return args
+
+
+def egress_arguments(name, namespace, hosts):
+    args = ["create", "--init", "--name", name, "--network", "bridge", *HARDENING, "--pids-limit", "128", "--cpus", "0.5",
+            "--memory", "256m", "--memory-swap", "256m", "--log-driver", "none",
+            "--tmpfs", "/tmp:rw,nosuid,nodev,size=16m,mode=1777", "--label", AGENT_LABEL,
+            "--label", f"devbox.studio.deployment={namespace}", "--entrypoint", "/usr/bin/python3"]
+    return args, ["-IB", "/opt/studio/egress.py", "--port", str(AGENT_PROXY["port"]),
+                  *(item for host in hosts for item in ("--allow", host))]
+
+
 class Broker:
     def __init__(self):
         token_file = os.environ.get("STUDIO_RUNNER_TOKEN_FILE")
@@ -213,6 +301,8 @@ class Broker:
         default_namespace = hashlib.sha256(self.token.encode()).hexdigest()[:32]
         self.namespace = identifier(os.environ.get("STUDIO_JOB_NAMESPACE", default_namespace), "job namespace")
         self.stopping = threading.Event()
+        self.agent_check = threading.Lock()
+        self.agent_ready = False
         self.accounts = Accounts(docker, DOCKER, self.image, self.namespace)
         self.reconcile()
         self.accounts.reconcile()
@@ -223,6 +313,17 @@ class Broker:
         for container in matches:
             if re.fullmatch(r"[0-9a-f]{12,64}", container):
                 docker("container", "rm", "--force", container, check=False)
+        self.prune_agents()
+
+    def prune_agents(self):
+        """Remove agent sidecars, containers and networks a crashed broker left behind."""
+        scope = ["--filter", f"label={AGENT_LABEL}", "--filter", f"label=devbox.studio.deployment={self.namespace}"]
+        for container in docker("container", "ls", "--all", "--quiet", *scope).stdout.decode().split():
+            if re.fullmatch(r"[0-9a-f]{12,64}", container):
+                docker("container", "rm", "--force", container, check=False)
+        for network in docker("network", "ls", "--quiet", *scope).stdout.decode().split():
+            if re.fullmatch(r"[0-9a-f]{12,64}", network):
+                docker("network", "rm", network, check=False)
 
     def storage_key(self, project, run):
         return hashlib.sha256(f"{self.namespace}\0{project}\0{run}".encode()).hexdigest()
@@ -383,6 +484,9 @@ class Broker:
             if writer is not None and not write_required:
                 raise JobError("Approve this pull request before sending a write credential.")
 
+        agent_mode = node_type == "coder" and config.get("execution") == "agent"
+        if agent_mode and ("profile" in config or config.get("agent") not in AGENT_CLIS or source is None):
+            raise JobError("Agent execution requires Codex or Claude Code, a project source and no staff profile.")
         profile_role = node_type in {"coder", "reviewer", "staff"} and "profile" in config
         if node_type == "staff" and not profile_role:
             raise JobError("Select a saved staff profile and publish the workflow.")
@@ -476,8 +580,11 @@ class Broker:
                 if initialized is not None:
                     return initialized
                 offline_test = node_type == "test" and config.get("recipe") == "project"
-                result = self.job(payload, volume=volume, writable=merge_delivery and not recheck_merge or node_type in {"council", "coder", "reviewer"},
-                                  account_mount=mount, network="none" if offline_test else "bridge", cancelled=cancelled)
+                if agent_mode:
+                    result = self.agent_coder(request, payload, config, grants, volume, mount, repair, cancelled)
+                else:
+                    result = self.job(payload, volume=volume, writable=merge_delivery and not recheck_merge or node_type in {"council", "coder", "reviewer"},
+                                      account_mount=mount, network="none" if offline_test else "bridge", cancelled=cancelled)
                 if node_type == "test" and config.get("recipe") == "weatherforecast" and result["status"] == "succeeded":
                     result = self.supplement_weatherforecast(result, payload, volume, cancelled)
             if profile_role and result["status"] == "waiting_connection":
@@ -489,6 +596,85 @@ class Broker:
                 if checkpoint["status"] != "succeeded":
                     return outcome("failed", "The runner could not record the test outcome for this snapshot.")
             return result
+
+    def agent_coder(self, request, payload, config, grants, volume, mount, repair, cancelled):
+        """Run the CLI agent in container B behind an egress sidecar, then import its diff in the coder job C."""
+        self.require_agent_support()
+        if len(grants) != 1 or grants[0].get("provider") != config["agent"]:
+            raise MissingConnection(f"Select one available {config['agent']} connection for this node.")
+        cli = config["agent"]
+        conn = {key: grants[0][key] for key in ("id", "name", "provider", "endpoint", "secret", "authMode", "scope")
+                if key in grants[0]}
+        limits = agent_limits(config)
+        hosts = agent_hosts(cli, conn, self.http_origins)
+        session = {"operation": "agent_session", "cli": cli, "connection": conn, "model": config.get("model"),
+                   "limits": limits, "expectedSnapshot": repair["expectedSnapshot"] if repair else None,
+                   "context": agent_context(request.get("agentContext")), "proxy": AGENT_PROXY,
+                   "task": {key: value for key, value in payload.items() if key != "connections"}}
+        key = uuid.uuid4().hex
+        network, sidecar = f"studio-agent-{key}", f"studio-egress-{key}"
+        label = ["--label", AGENT_LABEL, "--label", f"devbox.studio.deployment={self.namespace}"]
+        secrets = redaction_values([conn])
+        account_key = identity = tampered = None
+        if mount:
+            # The session holds the device-account volume writable so a rotated refresh token persists. Remember
+            # whose account it is; anything else afterwards means the agent tampered with it.
+            account_key = self.accounts.key(request["projectId"], conn["id"], cli)
+            identity = self.accounts.identities.pop(account_key, None)
+            connected = identity is not None
+            if not connected:
+                connected, identity = self.accounts.inspect(account_key, cli)
+            if not connected or identity is None:
+                raise MissingConnection(f"Reconnect the personal {cli} device account.")
+        try:
+            check_active(cancelled)
+            docker("network", "create", "--internal", "--driver", "bridge", *label, network)
+            options, command = egress_arguments(sidecar, self.namespace, hosts)
+            docker(*options, self.image, *command)
+            docker("network", "connect", "--alias", AGENT_PROXY["host"], network, sidecar)
+            docker("start", sidecar)
+            session_result = self.job(session, volume=volume, writable=False, network=network, account_mount=mount,
+                                      cancelled=cancelled, agent_seconds=limits["timeoutSeconds"])
+        finally:
+            docker("container", "rm", "--force", sidecar, check=False)
+            docker("network", "rm", network, check=False)
+            if account_key is not None:
+                tampered = self.check_account_after_session(account_key, cli, identity)
+        if tampered:
+            return outcome("failed", tampered, errorCode="agent_failed")
+        output = session_result["output"]
+        if session_result["status"] != "succeeded" or not isinstance(output.get("agentResult"), dict):
+            return redact(session_result, secrets)
+        # The trusted importer reads the same account read-only so it can withhold the real device tokens.
+        return self.job(dict(payload, agentResult=output["agentResult"]), volume=volume, writable=True, network="none",
+                        account_mount=f"{mount},readonly" if mount else None, cancelled=cancelled)
+
+    def check_account_after_session(self, key, provider, identity):
+        """None when the account is as before. The volume is dropped (the owner reconnects) only on positive evidence of
+        tampering; a failed inspection leaves it in place and fails the step."""
+        try:
+            connected, current = self.accounts.inspect(key, provider)
+        except (OSError, ValueError, JobError, subprocess.SubprocessError):
+            return (f"The personal {provider} device account could not be verified after the agent session. "
+                    "It was left unchanged; run the step again.")
+        if connected and current == identity:
+            return None
+        self.accounts.invalidate(key)
+        return f"The agent session changed the personal {provider} device account. Reconnect it and run the step again."
+
+    def require_agent_support(self):
+        """Once per broker start: a Docker engine whose internal networks are safe, and a job image with the importer."""
+        with self.agent_check:
+            if self.agent_ready:
+                return
+            version = docker("version", "--format", "{{.Server.Version}}").stdout.decode()
+            if not docker_version_allows_internal_networks(version):
+                raise JobError("Agent execution requires Docker Engine 26.0.0, 25.0.4 or 23.0.11 or later (CVE-2024-29018).")
+            probe = docker("run", "--rm", "--network", "none", "--entrypoint", "/usr/bin/python3", self.image,
+                           "-IB", "-c", IMPORTER_CHECK, check=False, timeout=120)
+            if probe.returncode:
+                raise JobError("This Studio build cannot import agent results yet.")
+            self.agent_ready = True
 
     def supplement_weatherforecast(self, baseline, payload, volume, cancelled):
         initial = baseline["output"]
@@ -593,33 +779,32 @@ class Broker:
         return None
 
     def job(self, payload, *, volume=None, writable=False, transfer=None, network="bridge",
-            account_mount=None, cancelled=lambda: False, deadline=None):
+            account_mount=None, cancelled=lambda: False, deadline=None, agent_seconds=None):
+        """agent_seconds marks an agent session container: its own entrypoint, limits and time budget, raw result."""
         if transfer is None:
             with tempfile.TemporaryFile() as source:
                 source.write(json_line(payload))
                 source.seek(0)
                 result = self.job(payload, volume=volume, writable=writable, transfer=source, network=network,
-                                  account_mount=account_mount, cancelled=cancelled, deadline=deadline)
+                                  account_mount=account_mount, cancelled=cancelled, deadline=deadline,
+                                  agent_seconds=agent_seconds)
+            if agent_seconds is not None:
+                # The patch is compared with credentials by the trusted importer; redacting here would rewrite it.
+                return result
             return redact(result, redaction_values(payload["connections"]))
 
         name = f"studio-job-{uuid.uuid4().hex}"
-        args = ["create", "--rm", "--interactive", "--init", "--name", name, "--network", network,
-                "--security-opt", "no-new-privileges", "--cap-drop", "ALL", "--user", "10001:10001", "--read-only",
-                "--pids-limit", "256", "--cpus", "2", "--memory", "3g", "--memory-swap", "3g", "--log-driver", "none",
-                "--tmpfs", "/tmp:rw,nosuid,nodev,exec,size=2g,mode=1777", "--label", "devbox.studio.job=true",
-                "--label", f"devbox.studio.deployment={self.namespace}"]
-        if volume:
-            args.extend(("--mount", f"type=volume,source={volume},target=/state" + ("" if writable else ",readonly")))
-        if account_mount:
-            args.extend(("--mount", account_mount))
+        args = job_arguments(name, self.namespace, network, volume=volume, writable=writable,
+                             account_mount=account_mount, agent=agent_seconds is not None)
+        command = ["-IB", "/opt/studio/agent_job.py"] if agent_seconds is not None else []
         try:
             check_active(cancelled)
             if deadline is None:
-                docker(*args, self.image)
+                docker(*args, self.image, *command)
             else:
-                docker(*args, self.image, timeout=min(30, max(0.01, deadline - time.monotonic())))
+                docker(*args, self.image, *command, timeout=min(30, max(0.01, deadline - time.monotonic())))
             check_active(cancelled)
-            raw = self.collect(name, transfer, cancelled)
+            raw = self.collect(name, transfer, cancelled, agent_seconds)
             if not raw:
                 raise JobError("The isolated job terminated without a bounded result.")
             decoded = json.loads(raw)
@@ -637,8 +822,9 @@ class Broker:
         finally:
             docker("container", "rm", "--force", name, check=False)
 
-    def collect(self, name, transfer, cancelled):
-        deadline = time.monotonic() + self.timeout
+    def collect(self, name, transfer, cancelled, agent_seconds=None):
+        limit = self.timeout if agent_seconds is None else agent_seconds + AGENT_GRACE_SECONDS
+        deadline = time.monotonic() + limit
         output = bytearray()
         with subprocess.Popen([*DOCKER, "start", "--attach", "--interactive", name], stdin=transfer,
                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as child:
@@ -647,7 +833,7 @@ class Broker:
                     check_active(cancelled)
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
-                        raise subprocess.TimeoutExpired(child.args, self.timeout)
+                        raise subprocess.TimeoutExpired(child.args, limit)
                     if not select.select([child.stdout], [], [], min(remaining, 0.2))[0]:
                         continue
                     chunk = os.read(child.stdout.fileno(), 64 * 1024)
@@ -659,7 +845,7 @@ class Broker:
                 while child.poll() is None:
                     check_active(cancelled)
                     if time.monotonic() >= deadline:
-                        raise subprocess.TimeoutExpired(child.args, self.timeout)
+                        raise subprocess.TimeoutExpired(child.args, limit)
                     time.sleep(0.05)
                 if child.returncode:
                     raise JobError("The isolated job terminated without a bounded result.")

@@ -9,7 +9,7 @@ import unicodedata
 
 from datetime import datetime
 
-from common import JobError, identifier, object_value
+from common import JobError, identifier, object_value, strip_fence, unique_fields
 
 JIRA_KEY = re.compile(r"\A[A-Z][A-Z0-9_]*-[1-9][0-9]*\Z")
 CONTEXT_LIMIT = 16_384
@@ -168,3 +168,52 @@ def validate_review_override(value):
     for finding in value["skippedFindings"]:
         _model_text(finding, "A skipped finding", 2000)
     return value
+
+
+AGENT_REPORT_FIELDS = {"summary", "unsupported", "notImplemented", "noCodeChange", "referenceBranch", "testsRun"}
+AGENT_REPORT_BYTES = 64 * 1024
+REPORT_BRANCH = re.compile(r"branch-[0-9]{1,6}\Z")
+
+
+def validate_agent_report(text):
+    """The final message of an agent session as a normalized report dict, or JobError.
+
+    The text came from an untrusted container: one JSON object with unique fields, bounded plain text, nothing else.
+    Missing optional fields take their empty value.
+    """
+    message = "The agent report is invalid."
+    try:
+        if not isinstance(text, str) or len(text.encode()) > AGENT_REPORT_BYTES:
+            raise ValueError
+        value = json.loads(strip_fence(text.strip(), "json"), object_pairs_hook=unique_fields)
+    except (ValueError, RecursionError, UnicodeError):
+        raise JobError(message) from None
+    if not isinstance(value, dict) or value.keys() - AGENT_REPORT_FIELDS or "summary" not in value:
+        raise JobError(message)
+    unsupported = value.get("unsupported", [])
+    tests = value.get("testsRun", [])
+    if not isinstance(unsupported, list) or len(unsupported) > 8 or not isinstance(tests, list) or len(tests) > 10:
+        raise JobError(message)
+    report = {"summary": plain_text(value["summary"], "The agent summary", 1, 2000, newlines=True),
+              "unsupported": [], "notImplemented": None, "noCodeChange": None, "referenceBranch": None, "testsRun": []}
+    for item in unsupported:
+        if not isinstance(item, dict) or item.keys() != {"operation", "report"}:
+            raise JobError(message)
+        report["unsupported"].append({
+            "operation": plain_text(item["operation"], "An unsupported operation", 1, 300),
+            "report": plain_text(item["report"], "An unsupported operation report", 1, 2000, newlines=True)})
+    for field in ("notImplemented", "noCodeChange"):
+        if value.get(field) is not None:
+            report[field] = plain_text(value[field], f"The agent {field} text", 1, 2000, newlines=True)
+    branch = value.get("referenceBranch")
+    if branch is not None:
+        if not isinstance(branch, str) or not REPORT_BRANCH.match(branch):
+            raise JobError(message)
+        report["referenceBranch"] = branch
+    for item in tests:
+        code = item.get("exitCode") if isinstance(item, dict) else None
+        if (not isinstance(item, dict) or item.keys() != {"command", "exitCode"} or type(code) is not int
+                or not -1024 <= code <= 1024):
+            raise JobError(message)
+        report["testsRun"].append({"command": plain_text(item["command"], "A test command", 1, 300), "exitCode": code})
+    return report

@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[3]
 IMAGES = (
     # (Dockerfile, stage or None for the whole file, modules imported with only the copied files)
     ("studio/runner/Dockerfile", None, ("broker",)),
-    ("Dockerfile", "studio-job", ("job", "native", "plans", "verification", "merge_delivery", "staging")),
+    ("Dockerfile", "studio-job", ("job", "native", "plans", "verification", "merge_delivery", "staging", "agent_job", "agent_cli", "egress", "verification_cli")),
 )
 
 

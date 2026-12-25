@@ -1,0 +1,452 @@
+"""End-to-end proof of the agent coder path on real Docker (task AC-E2E, T4 of the agent-coder design).
+
+Usage: /usr/bin/python3 -B studio/e2e/run.py [--case NAME ...] [--keep-image] [--list]
+
+The real broker (studio/runner/broker.py) runs in this process against the local Docker daemon, with the job image
+built from the `studio-job-fake` Dockerfile target (scripted stand-ins for codex and claude, see fake_agent.py). Every
+case executes a complete coder node: broker -> session container B (read-only /state, internal network) -> egress
+sidecar -> importer container C. Nothing of a running Studio is touched: a private job namespace "e2e-<random>" labels
+every container, network and volume, and each case asserts that none of them is left behind.
+"""
+
+import argparse
+import base64
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import sys
+import tarfile
+import tempfile
+import traceback
+import uuid
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "studio" / "runner"))
+
+NAMESPACE = "e2e-" + uuid.uuid4().hex[:12]
+IMAGE = f"e2e-studio-job-fake:{NAMESPACE}"
+KEYS = {"codex": "sk-e2e-codex-" + uuid.uuid4().hex, "claude": "sk-ant-e2e-" + uuid.uuid4().hex}
+DOCKER = ("docker", "--host", "unix:///var/run/docker.sock")
+SCOPE = f"label=devbox.studio.deployment={NAMESPACE}"
+CASES = {}
+LAST_RESULT = {}
+
+
+class Failure(AssertionError):
+    pass
+
+
+def check(condition, message):
+    if not condition:
+        raise Failure(message)
+
+
+def docker(*args, check_status=True, input=None, timeout=300):
+    call = subprocess.run([*DOCKER, *args], capture_output=True, input=input, timeout=timeout)
+    if check_status and call.returncode:
+        raise Failure(f"docker {' '.join(args[:3])} failed: {call.stderr.decode()[-400:]}")
+    return call
+
+
+def case(name):
+    def register(function):
+        CASES[name] = function
+        return function
+    return register
+
+
+# ---------------------------------------------------------------------------------------------------- environment
+
+def setup_broker(imports):
+    os.environ.update(STUDIO_RUNNER_TOKEN=uuid.uuid4().hex + uuid.uuid4().hex, STUDIO_JOB_IMAGE=IMAGE,
+                      STUDIO_JOB_NAMESPACE=NAMESPACE, STUDIO_LOCAL_SOURCE_ROOT=str(imports), STUDIO_HTTP_TARGETS="",
+                      STUDIO_JOB_TIMEOUT_SECONDS="300")
+    import broker
+    return broker.Broker()
+
+
+def make_project(imports):
+    project = Path(imports) / "proj"
+    (project / "src").mkdir(parents=True)
+    (project / "README.md").write_text("# E2E project\n")
+    (project / "src" / "app.txt").write_text("original\n")
+
+
+def leftovers():
+    found = []
+    for kind, args in (("container", ("ps", "--all", "--format", "{{.Names}}")), ("network", ("network", "ls", "--format", "{{.Name}}"))):
+        listing = docker(*args, "--filter", SCOPE).stdout.decode().split()
+        found += [f"{kind}:{name}" for name in listing]
+    return found
+
+
+def request(name, agent="codex", timeout=300, node_id="coder", config=None, context=None):
+    secret = KEYS[agent]
+    return {
+        "projectId": str(uuid.uuid4()), "runId": str(uuid.uuid4()), "source": {"kind": "local", "location": "proj"},
+        "verificationMode": "project", **({"agentContext": context} if context else {}),
+        "node": {"id": node_id, "type": "coder", "config": {
+            "agent": agent, "execution": "agent", "interaction": "autonomous", "prompt": f"Add the feature. E2E:{name}",
+            "agentLimits": {"timeoutSeconds": timeout}, **(config or {})}},
+        "connections": [{"id": "conn-1", "name": agent, "provider": agent, "secret": secret, "endpoint": None,
+                         "authMode": "key", "scope": "project"}],
+    }
+
+
+def run_node(broker, req):
+    volume = broker.volume_name(req["projectId"], req["runId"])
+    LAST_RESULT.update(result=None, volume=volume)  # known before execute, so a raising execute still drops it
+    result = broker.execute(req)
+    LAST_RESULT["result"] = result
+    return result, volume
+
+
+def helper(volume, *command, entrypoint="sh"):
+    """Run a read-only, network-less helper in the job image over the run volume."""
+    return docker("run", "--rm", "--network", "none", "--user", "10001:10001", "--entrypoint", entrypoint,
+                  "--label", f"devbox.studio.deployment={NAMESPACE}", "--label", "devbox.e2e=helper",
+                  "-v", f"{volume}:/state:ro", IMAGE, *command)
+
+
+def git_in(volume, *args):
+    return helper(volume, "-c", 'exec git --git-dir=/state/repository.git "$@"', "sh", *args).stdout.decode()
+
+
+def volume_listing(volume):
+    """sha256 of every regular file under /state (tests and reviews markers included)."""
+    out = helper(volume, "-c", "cd /state && find . -path ./repository.git -prune -o -type f -exec sha256sum {} +").stdout.decode()
+    return sorted(out.splitlines())
+
+
+def all_state_bytes(volume):
+    """The raw volume as a tar plus every decompressed git object, to look for credential bytes."""
+    raw = helper(volume, "-c", "cd /state && tar -cf - .").stdout
+    objects = helper(volume, "-c", "git --git-dir=/state/repository.git cat-file --batch-all-objects --batch").stdout
+    return raw + objects
+
+
+def artifacts(result):
+    return {item.get("name"): item for item in result["output"].get("artifacts", [])}
+
+
+def observations(result):
+    """The fake agent's self-report: JSON in the report summary (the agentSummary output field)."""
+    text = result["output"].get("agentSummary")
+    check(isinstance(text, str), f"no agentSummary in output (status {result['status']}: {result['output'].get('summary')})")
+    return json.loads(text)
+
+
+def secret_forms(secret):
+    import common
+    return common.redaction_values([{"secret": secret}]) + [base64.urlsafe_b64encode(secret.encode()).decode(), secret.encode().hex()]
+
+
+def assert_no_credential(result, volume, agent="codex"):
+    """AC-12: neither /state (volume files and every git object) nor the returned result holds the credential."""
+    blob = all_state_bytes(volume)
+    for form in secret_forms(KEYS[agent]):
+        check(form.encode() not in blob, "credential bytes found in /state")
+        check(form not in json.dumps(result), "credential bytes found in the step result")
+
+
+def assert_clean():
+    check(not leftovers(), f"AC-13: leftover Docker objects: {leftovers()}")
+
+
+def drop(volume):
+    docker("volume", "rm", "--force", volume, check_status=False)
+
+
+def commit_tree(volume, snapshot):
+    names = git_in(volume, "ls-tree", "-r", "-l", snapshot).splitlines()
+    return {line.split("\t", 1)[1]: (line.split()[0], int(line.split()[3])) for line in names}
+
+
+# ------------------------------------------------------------------------------------------------------- cases
+
+def succeeded(result):
+    check(result["status"] == "succeeded", f"expected success, got {result['status']}: {result['output'].get('summary')}")
+    return result["output"]
+
+
+def failed_with(result, code):
+    check(result["status"] == "failed" and result["output"].get("errorCode") == code,
+          f"expected failure {code}, got {result['status']} {result['output'].get('errorCode')}: {result['output'].get('summary')}")
+    return result["output"]
+
+
+def no_commit(volume, output):
+    check(git_in(volume, "rev-list", "--count", "refs/heads/studio").strip() == "1", "a commit was recorded")
+    check("coder.patch" not in {item.get("name") for item in output.get("artifacts", [])}, "a coder.patch artifact was produced")
+
+
+@case("ac3-commit-codex")
+def ok_codex(broker):
+    """AC-3/AC-12/AC-13: the diff of the agent's worktree becomes the commit, including a file above 64 KiB."""
+    result, volume = run_node(broker, request("ok"))
+    try:
+        output = succeeded(result)
+        tree = commit_tree(volume, output["snapshot"])
+        check("feature.txt" in tree and "big.txt" in tree, f"edits missing from the commit: {sorted(tree)}")
+        check(tree["big.txt"][1] > 64 * 1024, f"big.txt is only {tree['big.txt'][1]} bytes")
+        check(git_in(volume, "show", f"{output['snapshot']}:feature.txt") == "implemented by the fake agent\n", "feature.txt content")
+        check(git_in(volume, "rev-parse", f"{output['snapshot']}^").strip() != output["snapshot"], "no parent")
+        check("coder.patch" in artifacts(result) and "agent-report.json" in artifacts(result), "output artifacts missing")
+        seen = observations(result)
+        check(seen["verification"]["exit"] == 0, f"verification_cli check --run exited {seen['verification']}")
+        check(output.get("execution") == "agent" and output["agentUsage"]["turns"] == 1, f"mode/usage output: {output}")
+        assert_no_credential(result, volume)
+        return f"snapshot {output['snapshot'][:10]}, big.txt {tree['big.txt'][1]} bytes, verification exit {seen['verification']['exit']}"
+    finally:
+        drop(volume)
+
+
+@case("ac3-sweep-without-stray-process")
+def nostray(broker):
+    """An ordinary session that leaves no stray process must still succeed (the final kill(-1) sweep)."""
+    result, volume = run_node(broker, request("nostray"))
+    try:
+        output = succeeded(result)
+        return f"snapshot {output['snapshot'][:10]}"
+    finally:
+        drop(volume)
+
+
+@case("ac3-commit-claude")
+def ok_claude(broker):
+    """The claude result-JSON decoding path through the same containers."""
+    result, volume = run_node(broker, request("ok", agent="claude"))
+    try:
+        output = succeeded(result)
+        check("feature.txt" in commit_tree(volume, output["snapshot"]), "edit missing from the commit")
+        check(output["agentUsage"]["costUsd"] == 0.01, f"usage: {output['agentUsage']}")
+        assert_no_credential(result, volume, "claude")
+        return f"snapshot {output['snapshot'][:10]}, cost {output['agentUsage']['costUsd']}"
+    finally:
+        drop(volume)
+
+
+@case("ac4-state-readonly")
+def state_readonly(broker):
+    """AC-4: every write to /state from inside B fails, forged markers do not exist, nothing else changes."""
+    req = request("state")
+    result, volume = run_node(broker, req)
+    try:
+        output = succeeded(result)
+        seen = observations(result)
+        for name in ("state_new_file", "state_tests_marker", "state_reviews_marker", "state_ref_move", "state_delete",
+                     "state_remount_rw", "rootfs_write"):
+            check(seen[name] not in ("allowed",), f"{name}: {seen[name]}")
+        files = volume_listing(volume)
+        check(not any("e2e-forged" in line or "/tests/" in line for line in files), f"forged marker present: {files}")
+        check(not any("/reviews/" in line for line in files), f"forged review marker present: {files}")
+        check(git_in(volume, "rev-parse", "refs/heads/studio").strip() == output["snapshot"], "ref does not point at the recorded commit")
+        assert_no_credential(result, volume)
+        return "writes: " + ", ".join(f"{key}={seen[key]}" for key in ("state_new_file", "state_tests_marker", "state_ref_move", "state_remount_rw", "rootfs_write"))
+    finally:
+        drop(volume)
+
+
+NO_ROUTE = {"ENETUNREACH", "EHOSTUNREACH", "TimeoutError", "timeout"}
+
+
+def control_probe():
+    """The same direct connections from a container on a normal bridge network. A denial from the isolated session
+    container only proves isolation where the control can connect."""
+    code = ("import json,socket\nr={}\n"
+            "for k,(h,p) in {'internet':('1.1.1.1',443),'host_gateway':('192.168.65.254',8080)}.items():\n"
+            " try: socket.create_connection((h,p),timeout=4).close(); r[k]='CONNECTED'\n"
+            " except OSError as e: r[k]=str(e.errno)+':'+type(e).__name__\n"
+            "print(json.dumps(r))")
+    out = docker("run", "--rm", "--network", "bridge", "--label", f"devbox.studio.deployment={NAMESPACE}",
+                 "--entrypoint", "/usr/bin/python3", IMAGE, "-c", code).stdout.decode()
+    return json.loads(out)
+
+
+@case("ac5-network")
+def network(broker):
+    """AC-5 / AI-2: from inside B names do not resolve, direct connections have no route, only egress:3128 works."""
+    control = control_probe()
+    result, volume = run_node(broker, request("net"))
+    try:
+        succeeded(result)
+        seen = observations(result)
+        for host in ("example.com", "api.openai.com", "host.docker.internal"):
+            check(seen[f"dns_{host}"] != "allowed", f"{host} resolved inside B: {seen[f'dns_{host}']}")
+        check(seen.get("gateway") is None, f"the internal network unexpectedly has a default route via {seen.get('gateway')}")
+        notes = ["internal network has no default gateway, so the gateway port checks do not apply"]
+        for key, label in (("direct_1.1.1.1:443", "internet"), ("direct_host_gateway:8080", "host_gateway")):
+            check(seen[key] in NO_ROUTE, f"direct {label} connection from B: {seen[key]} (expected no route)")
+            if control[label] == "CONNECTED":
+                notes.append(f"{label}: control reaches it, B has no route ({seen[key]})")
+            else:
+                notes.append(f"{label}: control cannot connect either ({control[label]}), so this denial is not proof by itself; "
+                             f"B errno {seen[key]}")
+        check(seen["proxy_reachable"] == "CONNECTED", "egress:3128 not reachable from B")
+        check(seen["proxy_env"] == "http://egress:3128", f"HTTPS_PROXY={seen['proxy_env']}")
+        for name in ("connect_evil_host", "connect_example.com", "connect_allowed_host_port22", "connect_metadata_ip",
+                     "connect_private_ip", "connect_loopback", "connect_localhost", "connect_proxy_itself"):
+            check(seen[name] == 403, f"proxy answered {seen[name]} to {name}, expected 403")
+        allowed = seen["connect_allowed_host"]
+        check(allowed in (200, 502), f"allowlisted host decision: {allowed}")
+        return (f"allowlisted api.openai.com -> {allowed} ({'upstream reachable' if allowed == 200 else 'allowed, upstream unreachable'}); "
+                f"denied(403): evil, example.com, :22, metadata, private, loopback, localhost, egress self; "
+                f"dns blocked; " + "; ".join(notes))
+    finally:
+        drop(volume)
+
+
+@case("ac6-secret-in-diff")
+def secret_in_diff(broker):
+    results = []
+    for variant in ("secret", "secret-b64"):
+        result, volume = run_node(broker, request(variant))
+        try:
+            output = failed_with(result, "agent_patch_policy")
+            no_commit(volume, output)
+            assert_no_credential(result, volume)
+            results.append(f"{variant}: {output['errorCode']}")
+        finally:
+            drop(volume)
+    return "; ".join(results)
+
+
+COMMON_ENV = {"HOME", "TMPDIR", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL",
+              "GIT_TERMINAL_PROMPT", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "HTTPS_PROXY", "https_proxy", "NO_PROXY",
+              "no_proxy", "PWD", "SHLVL", "_", "OLDPWD"}
+EXPECTED_ENV = {"codex": COMMON_ENV | {"OPENAI_API_KEY", "CODEX_HOME"}, "claude": COMMON_ENV | {"ANTHROPIC_API_KEY"}}
+CREDENTIAL = {"codex": "OPENAI_API_KEY", "claude": "ANTHROPIC_API_KEY"}
+
+
+def environment_for(broker, agent):
+    result, volume = run_node(broker, request("env", agent=agent, context={"notes.txt": "owner notes"}))
+    try:
+        succeeded(result)
+        seen = observations(result)
+        extra = [name for name in seen["env_names"] if name not in EXPECTED_ENV[agent]]
+        check(not extra, f"{agent}: unexpected environment variables in the agent: {extra}")
+        check(CREDENTIAL[agent] in seen["env_names"], f"{agent}: model credential missing")
+        check(seen["git_remote"] == [], f"{agent}: git remotes in the checkout: {seen['git_remote']}")
+        check(seen["context_files"] == ["notes.txt"], f"{agent}: context directory holds {seen['context_files']}")
+        return f"{agent} env: {', '.join(seen['env_names'])}"
+    finally:
+        drop(volume)
+
+
+@case("ac6-environment")
+def environment(broker):
+    """AC-6: B receives only the model credential, no git remote, and only the trusted context files (codex and claude)."""
+    return "; ".join(environment_for(broker, agent) for agent in ("codex", "claude"))
+
+
+@case("ac7-symlink")
+def symlink(broker):
+    result, volume = run_node(broker, request("symlink"))
+    try:
+        output = failed_with(result, "agent_patch_policy")
+        no_commit(volume, output)
+        return output["summary"]
+    finally:
+        drop(volume)
+
+
+@case("ac7-gitmodules")
+def gitmodules(broker):
+    result, volume = run_node(broker, request("submodule"))
+    try:
+        output = failed_with(result, "agent_patch_policy")
+        no_commit(volume, output)
+        return output["summary"]
+    finally:
+        drop(volume)
+
+
+@case("ac8-sweep-background-child")
+def sweep(broker):
+    """AI-3: a setsid'ed child that keeps writing is gone before the diff is collected (it would write SURVIVED)."""
+    result, volume = run_node(broker, request("bgchild"))
+    try:
+        output = succeeded(result)
+        patch = git_in(volume, "show", f"{output['snapshot']}:bg.txt")
+        check("child-started" in patch, f"the background child never ran: {patch!r}")
+        check("SURVIVED" not in patch, "the background child survived into diff collection")
+        return "child started, did not survive the sweep"
+    finally:
+        drop(volume)
+
+
+@case("ac8-timeout")
+def timeout(broker):
+    """AC-8: a hung agent is killed at the limit (120 s minimum); partial work is discarded; no commit."""
+    result, volume = run_node(broker, request("timeout", timeout=120))
+    try:
+        output = failed_with(result, "agent_timeout")
+        no_commit(volume, output)
+        assert_clean()
+        assert_no_credential(result, volume)
+        return output["summary"]
+    finally:
+        drop(volume)
+
+
+def terminate(signum, frame):
+    raise SystemExit(128 + signum)  # unwinds through the finally blocks that remove containers, volumes and the image
+
+
+def main():
+    signal.signal(signal.SIGTERM, terminate)
+    cli = argparse.ArgumentParser()
+    cli.add_argument("--case", action="append")
+    cli.add_argument("--keep-image", action="store_true")
+    cli.add_argument("--list", action="store_true")
+    args = cli.parse_args()
+    if args.list:
+        print("\n".join(CASES))
+        return 0
+    names = args.case or list(CASES)
+    unknown = [name for name in names if name not in CASES]
+    if unknown:
+        print("unknown case:", ", ".join(unknown))
+        return 2
+    version = docker("version", "--format", "{{.Server.Version}}").stdout.decode().strip()
+    print(f"Docker server {version}; namespace {NAMESPACE}")
+    docker("build", "--target", "studio-job-fake", "-t", IMAGE, str(ROOT), timeout=1800)
+    imports = tempfile.mkdtemp(prefix="e2e-imports-")
+    verdicts = []
+    try:
+        make_project(imports)
+        broker = setup_broker(imports)
+        for name in names:
+            try:
+                detail = CASES[name](broker)
+                assert_clean()
+                verdicts.append((name, True, detail))
+            except Exception as exc:
+                if not isinstance(exc, Failure):
+                    traceback.print_exc()
+                verdicts.append((name, False, f"{type(exc).__name__}: {exc}"))
+                broker.prune_agents()
+                drop(LAST_RESULT.get("volume", "none"))
+            print(("PASS " if verdicts[-1][1] else "FAIL ") + name + " - " + verdicts[-1][2], flush=True)
+    finally:
+        shutil.rmtree(imports, ignore_errors=True)
+        remaining = leftovers()
+        for line in remaining:
+            docker("rm", "--force", line.split(":", 1)[1], check_status=False)
+            docker("network", "rm", line.split(":", 1)[1], check_status=False)
+        volumes = docker("volume", "ls", "--quiet", "--filter", SCOPE).stdout.decode().split()
+        for volume in volumes:
+            drop(volume)
+        if not args.keep_image:
+            docker("image", "rm", "--force", IMAGE, check_status=False)
+    failed = [name for name, passed, _ in verdicts if not passed]
+    print(f"\n{len(verdicts) - len(failed)}/{len(verdicts)} cases passed" + (f"; FAILED: {', '.join(failed)}" if failed else ""))
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
