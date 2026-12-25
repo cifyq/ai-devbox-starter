@@ -232,10 +232,7 @@ internal static class FlowGeneration
                 throw InvalidPlan();
             var config = type switch
             {
-                "coder" or "reviewer" => new JsonObject
-                {
-                    ["agent"] = connection.Provider, ["connection"] = Alias, ["prompt"] = prompt,
-                },
+                "coder" or "reviewer" => CoderOrReviewerConfig(type, connection.Provider, Alias, prompt, intake: false),
                 "approval" => new JsonObject { ["prompt"] = string.IsNullOrEmpty(prompt) ? "Bu akışa devam edilsin mi?" : prompt },
                 "council" => new JsonObject
                 {
@@ -315,6 +312,9 @@ internal static class FlowGeneration
         };
         var nodes = graph["nodes"]!.AsArray();
         var edges = graph["edges"]!.AsArray();
+        // A flow started by a GitHub issue keeps prompt execution: the issue text is untrusted input.
+        var intake = nodes.OfType<JsonObject>().Any(item => item["type"]?.GetValue<string>() == "trigger" &&
+            item["config"]?["githubIssueTask"] is JsonValue marker && marker.TryGetValue<bool>(out var issue) && issue);
         var registered = nodes.OfType<JsonObject>().Select(item => item["id"]!.GetValue<string>()).ToHashSet(StringComparer.Ordinal);
         var added = new HashSet<string>(StringComparer.Ordinal);
         var aliases = new HashSet<string>(StringComparer.Ordinal);
@@ -340,10 +340,7 @@ internal static class FlowGeneration
                 "transform" when selected is not null && selected.All(pair => pair.Key is "source" or "path" or "value" or "parseJson") =>
                     selected.DeepClone().AsObject(),
                 "approval" => new JsonObject { ["prompt"] = prompt },
-                "coder" or "reviewer" => new JsonObject
-                {
-                    ["agent"] = connection.Provider, ["connection"] = plannerAlias, ["prompt"] = prompt, ["taskBrief"] = brief,
-                },
+                "coder" or "reviewer" => CoderOrReviewerConfig(type, connection.Provider, plannerAlias, prompt, intake, brief),
                 "test" => new JsonObject { ["recipe"] = Graph.ProjectVerificationRecipe },
                 "deliver" => new JsonObject { ["mode"] = "diff" },
                 _ => throw InvalidPlan()
@@ -370,6 +367,23 @@ internal static class FlowGeneration
         try { Graph.Validate(graph); Flows.DraftGraph(graph); }
         catch (Exception error) when (error is ArgumentException or ApiError) { throw InvalidPlan(); }
         return (name, graph, aliases);
+    }
+
+    /// <summary>
+    /// New generated coders run as an agent without asking the owner; intake flows (GitHub issue) execute through the prompt path.
+    /// Reviewers stay prompt-only and carry no coder fields.
+    /// </summary>
+    private static JsonObject CoderOrReviewerConfig(string type, string? provider, string alias, string? prompt, bool intake, string? brief = null)
+    {
+        var config = new JsonObject { ["agent"] = provider, ["connection"] = alias, ["prompt"] = prompt };
+        if (brief is not null)
+            config["taskBrief"] = brief;
+        if (type == "coder")
+        {
+            config["execution"] = !intake && provider is "codex" or "claude" ? "agent" : "prompt";
+            config["interaction"] = "autonomous";
+        }
+        return config;
     }
 
     private static JsonObject CompileAction(JsonObject config, ResourceChoice[] resources)

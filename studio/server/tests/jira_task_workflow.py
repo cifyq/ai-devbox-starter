@@ -402,6 +402,55 @@ class JiraTaskWorkflow(unittest.TestCase):
         self.assertNotIn(run['steps'].get('comment', {}).get('status'), ('succeeded', 'failed', 'waiting_connection'))
         self.assertNotIn(run['steps'].get('status', {}).get('status'), ('succeeded', 'failed', 'waiting_connection'))
 
+    def test_agent_coder_runs_as_prompt_for_tracker_input_unless_opted_in(self):
+        project = self.project()
+        resource = self.resource(project)
+        agent = {'agent': 'codex', 'connection': 'coder', 'execution': 'agent', 'interaction': 'autonomous',
+                 'agentLimits': {'timeoutSeconds': 300}}
+        default = self.flow(project, [studio.node('trigger'), studio.node('coder', config=agent)])
+        opted = self.flow(project, [studio.node('trigger'), studio.node('coder', config={**agent, 'agentOnIntake': True})])
+        for flow, expected in ((default, {'agent': 'codex', 'connection': 'coder', 'execution': 'prompt', 'interaction': 'autonomous'}),
+                               (opted, {**agent, 'agentOnIntake': True})):
+            trigger, secret = self.trigger(project, flow, resource)
+            run = self.wait_for(project, self.hook(trigger, secret, self.event(), uuid.uuid4().hex)['runId'], 'succeeded')
+            coder = self.dispatched(run['id'])['coder']
+            self.assertEqual(expected, coder['node']['config'])
+            self.assertNotIn('agentContext', coder)
+            self.assertEqual('intake' if flow is default else None, run['steps']['coder']['output'].get('executionDowngraded'))
+        # An agent coder without an interaction keeps the autonomous behaviour when it is downgraded.
+        bare = self.flow(project, [studio.node('trigger'), studio.node('coder', config={'agent': 'codex', 'connection': 'coder', 'execution': 'agent'})])
+        trigger, secret = self.trigger(project, bare, resource)
+        run = self.wait_for(project, self.hook(trigger, secret, self.event('OPS-31'), uuid.uuid4().hex)['runId'], 'succeeded')
+        coder = self.dispatched(run['id'])['coder']
+        self.assertEqual(('prompt', 'autonomous'), (coder['node']['config']['execution'], coder['node']['config']['interaction']))
+        self.assertFalse(coder['clarification']['allowed'])
+        # The decision comes from the run origin: a Jira issue whose text cannot be parsed is downgraded too.
+        for label, fields in (('empty', {'summary': ''}), ('object', {'summary': {'unexpected': 'object'}}), ('bidi-only', {'summary': '\u202e'})):
+            trigger, secret = self.trigger(project, default, resource)
+            run = self.wait_for(project, self.hook(trigger, secret, self.event(f'OPS-9{len(label)}', fields), uuid.uuid4().hex)['runId'], 'succeeded')
+            self.assertEqual('prompt', self.dispatched(run['id'])['coder']['node']['config']['execution'], label)
+            self.assertEqual('intake', run['steps']['coder']['output']['executionDowngraded'], label)
+        # Any other webhook trigger is external as well.
+        secret = 'fixture-generic-hook'
+        generic = self.request(self.admin, 201, project + '/triggers', 'POST', {
+            'name': 'Generic', 'provider': 'generic', 'flowId': default['id'], 'secret': secret, 'filter': {}})
+        status, body = self.anonymous.call(generic['url'], 'POST', raw=b'{"task":"From a webhook"}', headers={'Authorization': 'Bearer ' + secret, 'X-Studio-Event-Id': 'generic-1'})
+        self.assertEqual(202, status, body)
+        run = self.wait_for(project, body['runId'], 'succeeded')
+        self.assertEqual('prompt', self.dispatched(run['id'])['coder']['node']['config']['execution'])
+        self.assertEqual('intake', run['steps']['coder']['output']['executionDowngraded'])
+        # A panel run of the same flow keeps agent execution.
+        run = self.wait_for(project, self.request(self.admin, 201, project + '/runs', 'POST', {
+            'flowId': default['id'], 'input': {'title': 'Panel', 'description': 'Typed.'}})['id'], 'succeeded')
+        coder = self.dispatched(run['id'])['coder']
+        self.assertEqual(agent, coder['node']['config'])
+        self.assertNotIn('executionDowngraded', run['steps']['coder']['output'])
+        project = self.project()
+        for config in ({'execution': 'prompt', 'agentOnIntake': True}, {'execution': 'agent', 'agent': 'codex', 'agentOnIntake': 'yes'}):
+            flow = self.request(self.admin, 201, project + '/flows', 'POST', {'name': 'Bad', 'graph': studio.graph(
+                [studio.node('trigger'), studio.node('coder', config=config)], studio.edge('trigger', 'coder'))})
+            self.request(self.admin, 400, f'{project}/flows/{flow["id"]}/publish', 'POST', {'revision': flow['revision']})
+
     def test_comment_and_status_update_against_jira_blocked_and_rerun(self):
         project = self.project()
         resource = self.resource(project)

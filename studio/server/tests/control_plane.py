@@ -1309,7 +1309,7 @@ class ControlPlane(unittest.TestCase):
         nodes = draft['graph']['nodes']
         self.assertEqual(['trigger', 'coder', 'test', 'reviewer', 'approval', 'deliver'], [node['type'] for node in nodes])
         self.assertEqual({
-            'agent': 'claude', 'connection': 'planner-agent', 'model': 'fixture-model', 'prompt': 'Implement WeatherForecast.',
+            'agent': 'claude', 'execution': 'agent', 'interaction': 'autonomous', 'connection': 'planner-agent', 'model': 'fixture-model', 'prompt': 'Implement WeatherForecast.',
             'taskBrief': body['brief'],
         }, nodes[1]['config'])
         self.assertEqual({'recipe': 'project'}, nodes[2]['config'])

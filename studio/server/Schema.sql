@@ -310,3 +310,4 @@ CREATE TABLE IF NOT EXISTS studio_run_clarifications (
     PRIMARY KEY (run_id,node_id,round),
     UNIQUE (run_id,request_id)
 );
+ALTER TABLE studio_run_clarifications ALTER COLUMN answered_by DROP NOT NULL;

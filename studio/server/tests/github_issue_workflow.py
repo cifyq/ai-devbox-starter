@@ -126,7 +126,7 @@ class GitHubIssueWorkflow(unittest.TestCase):
         })
         reviewer = self.connection(project, 'project-reviewer', 'claude')
         writer = self.connection(project, 'project-delivery', 'github')
-        steps = [self.starting_node(), studio.node('coder', config={'agent': 'codex'}), studio.node('test'),
+        steps = [self.starting_node(), studio.node('coder', config={'agent': 'codex', 'execution': 'agent', 'interaction': 'autonomous'}), studio.node('test'),
                  studio.node('reviewer', config={'agent': 'claude'}), studio.node('deliver', config={'mode': 'draft-pr'})]
         graph = studio.graph(steps, *(studio.edge(before['id'], after['id']) for before, after in zip(steps, steps[1:])))
         flow, _ = self.flow(project, graph, {'claude': reviewer, 'delivery': writer})
@@ -181,6 +181,9 @@ class GitHubIssueWorkflow(unittest.TestCase):
             self.assertEqual(expected_input, call['input'])
             self.assertEqual(identity, call['githubIssue'])
             self.assertEqual(SOURCE, call['source'])
+        # An issue-started run never gives the issue text to an agent-mode coder.
+        self.assertEqual('prompt', actual[0]['node']['config']['execution'])
+        self.assertEqual('intake', run['steps']['coder']['output']['executionDowngraded'])
         self.assertTrue(run['steps']['deliver']['output']['draft'])
         self.assertEqual(f'https://github.com/{REPOSITORY}/pull/62', run['steps']['deliver']['output']['pullRequestUrl'])
         self.request(self.admin, 409, f'{project}/runs/{run["id"]}/restart', 'POST', {'requestId': str(uuid.uuid4())})

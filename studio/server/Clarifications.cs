@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using Npgsql;
+using Studio.Engine;
 
 namespace Studio.Server;
 
@@ -27,7 +28,7 @@ internal static partial class Clarifications
     internal sealed record AnswerRequest(Guid RequestId, string? NodeId, Guid? GateToken, int? Round, string? OptionId, string? Text);
 
     public static bool Eligible(RunQueue.Claim claim, JsonObject node, ReviewRepair.Request? repair, StagingRepair.Checkout? staging) =>
-        node["type"]?.GetValue<string>() == "coder" && repair is null && staging is null &&
+        node["type"]?.GetValue<string>() == "coder" && repair is null && staging is null && !Graph.IsAutonomous(node) &&
         ReviewRepair.CanReplayRole(claim.AgentProfiles, node["id"]!.GetValue<string>());
 
     public static async Task<State> Load(Store store, Guid runId, string nodeId, bool eligible, CancellationToken ct)
@@ -71,6 +72,8 @@ internal static partial class Clarifications
     }
 
     internal const string UnsupportedSource = "unsupported_operation";
+    internal const string AutoActor = "Studio (otomatik mod)";
+    internal const string AutoExplainText = "Proje sahibi otomatik modda: bulguyu en iyi bildiğin şekilde, görevin amacına uygun biçimde uygula. Uygulayamadığın kısmı raporla.";
     private const string SkipOption = "skip-finding";
     private const string ExplainOption = "explain";
     private const string ExplainLabel = "Açıklayacağım";
@@ -139,9 +142,34 @@ internal static partial class Clarifications
         await using var db = await store.Open(ct);
         foreach (var id in reviewers)
             if ((await History(db, claim.Run.Id, id, ct)).Any(item => Text(item.Question["source"]) == ReviewRepair.QuestionSource &&
-                Text(item.Answer["optionId"]) == SkipOption))
+                Text(item.Answer["optionId"]) == SkipOption && item.Answer["auto"] is null))
                 trusted.Add(id);
         return trusted;
+    }
+
+    /// <summary>
+    /// Autonomous mode: stores, once per reviewer node, the automatic "explain" answer for a correction that reported it cannot implement the findings.
+    /// Returns false when this reviewer already received one (or the round budget is spent), so the second report stops the run as before.
+    /// The row is never a skip answer, so it cannot satisfy <see cref="OwnerSkippedReviewers"/>.
+    /// </summary>
+    public static async Task<bool> StoreAutoExplain(Store store, Guid runId, string reviewerId, JsonObject gate, CancellationToken ct)
+    {
+        await using var db = await store.Open(ct);
+        var history = await History(db, runId, reviewerId, ct);
+        if (history.Count >= MaxRounds || history.Any(item => Text(item.Question["source"]) == ReviewRepair.QuestionSource && item.Answer["auto"] is not null) ||
+            gate["clarification"] is not JsonObject asked || gate["round"] is not JsonValue roundValue || !roundValue.TryGetValue<int>(out var round) ||
+            Text(gate["gateToken"]) is not { } token || !Guid.TryParse(token, out var gateToken))
+            return false;
+        var question = (JsonObject)asked.DeepClone();
+        question["source"] = ReviewRepair.QuestionSource;
+        question["correctionRound"] = gate["correctionRound"]!.DeepClone();
+        question["findings"] = gate["findings"]?.DeepClone() ?? new JsonArray();
+        question["reason"] = gate["reason"]?.DeepClone();
+        var answer = new JsonObject { ["optionId"] = ExplainOption, ["text"] = AutoExplainText, ["actorId"] = null, ["auto"] = true };
+        return await db.Execute("""
+            INSERT INTO studio_run_clarifications(run_id,node_id,round,request_id,gate_token,question,answer,answered_by)
+            VALUES(@p0,@p1,@p2,@p3,@p4,@p5::jsonb,@p6::jsonb,NULL) ON CONFLICT DO NOTHING
+            """, ct, runId, reviewerId, round, Guid.NewGuid(), gateToken, question.ToJsonString(), answer.ToJsonString()) == 1;
     }
 
     /// <summary>Model-written text as one plain line: whitespace collapsed, control and format characters removed.</summary>
@@ -264,10 +292,10 @@ internal static partial class Clarifications
     public static async Task<List<AnsweredRound>> History(NpgsqlConnection db, Guid runId, string? nodeId, CancellationToken ct) =>
         await db.Query("""
             SELECT c.round,c.question::text,c.answer::text,u.username,c.answered_at,c.node_id
-            FROM studio_run_clarifications c JOIN studio_users u ON u.id=c.answered_by
+            FROM studio_run_clarifications c LEFT JOIN studio_users u ON u.id=c.answered_by
             WHERE c.run_id=@p0 AND (@p1::text IS NULL OR c.node_id=@p1) ORDER BY c.node_id,c.round
             """, row => new AnsweredRound(row.GetString(5), row.GetInt32(0), row.Object(1), Label(row.Object(1), row.Object(2)),
-                row.GetString(3), row.GetDateTime(4)), ct, runId, nodeId);
+                row.IsDBNull(3) ? AutoActor : row.GetString(3), row.GetDateTime(4)), ct, runId, nodeId);
 
     private static JsonObject Label(JsonObject question, JsonObject stored)
     {
@@ -281,6 +309,8 @@ internal static partial class Clarifications
         }
         if (Text(stored["text"]) is { } text)
             answer["text"] = text;
+        if (stored["auto"] is JsonValue auto && auto.TryGetValue<bool>(out var automatic) && automatic)
+            answer["auto"] = true;
         return answer;
     }
 

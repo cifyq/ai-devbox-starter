@@ -96,8 +96,21 @@ internal sealed class RunWorker(RunQueue queue, ActionOperations actions, Subflo
                 if (ReviewRepair.CanAskOwner(steps, repair, type, result, claim.AgentProfiles))
                 {
                     var state = await Clarifications.Load(store, claim.Run.Id, repair.OwnerId, eligible: true, lease.Token);
-                    if (Clarifications.RepairGate(repair.Request, result, ReviewRepair.OffersSkip(steps, repair), state) is { } gate)
-                        transition = ReviewRepair.AskOwner(steps, repair, result, gate);
+                    var autonomous = Graph.IsAutonomous(claim.Graph["nodes"]!.AsArray().OfType<JsonObject>()
+                        .FirstOrDefault(item => item["id"]?.GetValue<string>() == repair.Request.CoderId));
+                    if (Clarifications.RepairGate(repair.Request, result, !autonomous && ReviewRepair.OffersSkip(steps, repair), state) is { } gate)
+                    {
+                        if (!autonomous)
+                            transition = ReviewRepair.AskOwner(steps, repair, result, gate);
+                        else if (await Clarifications.StoreAutoExplain(store, claim.Run.Id, repair.OwnerId, gate, lease.Token))
+                        {
+                            // The owner chose autonomous mode: answer "explain" once per reviewer and retry within the round limit.
+                            ReviewRepair.AskOwner(steps, repair, result, gate);
+                            ReviewRepair.ResumeAfterAnswer(steps, repair.OwnerId, new ReviewRepair.OwnerDecision(false, Clarifications.AutoActor,
+                                Guid.Empty, gate["round"]!.GetValue<int>(), null));
+                            transition = new ReviewRepair.Transition("queued");
+                        }
+                    }
                 }
                 transition ??= ReviewRepair.Advance(steps, repair, type, result, claim.Graph, claim.AgentProfiles);
                 (next, error) = transition;
@@ -416,15 +429,18 @@ internal sealed class RunWorker(RunQueue queue, ActionOperations actions, Subflo
             var reviewed = claim.Run.Steps.Where(pair => trusted.Contains(pair.Key)).Select(pair => pair.Value?["output"]).OfType<JsonObject>()
                 .Where(output => output["skippedFindings"] is JsonArray).Select(output => ReviewRepair.Snapshot(output)).FirstOrDefault(item => item is not null) ??
                 (suggested.Count == 0 ? null : suggested[0]);
-            var original = config["body"] is JsonValue text && text.TryGetValue<string>(out var configured) ? configured : $"Reviewed Studio snapshot `{reviewed}`.";
+            var shown = reviewed ?? DeliveredCoderSnapshot(claim.Graph, claim.Run.Steps);
+            var original = config["body"] is JsonValue text && text.TryGetValue<string>(out var configured) ? configured : $"Reviewed Studio snapshot `{shown}`.";
             var skipped = reviewed is not null ? SkippedFindingsSection(claim.Run.Steps, trusted, MaxPullRequestBody - original.Length) : null;
-            var suggestions = SuggestionsSection(claim.Run.Steps, claim.Graph, suggested, Math.Min(MaxPullRequestBody - original.Length - (skipped?.Length ?? 0), MaxSuggestionsSection));
-            if (reviewed is not null && (skipped is not null || suggestions is not null))
+            var unsupported = NotImplementedSection(claim.Run.Steps, claim.Graph, MaxPullRequestBody - original.Length - (skipped?.Length ?? 0));
+            var suggestions = SuggestionsSection(claim.Run.Steps, claim.Graph, suggested,
+                Math.Min(MaxPullRequestBody - original.Length - (skipped?.Length ?? 0) - (unsupported?.Length ?? 0), MaxSuggestionsSection));
+            if (reviewed is not null && (skipped is not null || suggestions is not null) || unsupported is not null)
             {
                 node = node.DeepClone().AsObject();
                 config = node["config"] as JsonObject ?? new JsonObject();
                 node["config"] = config;
-                config["body"] = original + skipped + suggestions;
+                config["body"] = original + (reviewed is not null ? skipped : null) + unsupported + (reviewed is not null ? suggestions : null);
             }
         }
         var result = await ExecuteRemote(claim, node, config, completed, ct, recheckMerge: recheck || stagingRecheck,
@@ -476,6 +492,83 @@ internal sealed class RunWorker(RunQueue queue, ActionOperations actions, Subflo
         foreach (var finding in findings)
         {
             var line = "\n- " + finding;
+            if (section.Length + line.Length > limit)
+                break;
+            section.Append(line);
+        }
+        return section.Length > header ? section.ToString() : null;
+    }
+
+    /// <summary>
+    /// True when the run was started by an external event (webhook, GitHub issue, tracker key pull) rather than by a member from the panel or API,
+    /// or by a schedule. Decided from the stored origin, never from whether the intake text could be parsed. Subflow children and restarts keep the origin.
+    /// </summary>
+    internal static bool ExternalOrigin(JsonObject trigger) =>
+        trigger["provider"] is not JsonValue provider || !provider.TryGetValue<string>(out var name) || name is not ("manual" or "schedule") ||
+        trigger.ContainsKey("githubIssue") || trigger.ContainsKey("taskIdentity") || trigger.ContainsKey("intake");
+
+    /// <summary>The snapshot of the last coder step that recorded one, for a default body when no reviewer snapshot is known.</summary>
+    private static string? DeliveredCoderSnapshot(JsonObject graph, JsonObject steps) =>
+        graph["nodes"]!.AsArray().OfType<JsonObject>().Where(item => item["type"]?.GetValue<string>() == "coder")
+            .Select(item => ReviewRepair.Snapshot(steps[item["id"]!.GetValue<string>()]?["output"] as JsonObject)).LastOrDefault(item => item is not null);
+
+    private const int MaxAgentContextBytes = 256 * 1024;
+
+    /// <summary>
+    /// Plain-text context files for an agent coder: findings.json (correction round, findings, merge-conflict snapshots) and
+    /// answers.json (owner answers including the automatic explain). Both are copies of what the dispatch already carries.
+    /// </summary>
+    internal static JsonObject AgentContext(JsonObject body, ReviewRepair.Request? repair)
+    {
+        var files = new JsonObject();
+        if (repair is not null)
+            files["findings.json"] = new JsonObject
+            {
+                ["correctionRound"] = repair.Round, ["expectedSnapshot"] = repair.ExpectedSnapshot,
+                ["findings"] = new JsonArray(repair.Findings.Select(item => (JsonNode)Clarifications.Collapse(item, 2000)).ToArray()),
+                ["mergeConflict"] = repair.MergeConflict is { } conflict
+                    ? new JsonObject { ["reviewedSnapshot"] = conflict.ReviewedSnapshot, ["targetSnapshot"] = conflict.TargetSnapshot } : null
+            }.ToJsonString(Api.JsonOptions);
+        var answers = new JsonObject();
+        if (body["clarification"]?["answers"] is JsonArray asked && asked.Count > 0)
+            answers["clarifications"] = asked.DeepClone();
+        if (body["repairClarification"] is JsonObject explained)
+            answers["repairClarification"] = explained.DeepClone();
+        if (answers.Count > 0)
+            files["answers.json"] = answers.ToJsonString(Api.JsonOptions);
+        return Encoding.UTF8.GetByteCount(files.ToJsonString()) <= MaxAgentContextBytes ? files : new JsonObject();
+    }
+
+    private const int MaxNotImplementedSection = 4000;
+
+    /// <summary>
+    /// The pull request body section for operations a coder step reported as unsupported by Studio (and parts it did not implement).
+    /// Only succeeded coder-type nodes contribute; unique entries of up to 300 characters; null when none or no room.
+    /// </summary>
+    internal static string? NotImplementedSection(JsonObject steps, JsonObject graph, int limit)
+    {
+        limit = Math.Min(limit, MaxNotImplementedSection);
+        var items = new List<string>();
+        foreach (var node in graph["nodes"]!.AsArray().OfType<JsonObject>().Where(item => item["type"]?.GetValue<string>() == "coder"))
+        {
+            if (steps[node["id"]!.GetValue<string>()] is not JsonObject step || step["status"]?.GetValue<string>() != "succeeded" ||
+                step["output"] is not JsonObject output)
+                continue;
+            if (output["unsupportedOperations"] is JsonArray operations)
+                foreach (var entry in operations.OfType<JsonObject>())
+                    items.Add(entry["operation"] is JsonValue operation && operation.TryGetValue<string>(out var text) ? text : "");
+            if (output["notImplemented"] is JsonValue missing && missing.TryGetValue<string>(out var note))
+                items.Add(note);
+        }
+        var unique = items.Select(item => Clarifications.Collapse(item, 300)).Where(item => item.Length > 0)
+            .Distinct(StringComparer.Ordinal).ToArray();
+        if (unique.Length == 0)
+            return null;
+        var section = new StringBuilder("\n\nNot implemented (unsupported by Studio):");
+        var header = section.Length;
+        foreach (var item in unique)
+        {
+            var line = "\n- " + item;
             if (section.Length + line.Length > limit)
                 break;
             section.Append(line);
@@ -565,6 +658,19 @@ internal sealed class RunWorker(RunQueue queue, ActionOperations actions, Subflo
         var tracker = issue is null ? TrackerTask.FromRun(claim.Run) : null;
         var input = issue?.Input() ?? (tracker is not null && type is "council" or "coder" or "test" or "reviewer" or "staff" or "agent"
             ? tracker.Input() : claim.Run.Input);
+        // Untrusted intake text (tracker task or GitHub issue) never reaches an agent-mode coder unless the node opts in.
+        var downgraded = type == "coder" && Graph.IsAgentExecution(node) && node["config"]?["agentOnIntake"]?.GetValue<bool>() != true &&
+            ExternalOrigin(claim.Run.Trigger);
+        if (downgraded)
+        {
+            node = node.DeepClone().AsObject();
+            var coderConfig = node["config"]!.AsObject();
+            coderConfig["execution"] = "prompt";
+            coderConfig.Remove("agentLimits");
+            // Agent coders cannot ask, so a downgraded one keeps that behaviour unless the node says otherwise.
+            coderConfig["interaction"] ??= "autonomous";
+            config = coderConfig;
+        }
         SourceSpec? source = null;
         var sourceData = claim.Run.Source;
         if (staging is not null)
@@ -789,6 +895,8 @@ internal sealed class RunWorker(RunQueue queue, ActionOperations actions, Subflo
         if (type == "coder" && repair is { MergeConflict: null } && staging is null &&
             await Clarifications.RepairPayload(store, claim.Run.Id, repair, ct) is { } explained)
             body["repairClarification"] = explained;
+        if (type == "coder" && Graph.IsAgentExecution(node) && AgentContext(body, repair) is { Count: > 0 } agentContext)
+            body["agentContext"] = agentContext;
         if (type == "deliver" && ReviewOverride(claim.Graph, completed, await Clarifications.OwnerSkippedReviewers(store, claim, ct)) is { } reviewOverride)
             body["reviewOverride"] = reviewOverride;
         if (type == "staff")
@@ -840,6 +948,8 @@ internal sealed class RunWorker(RunQueue queue, ActionOperations actions, Subflo
         if (status is not ("succeeded" or "failed" or "waiting_connection" or "waiting_approval"))
             throw new DispatchUncertain();
         var output = result!["output"];
+        if (downgraded && output is JsonObject downgradedOutput)
+            downgradedOutput["executionDowngraded"] = "intake";
         if (status == "waiting_approval" && (type == "coder" || Clarifications.KindOf(output) == Clarifications.Kind))
         {
             // Only an eligible coder may ask, and only a valid question becomes a gate.

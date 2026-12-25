@@ -461,6 +461,54 @@ public static class Graph
         return definition;
     }
 
+    public const int MinAgentTimeoutSeconds = 120, MaxAgentTimeoutSeconds = 1500;
+    public const double MinAgentBudgetUsd = 0.5, MaxAgentBudgetUsd = 50;
+
+    /// <summary>True when the coder is autonomous: it asks for it, or runs in agent execution (which cannot ask in v1). Otherwise absent means ask.</summary>
+    public static bool IsAutonomous(JsonObject? node) =>
+        Text(node?["type"]) == "coder" && (Text((node?["config"] as JsonObject)?["interaction"]) == "autonomous" || IsAgentExecution(node));
+
+    public static bool IsAgentExecution(JsonObject? node) =>
+        Text(node?["type"]) == "coder" && Text((node?["config"] as JsonObject)?["execution"]) == "agent";
+
+    private static void CheckCoderExecution(string type, string id, JsonObject config)
+    {
+        if (config.ContainsKey("agentOnIntake") && (type != "coder" || Text(config["execution"]) != "agent" ||
+            config["agentOnIntake"] is not JsonValue flag || !flag.TryGetValue<bool>(out _)))
+            throw Invalid($"Node {id} may only set a boolean agentOnIntake on a coder with agent execution.");
+        var known = new[] { "execution", "interaction", "agentLimits" }.Where(config.ContainsKey).ToArray();
+        if (known.Length == 0)
+            return;
+        if (type != "coder")
+            throw Invalid($"Node {id} cannot use {known[0]}; only coder nodes do.");
+        if (config.ContainsKey("execution") && Text(config["execution"]) is not ("agent" or "prompt"))
+            throw Invalid($"Coder {id} execution must be \"agent\" or \"prompt\".");
+        if (config.ContainsKey("interaction") && Text(config["interaction"]) is not ("autonomous" or "ask"))
+            throw Invalid($"Coder {id} interaction must be \"autonomous\" or \"ask\".");
+        var agent = Text(config["execution"]) == "agent";
+        if (agent && Text(config["interaction"]) == "ask")
+            throw Invalid($"Coder {id} with agent execution cannot ask the owner; use autonomous interaction.");
+        if (config.ContainsKey("agentLimits"))
+        {
+            if (!agent)
+                throw Invalid($"Coder {id} uses agent limits only with agent execution.");
+            if (config["agentLimits"] is not JsonObject limits || limits.Any(pair => pair.Key is not ("timeoutSeconds" or "maxBudgetUsd")))
+                throw Invalid($"Coder {id} agent limits may only set timeoutSeconds and maxBudgetUsd.");
+            if (limits.ContainsKey("timeoutSeconds") && (limits["timeoutSeconds"] is not JsonValue timeout ||
+                !timeout.TryGetValue<int>(out var seconds) || seconds < MinAgentTimeoutSeconds || seconds > MaxAgentTimeoutSeconds))
+                throw Invalid($"Coder {id} agent timeout must be an integer from {MinAgentTimeoutSeconds} to {MaxAgentTimeoutSeconds} seconds.");
+            if (limits.ContainsKey("maxBudgetUsd") && (limits["maxBudgetUsd"] is not JsonValue budget ||
+                !budget.TryGetValue<double>(out var usd) || !(usd >= MinAgentBudgetUsd && usd <= MaxAgentBudgetUsd)))
+                throw Invalid($"Coder {id} agent budget must be a number from {MinAgentBudgetUsd} to {MaxAgentBudgetUsd} USD.");
+        }
+        if (!agent)
+            return;
+        if (Text(config["agent"]) is not ("codex" or "claude"))
+            throw Invalid($"Coder {id} with agent execution must use the codex or claude agent.");
+        if (new[] { "profile", "profileId", "profileRevision", "profileBindings", "mcpServers" }.Any(config.ContainsKey))
+            throw Invalid($"Coder {id} with agent execution cannot use an agent profile or MCP servers.");
+    }
+
     private static void CheckConfiguration(string type, string id, JsonObject config)
     {
         if (config.ContainsKey("githubIssueTask") && (type != "trigger" ||
@@ -472,6 +520,7 @@ public static class Graph
         if (config.ContainsKey("repositoryRef") && (type != "trigger" || !config.ContainsKey("repositoryGrantId") ||
             Text(config["repositoryRef"]) is not { Length: > 0 and <= 256 }))
             throw Invalid($"Node {id} needs a repository grant and valid reference.");
+        CheckCoderExecution(type, id, config);
         if (type == "staff")
         {
             if (!Guid.TryParse(Text(config["profileId"]), out var profileId) || profileId == Guid.Empty ||
