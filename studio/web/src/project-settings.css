@@ -6,7 +6,7 @@
 }
 
 .project-settings-page > .page-title { margin-bottom: 10px; }
-.project-settings-source { display: grid; gap: 16px; padding: clamp(16px, 2.4vw, 28px); }
+.project-settings-source { display: grid; gap: var(--space-4); padding: var(--space-5); }
 .project-settings-source-header, .project-settings-members-header {
   display: flex;
   justify-content: space-between;
@@ -15,21 +15,20 @@
   gap: 12px;
 }
 .project-settings-source-title { display: flex; flex: 1 1 260px; gap: 12px; min-width: 0; align-items: flex-start; }
-.project-settings-source-title h2 { font-size: .88rem; color: var(--muted); }
+.project-settings-source-title h2 { font-size: var(--text-body); font-weight: 600; color: var(--muted); }
 .project-settings-source-icon {
   display: grid;
   flex: none;
   place-items: center;
   width: 42px;
   height: 42px;
-  border: 1px solid var(--green-border);
   border-radius: var(--radius);
   color: var(--green-ink);
   background: var(--green-surface);
 }
 .project-settings-repository {
-  font-size: clamp(1.2rem, 2.2vw, 1.65rem);
-  font-weight: 720;
+  font-size: 1.25rem;
+  font-weight: 600;
   letter-spacing: -.025em;
   line-height: 1.3;
   overflow-wrap: anywhere;
@@ -45,30 +44,25 @@
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 4px 16px;
-  padding: 8px 12px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
+  padding: var(--space-3) 0 0;
+  border-top: 1px solid var(--line);
   color: var(--muted);
-  background: var(--paper);
-  font-size: .88rem;
+  font-size: .8125rem;
 }
 .project-settings-workflow-note > p { flex: 1 1 320px; }
 .project-settings-page [data-slot='button'], .project-settings-workflow-note .text-button {
-  min-height: 44px;
+  min-height: 38px;
   white-space: normal;
   text-align: center;
 }
 .project-settings-source-editor {
-  padding-top: 16px;
+  padding-top: var(--space-4);
   border-top: 1px solid var(--line);
   max-width: 650px;
 }
+.project-settings-page .panel > .stack-compact > h3, .project-settings-source-editor h3 { font-size: .95rem; }
 .project-settings-source .feedback { margin: 0; }
-.project-settings-advanced {
-  padding: 2px 12px 8px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-}
+.project-settings-advanced { padding: var(--space-2) 0 0; border-top: 1px solid var(--line); }
 .project-settings-page > details.panel { padding-block: 0; }
 .project-settings-page > details.panel > summary {
   min-height: 54px;
@@ -76,7 +70,7 @@
   font-size: 1rem;
   font-weight: 700;
 }
-.project-settings-page summary { min-height: 44px; padding-block: 11px; }
+.project-settings-page summary { min-height: 40px; padding-block: 8px; }
 .project-settings-page details[open] { padding-bottom: 16px; }
 .project-settings-page details[open] > summary { margin-bottom: 4px; }
 .project-settings-member-list { border-top: 1px solid var(--line); }
@@ -93,3 +87,8 @@
 .project-settings-member-identity, .project-settings-member-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
 .project-settings-member-identity strong { overflow-wrap: anywhere; }
 .project-settings-page .project-settings-remove { color: var(--error-ink); }
+
+@media (max-width: 560px) {
+  .project-settings-page [data-slot='button'], .project-settings-workflow-note .text-button { min-height: 44px; }
+  .project-settings-source { padding: var(--space-4); }
+}

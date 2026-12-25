@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { Activity, ArrowDownToLine, ArrowLeft, ArrowRight, Check, CircleDot, ExternalLink, History, Play, RotateCcw, Search, Square, X } from 'lucide-react'
+import { Activity, ArrowDownToLine, ArrowLeft, ArrowRight, Check, CircleAlert, CircleCheck, CircleDot, CircleX, ExternalLink, LoaderCircle, History, Play, RotateCcw, Search, Square, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { usesGitHubIssueTask, workflowRepository } from '@/lib/workflow-source'
 import type { Artifact, Bindings, ClarificationAnswer, ClarificationRecord, JiraIssuePreview, JiraPullRequest, Connection, CorrectionRecovery, Flow, GraphNode, Operation, Project, RepairEntry, Run, RunStatus, RunSummary, Source, Step, User } from './api'
@@ -33,7 +33,16 @@ function changedBindings(defaults: Bindings | undefined, next: Bindings) {
 }
 
 function Status({ status }: { status: string }) {
-  return <span className={`status-badge status-${status}`}><CircleDot size={13} aria-hidden="true" />{statuses[status] ?? status}</span>
+  return <span className={`status-badge status-${status}`}>{statuses[status] ?? status}</span>
+}
+
+function StateIcon({ state }: { state: string }) {
+  const props = { size: 18, 'aria-hidden': true } as const
+  if (state === 'succeeded') return <CircleCheck {...props} />
+  if (state === 'failed' || state === 'interrupted' || state === 'rejected') return <CircleX {...props} />
+  if (state === 'running' || state === 'repairing') return <LoaderCircle {...props} />
+  if (state.startsWith('waiting') || state.startsWith('awaiting')) return <CircleAlert {...props} />
+  return <CircleDot {...props} />
 }
 
 export type StartRunDraft = {
@@ -412,7 +421,7 @@ export function RunDetail({ project, user, runId, flows, connections, onConnecti
       <section className="run-summary" aria-label={delivery ? 'Görev durumu ve teslimat' : 'Görev durumu'}>
         <div className="run-summary-progress">
           <div role="status" aria-atomic="true" className="run-summary-status">
-            <h2 className={`run-state-title run-state-${runState}`}><CircleDot size={19} aria-hidden="true" />{statuses[runState]}</h2>
+            <h2 className={`run-state-title run-state-${runState}`}><StateIcon state={runState} />{statuses[runState]}</h2>
             {repairing && (runState !== 'repairing' || repairRound) && <p className="run-repair-note">
               {runState !== 'repairing' && 'Düzeltiliyor'}{runState !== 'repairing' && repairRound ? ' · ' : ''}{repairRound && `Düzeltme turu ${repairRound}`}
             </p>}
@@ -579,9 +588,9 @@ function RunStep({ id, node, step, runStatus, pending, clarifications, source, r
   const skipped = Array.isArray(stepOutput?.skippedFindings) ? stepOutput.skippedFindings.filter((item): item is string => typeof item === 'string' && Boolean(item.trim())) : []
   const decision = outputRecord(stepOutput?.ownerDecision)
   const status = state === 'awaiting_confirmation' ? 'awaiting_confirmation' : pending || (repairing && (!step || step.status === 'failed' || step.status === 'pending') ? 'repairing' : step?.status) || 'pending'
-  return <article className="timeline-step" id={`run-step-${id}`}>
+  return <article className="timeline-step" id={`run-step-${id}`} data-status={status}>
     <span className={`node-icon ${catalog?.tone ?? 'blue'}`}>{catalog ? <catalog.icon size={17} aria-hidden="true" /> : <CircleDot size={16} aria-hidden="true" />}</span>
-    <div className="step-content"><header><h3>{node?.label || id}</h3><Status status={status} /></header>
+    <div className="step-content"><header><div><h3>{node?.label || id}</h3>{catalog && <p className="step-type">{catalog.title}</p>}</div><Status status={status} /></header>
       {(step?.actor || step?.actedAt) && <p className="muted">{[step.actor, step.actedAt ? displayDate(step.actedAt) : undefined].filter(Boolean).join(' · ')}</p>}
       {step?.repairHistory?.length
         ? <RepairHistory awaitingAnswer={pending === 'awaiting_answer'} entries={step.repairHistory} state={state} mode={step.repairMode} kind={step.repairKind} runStatus={runStatus}

@@ -46,10 +46,12 @@ export function ActiveRunWarning({ preview, allow, disabled, onAllow, onOpenRun 
 }
 
 export function JiraSourceToggle({ state }: { state: JiraIntakeState }) {
-  return <fieldset className="jira-source" disabled={state.disabled}>
+  return <fieldset className="segmented-field" disabled={state.disabled}>
     <legend>Görev kaynağı</legend>
+    <div className="segmented">
     <label><input type="radio" name="jira-source" checked={state.intake === 'panel'} onChange={() => state.onIntake('panel')} /> Panelde yaz</label>
     <label><input type="radio" name="jira-source" checked={state.intake === 'jira'} onChange={() => state.onIntake('jira')} /> Jira’dan al</label>
+    </div>
   </fieldset>
 }
 

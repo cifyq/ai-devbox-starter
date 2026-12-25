@@ -44,12 +44,12 @@ export function ClarificationPanel({ userId, runId, nodeId, gate, canAnswer, bus
     {gate.questionSource === 'cannot_implement' && <p className="muted" data-testid="clarification-cannot-implement">Kodlayıcı görevi bu haliyle uygulayamadı; seçiminize göre devam edecek.</p>}
     {repair && <p className="muted" data-testid="clarification-repair-note">Kodlayıcı inceleme düzeltmesini yapamadı (düzeltme turu {gate.correctionRound ?? '?'}). Bulguları atlayıp teslime devam edebilir ya da nasıl düzeltileceğini açıklayabilirsiniz.</p>}
     {unsupported && <p className="muted" data-testid="clarification-unsupported">Rapor yalnızca öneridir ve bu çalıştırmada uygulanmaz. İşlemi raporu inceleyerek kendiniz yapabilir, ardından çalıştırmayı iptal edebilirsiniz.</p>}
-    <p className="wrap-anywhere" style={plain} data-testid="clarification-question">{gate.question}</p>
-    {unsupported && gate.report && <section aria-label="Kodlayıcının raporu" data-testid="clarification-report">
+    <p className="wrap-anywhere clarification-question" style={plain} data-testid="clarification-question">{gate.question}</p>
+    {unsupported && gate.report && <section aria-label="Kodlayıcının raporu" className="clarification-report" data-testid="clarification-report">
       <h3>Kodlayıcının raporu</h3>
       <p className="wrap-anywhere" style={plain}>{gate.report}</p>
     </section>}
-    {repair && gate.findings.length > 0 && <section aria-label="İnceleme bulguları" data-testid="clarification-findings">
+    {repair && gate.findings.length > 0 && <section aria-label="İnceleme bulguları" className="clarification-report" data-testid="clarification-findings">
       <h3>İnceleme bulguları</h3>
       <ul className="stack-compact">{gate.findings.map((finding, index) => <li key={index} className="wrap-anywhere" style={plain}>{finding}</li>)}</ul>
     </section>}
@@ -59,13 +59,13 @@ export function ClarificationPanel({ userId, runId, nodeId, gate, canAnswer, bus
       onAnswer({ requestId, nodeId, gateToken: gate.gateToken, round: gate.round,
         ...(chosen ? { optionId: chosen } : {}), ...(gate.allowFreeText && trimmed ? { text: trimmed } : {}) })
     }}>
-      {gate.options.length > 0 && <fieldset className="stack-compact" disabled={busy}>
+      {gate.options.length > 0 && <fieldset className="stack-compact clarification-options" disabled={busy}>
         <legend className="sr-only">Seçenekler</legend>
-        {gate.options.map(option => <label key={option.id} className="checkbox-row">
+        {gate.options.map(option => <label key={option.id} className="delivery-card" data-selected={optionId === option.id ? 'true' : undefined}>
           <input type="radio" name="clarification-option" checked={optionId === option.id}
             onChange={() => { setOptionId(option.id); remember({ optionId: option.id, text }) }} />
-          <span><strong style={plain}>{option.label}</strong>
-            {option.description && <small className="muted wrap-anywhere" style={plain}> {option.description}</small>}</span>
+          <span className="delivery-card-body"><strong style={plain}>{option.label}</strong>
+            {option.description && <span className="wrap-anywhere" style={plain}> {option.description}</span>}</span>
         </label>)}
       </fieldset>}
       {gate.allowFreeText && <label>{repair ? 'Açıklamanız' : 'Kendi yanıtınız'}
