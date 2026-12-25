@@ -32,6 +32,7 @@ import { describeRun } from './run-setup'
 import type { PublishedLaunchFlow } from './run-setup'
 import { AgentCatalog, Connections, InviteDialog, ProjectDialog, Triggers } from './Settings'
 import { FirstRunSetup, ProjectSetup } from './Setup'
+import { DeliveryChoice, deliveryModeLabels } from './DeliveryChoice'
 import { isManualTask, TaskComposer } from './TaskComposer'
 import type { TaskChange } from './TaskComposer'
 import { DraftPullRequestNote } from './Continuity'
@@ -657,7 +658,7 @@ function ProjectWorkspace({ project, user, route, navigate, onProject, onDirtyCh
           task={{ ...task, created: taskFlow }} taskPreviewPaused={activeForm?.kind === 'run' && activeForm.fromTask}
           savedFlows={flowList.filter(flow => flow.publishedVersion && (isManualTask(flow.graph) || flow.draftDiffersFromPublished))}
           onTaskChange={change => editTask(current => ({ ...current, launch: { ...current.launch, ...change }, error: undefined }))}
-          onResetTask={() => editTask(() => emptyTask(project))} onOpenRun={id => go('runs', id)}
+          onResetTask={() => editTask(() => emptyTask(project))} onOpenRun={id => go('runs', id)} onEditFlow={id => go('flows', id)}
           onSelectTaskFlow={selectedId => editTask(current => ({ ...current, selectedId, error: undefined, launchTarget: undefined,
             launch: { ...current.launch, ...noJiraIntake, bindings: {} } }))}
           onDraftChange={changes => editTask(current => ({ ...current, settings: { ...reconcileFlowDraft(current.settings, project.source), ...changes } }))}
@@ -784,7 +785,7 @@ const nativeAgents: NativeAgent[] = ['codex', 'claude', 'copilot']
 function FlowDialog({ project, draft, repositoryChanged, busy, submitError, onDraftChange: edit, coders, readyCoder,
   connections: loadedConnections, connectionsError, profilesPending, onReloadConnections, actions, resources, lifecycleAvailable,
   onClose, onSourceSettings, onConnections, onResources, onRepositoryGrant, onSubmit, task, savedFlows = [],
-  onTaskChange, onSelectTaskFlow, onPrepare, onResetTask, onOpenRun, taskPreviewPaused }: {
+  onTaskChange, onSelectTaskFlow, onPrepare, onResetTask, onOpenRun, onEditFlow, taskPreviewPaused }: {
   project: Project; draft: FlowDraft; repositoryChanged: boolean; busy: boolean; submitError?: string
   onDraftChange: (changes: Partial<FlowDraft>) => void; profilesPending: boolean
   coders: AgentProfile[]; readyCoder?: AgentProfile; connections?: Connection[]; connectionsError?: string; onReloadConnections: () => void
@@ -795,6 +796,7 @@ function FlowDialog({ project, draft, repositoryChanged, busy, submitError, onDr
   task?: TaskJourney; savedFlows?: Flow[]; taskPreviewPaused?: boolean
   onTaskChange?: (change: TaskChange) => void
   onOpenRun?: (id: string) => void
+  onEditFlow?: (id: string) => void
   onSelectTaskFlow?: (id: string) => void
   onPrepare?: (selected?: Flow) => void
   onResetTask?: () => void
@@ -868,8 +870,9 @@ function FlowDialog({ project, draft, repositoryChanged, busy, submitError, onDr
   const inheritedWrite = sameProjectRepository && !writeGrant ? githubWriteConnections.find(connection =>
     connection.id === (issueTask ? shared?.['github-write'] : inherited('github-write'))) : undefined
   const inheritedModels = ['codex', 'claude'].flatMap(key => connections.find(connection => connection.id === inherited(key))?.name ?? [])
-  const manualMode = draft.manualDelivery ?? (writeGrant || inheritedWrite || selectedDelivery ? 'draft-pr' : 'diff')
-  const manualPr = Boolean(manualTask && github && manualMode === 'draft-pr')
+  const storedManualMode = draft.manualDelivery ?? (writeGrant || inheritedWrite || selectedDelivery ? 'draft-pr' : 'diff')
+  const manualMode = github ? storedManualMode : 'diff'
+  const manualPr = Boolean(manualTask && manualMode !== 'diff')
   const provider = manualTask && !manualPr ? undefined : candidateProvider
   const lifecycle = lifecycleAvailable || template === 'lifecycle'
     ? { name: lifecycleName, detail: lifecycleDetail, graph: lifecycleGraph(actions, resources, branch) } : undefined
@@ -884,7 +887,7 @@ function FlowDialog({ project, draft, repositoryChanged, busy, submitError, onDr
   const jiraNote = jiraTask && !jiraWriteBack ? (jiraResources.length ? jiraTaskNoActionsNote : jiraTaskNoResourceNote) : undefined
   const jiraNeedsResource = jiraWriteBack && jiraResources.length > 1 && !jiraResource
   const choices: Record<string, { name: string; detail: string; graph: Graph }> = {
-    [manualTaskTemplateId]: manualTaskTemplate(manualAgent, coder, manualPr, branch),
+    [manualTaskTemplateId]: manualTaskTemplate(manualAgent, coder, manualMode, branch),
     [githubIssueTemplateId]: githubIssueTemplate(issueAgent, branch, coder),
     weather, ...templates, ...(lifecycle ? { lifecycle } : {}), [jiraTaskTemplateId]: jira,
   }
@@ -980,11 +983,9 @@ function FlowDialog({ project, draft, repositoryChanged, busy, submitError, onDr
         <button type="button" className="text-button" onClick={onSourceSettings}>Proje ayarları</button> bölümünde proje varsayılanını seçebilirsiniz.</p>
       : issueTask && <p className="muted text-sm">Bu şablon için proje sahibinizden bir GitHub deposu bağlamasını isteyin.</p>)}
     <fieldset disabled={busy} className="contents">
-      {manualTask && (github ? <label>Teslimat<select value={manualMode}
-        onChange={event => edit({ manualDelivery: event.target.value === 'draft-pr' ? 'draft-pr' : 'diff' })}>
-        <option value="diff">İndirilebilir kod farkı</option>
-        <option value="draft-pr">Bu depoda taslak çekme isteği</option>
-      </select></label> : <p className="muted text-sm">Teslimat, indirilebilir kod farkı olarak hazırlanır.</p>)}
+      {manualTask && <DeliveryChoice modes={['diff', 'draft-pr', 'merge-pr']} value={manualMode} disabled={busy}
+        pullRequestsDisabled={!github} onChange={mode => edit({ manualDelivery: mode === 'approved-pr' ? undefined : mode })} />}
+      {manualTask && !github && <p className="muted text-sm">Teslimat, indirilebilir kod farkı olarak hazırlanır.</p>}
       {provider && <TargetBranch source={source} branch={targetBranch ?? target.base} required={target.required}
         onChange={targetBranch => edit({ targetBranch })} />}
       {provider === 'github' && <PullRequestFields options={deliveryOptions} value={deliveryId} inheritedWrite={inheritedWrite}
@@ -1016,7 +1017,7 @@ function FlowDialog({ project, draft, repositoryChanged, busy, submitError, onDr
         ? <p className="muted text-sm">Kodlama ve bağımsız inceleme için <strong>{manualModel.name}</strong> kullanılır. Çalıştırırken bağlantıyı değiştirebilirsiniz.</p>
         : <p className="muted text-sm">Görevi çalıştırmak için {providerNames[manualAgent]} bağlantısı seçin.</p>)}
       {manualPr && !writeGrant && !inheritedWrite && !selectedDelivery &&
-        <p className="muted text-sm">Taslak çekme isteği için bu depoya ayrı bir yazma bağlantısı veya izni ekleyin.</p>}
+        <p className="muted text-sm">Çekme isteği için bu depoya ayrı bir yazma bağlantısı veya izni ekleyin.</p>}
       <div className="button-row text-sm">
         {!issueNeedsAgent && <button type="button" className="text-button" onClick={onConnections}>Bağlantılar</button>}
         {!issueNeedsRepositoryGrants && <button type="button" className="text-button" onClick={onResources}>Proje kaynakları</button>}
@@ -1069,6 +1070,9 @@ function FlowDialog({ project, draft, repositoryChanged, busy, submitError, onDr
     const effectiveBranch = effectiveSource.ref === 'HEAD' ? undefined : effectiveSource.ref?.replace(/^refs\/heads\//, '')
     const branchLabel = effectiveSource.kind === 'git' && !unavailable ? effectiveBranch || 'Varsayılan dal' : undefined
     const branchSummary = typeof base === 'string' && base && base !== effectiveBranch ? `${branchLabel ?? ''} · PR hedefi ${base}` : branchLabel
+    const deliverNodes = (snapshot?.graph ?? task.created?.graph)?.nodes.filter(node => node.type === 'deliver') ?? []
+    const deliveryMode = deliverNodes.length === 1 ? String(deliverNodes[0].config.mode ?? 'diff') : undefined
+    const deliveryLabel = deliveryMode ? deliveryModeLabels[deliveryMode] : undefined
     const preparing = Boolean(publishedFlow || task.created?.publishedVersion)
     const needsPublish = Boolean(task.created && !task.created.publishedVersion)
     const action = preparing ? 'Çalıştırmayı hazırla' : needsPublish ? 'Akışı yayımla' : 'Görev ver'
@@ -1110,7 +1114,8 @@ function FlowDialog({ project, draft, repositoryChanged, busy, submitError, onDr
       agent={unavailable ? '—' : [agentName, model, agentStatus].filter(Boolean).join(' · ')}
       onConnections={unconfigured && !manualOptions.length ? onConnections : undefined}
       onRetry={published.error ? published.reload : undefined}
-      delivery={unavailable ? '—' : actual?.delivery ?? (manualPr ? 'Taslak çekme isteği' : 'Kod farkı')}
+      delivery={unavailable ? '—' : deliveryLabel ?? actual?.delivery ?? deliveryModeLabels[manualPr ? manualMode : 'diff']}
+      diffOnly={!unavailable && deliveryMode === 'diff'} onEditFlow={(publishedFlow ?? task.created) && onEditFlow ? () => onEditFlow((publishedFlow ?? task.created)!.id) : undefined}
       draftName={task.created?.name} onReset={onResetTask} savedFlows={ownerOnly ? [] : savedFlows} selectedId={task.selectedId} onSelectFlow={onSelectTaskFlow}>
       {!publishedFlow && settings}
     </TaskComposer>

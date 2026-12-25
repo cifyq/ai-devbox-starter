@@ -1,3 +1,4 @@
+import { deliveryModeLabels } from './DeliveryChoice'
 import { githubRepository } from '@/lib/github-source'
 import { gitDeliveryProvider, workflowRepository } from '@/lib/workflow-source'
 import type { Bindings, Connection, Graph, Project, PublishedFlow, Source } from './api'
@@ -26,11 +27,7 @@ interface RunConnectionField {
 
 const nativeAgents = new Set(['codex', 'claude', 'copilot'])
 const checkoutSteps = new Set(['council', 'coder', 'reviewer', 'test', 'deliver'])
-const deliveryModes: Record<string, string> = {
-  'draft-pr': 'Taslak çekme isteği',
-  'approved-pr': 'Onaylı çekme isteği',
-  'merge-pr': 'Çekme isteğini birleştir',
-}
+const deliveryModes = deliveryModeLabels
 
 function text(value: unknown) {
   return typeof value === 'string' && value.trim() ? value : undefined
@@ -137,7 +134,7 @@ export function describeRun(published: PublishedLaunchFlow, project: Project, ov
     }
     if (type === 'deliver') {
       const mode = text(config.mode) ?? 'diff'
-      if (!Object.hasOwn(deliveryModes, mode)) {
+      if (mode === 'diff' || !Object.hasOwn(deliveryModes, mode)) {
         if (mode === 'diff') delivery.add('Kod farkı')
         continue
       }

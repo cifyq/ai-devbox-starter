@@ -202,9 +202,9 @@ async function workflowRoutingSmoke(browser, base) {
     await inspector.getByLabel('Görev istemi').fill('Güncel toplamı hesapla.')
     await button('Adım ekle').click()
     await page.getByRole('button', { name: /Teslimat Fark veya çekme isteği/ }).click()
-    await inspector.getByLabel('Teslimat türü').selectOption('merge-pr')
+    await inspector.getByRole('radio', { name: 'Hedef dala birleştir', exact: true }).check()
     await inspector.getByText('team/workflow', { exact: true }).waitFor()
-    await inspector.getByText(/Dal koruması ve sağlayıcı denetimleri/).waitFor()
+    await inspector.getByText(/Çakışmada iki ek düzeltme turuna kadar/).waitFor()
     await button('Kaydet').click()
     await page.getByText('Taslak kaydedildi.', { exact: true }).waitFor()
     assert.deepEqual(flow.graph.nodes.find(node => node.type === 'staff').config, {

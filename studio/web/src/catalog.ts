@@ -111,16 +111,18 @@ function codingSteps(task: string, agent: NativeAgent, profile?: AgentProfile, i
 }
 
 function codingTaskTemplate({
-  issue, agent, profile, draftPullRequest, base,
+  issue, agent, profile, draftPullRequest, base, mode: mode_,
 }: {
   issue: boolean; agent: NativeAgent; profile?: AgentProfile; draftPullRequest: boolean; base?: string
+  mode?: 'diff' | 'draft-pr' | 'merge-pr'
 }) {
+  const mode = draftPullRequest ? mode_ ?? 'draft-pr' : 'diff'
   const task = issue ? 'GitHub görevinin' : 'Panelde girilen görevin'
   const steps: Array<[NodeType, string, GraphNode['config']]> = [
     ['trigger', issue ? 'GitHub görevi açıldı' : 'Panel görevi', issue ? { githubIssueTask: true } : {}],
     ...codingSteps(task, agent, profile),
-    ['deliver', draftPullRequest ? 'Taslak çekme isteği aç' : 'Kod farkını teslim et', draftPullRequest
-      ? { mode: 'draft-pr', connection: pullRequestConnection, ...(base ? { base } : {}) } : { mode: 'diff' }],
+    ['deliver', mode === 'merge-pr' ? 'Hedef dala birleştir' : mode === 'draft-pr' ? 'Taslak çekme isteği aç' : 'Kod farkını teslim et',
+      mode === 'diff' ? { mode: 'diff' } : { mode, connection: pullRequestConnection, ...(base ? { base } : {}) }],
   ]
   return {
     name: issue ? githubIssueName : manualTaskName,
@@ -138,8 +140,9 @@ export function githubIssueTemplate(agent: NativeAgent = 'codex', base?: string,
   return codingTaskTemplate({ issue: true, agent, profile, draftPullRequest: true, base })
 }
 
-export function manualTaskTemplate(agent: NativeAgent = 'codex', profile?: AgentProfile, draftPullRequest = false, base?: string) {
-  return codingTaskTemplate({ issue: false, agent, profile, draftPullRequest, base })
+export function manualTaskTemplate(agent: NativeAgent = 'codex', profile?: AgentProfile,
+  mode: 'diff' | 'draft-pr' | 'merge-pr' = 'diff', base?: string) {
+  return codingTaskTemplate({ issue: false, agent, profile, draftPullRequest: mode !== 'diff', base, mode })
 }
 
 export const githubIssuePreview = githubIssueTemplate()

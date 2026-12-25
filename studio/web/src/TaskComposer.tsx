@@ -20,7 +20,7 @@ function isStrictManualTask(graph: Graph) {
   const [trigger, , , , delivery] = steps
   return graph.nodes.length === steps.length && graph.edges.length === steps.length - 1 &&
     Boolean(trigger && !trigger.config.githubIssueTask && delivery &&
-      ['draft-pr', 'diff'].includes(String(delivery.config.mode))) &&
+      ['draft-pr', 'merge-pr', 'diff'].includes(String(delivery.config.mode))) &&
     steps.every((step, index) => step && (index === 0 || graph.edges.some(edge =>
       edge.source === steps[index - 1]?.id && edge.target === step.id && !edge.when)))
 }
@@ -28,13 +28,13 @@ function isStrictManualTask(graph: Graph) {
 export type TaskChange = Partial<Pick<StartRunDraft, 'title' | 'description' | 'intake' | 'jiraKey' | 'jiraPreview' | 'allowActive'>>
 
 export function TaskComposer({ title, description, onTaskChange, onSubmit, busy, disabled, action, detail, error,
-  repository, branch, agent, delivery, children, savedFlows, selectedId, onSelectFlow, draftName, onConnections, onReset, onRetry, jira, notice }: {
+  repository, branch, agent, delivery, children, savedFlows, selectedId, onSelectFlow, draftName, onConnections, onReset, onRetry, jira, notice, diffOnly, onEditFlow }: {
   title: string; description: string; onTaskChange: (change: TaskChange) => void
   onSubmit: FormEventHandler<HTMLFormElement>; busy: boolean; disabled: boolean; action: string; detail: string; error?: string
   repository: string; branch?: string; agent: string; delivery: string; children?: ReactNode
   savedFlows: Flow[]; selectedId: string; onSelectFlow: (id: string) => void; draftName?: string
   onConnections?: () => void; onReset?: () => void; onRetry?: () => void
-  jira?: JiraIntakeState; notice?: ReactNode
+  jira?: JiraIntakeState; notice?: ReactNode; diffOnly?: boolean; onEditFlow?: () => void
 }) {
   const [settingsOpen, setSettingsOpen] = useState(false)
   return <section className="task-composer" aria-labelledby="task-composer-title">
@@ -59,6 +59,10 @@ export function TaskComposer({ title, description, onTaskChange, onSubmit, busy,
           </dd></div>
           <div><PackageCheck aria-hidden="true" /><dt>Teslimat</dt><dd>{delivery}</dd></div>
         </dl>
+        {diffOnly && <p className="muted text-sm task-delivery-note" role="status" data-testid="diff-delivery-note">
+          <span>Bu akış depoya bir şey göndermez; yalnızca indirilebilir kod farkı hazırlar. Değiştirmek için akışın Teslim adımını düzenleyin.</span>
+          {onEditFlow && <button type="button" className="text-button" disabled={busy} onClick={onEditFlow}>Akışı düzenle</button>}
+        </p>}
         {draftName ? <div className="task-draft-name">
           <p className="muted">Görev akışı <strong>{draftName}</strong></p>
           {onReset && <Button type="button" variant="ghost" size="sm" disabled={busy} onClick={onReset}>Başka görev hazırla</Button>}

@@ -12,7 +12,7 @@ export type FlowDraft = {
   targetBranch?: string
   coderId?: string
   manualAgent?: NativeAgent
-  manualDelivery?: 'diff' | 'draft-pr'
+  manualDelivery?: 'diff' | 'draft-pr' | 'merge-pr'
   jiraDelivery?: JiraDelivery
   jiraResourceId?: string
   deliveryId: string
@@ -85,7 +85,7 @@ function safeDraft(value: unknown): FlowDraft | undefined {
     template, name, inheritedRepository, linked: linkedRepository,
     targetBranch: field(saved.targetBranch, 256), coderId: id(saved.coderId),
     manualAgent: manualAgent === 'codex' || manualAgent === 'claude' || manualAgent === 'copilot' ? manualAgent : undefined,
-    manualDelivery: manualDelivery === 'diff' || manualDelivery === 'draft-pr' ? manualDelivery : undefined,
+    manualDelivery: manualDelivery === 'diff' || manualDelivery === 'draft-pr' || manualDelivery === 'merge-pr' ? manualDelivery : undefined,
     jiraDelivery: typeof saved.jiraDelivery === 'string' && Object.hasOwn(jiraDeliveries, saved.jiraDelivery) ? saved.jiraDelivery as JiraDelivery : undefined,
     jiraResourceId: id(saved.jiraResourceId) || undefined,
     deliveryId: id(saved.deliveryId) ?? '', writeGrantId: id(saved.writeGrantId) ?? '',

@@ -378,7 +378,7 @@ function issueTriggerProblem(published: PublishedLaunchFlow, checkout: Source, c
   if (checkoutGrantId && !hasGrant(checkoutGrantId, 'checkout'))
     return 'Akışın tetikleyicisinde bir proje depo okuma izni seçip akışı yeniden yayımlayın.'
   if (graph.nodes.some(node => {
-    if (node.type !== 'deliver' || node.config.mode !== 'draft-pr') return false
+    if (node.type !== 'deliver' || !['draft-pr', 'approved-pr', 'merge-pr'].includes(String(node.config.mode))) return false
     const alias = typeof node.config.connection === 'string' ? node.config.connection : pullRequestConnection
     if (node.config.repositoryGrantId) return !hasGrant(node.config.repositoryGrantId, 'pull-request')
     if (!node.config.connection && hasGrant(checkoutGrantId, 'pull-request')) return false

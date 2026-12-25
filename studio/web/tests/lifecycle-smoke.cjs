@@ -65,7 +65,7 @@ async function actionSearchSmoke(browser, base) {
     }
     await search.press('Enter')
     const deliveryId = await selector.inputValue()
-    assert.equal(await inspector.getByRole('combobox', { name: 'Teslimat türü' }).inputValue(), 'diff')
+    assert.equal(await inspector.getByRole('group', { name: 'Teslimat türü' }).getByRole('radio', { name: 'Yalnızca kod farkı', exact: true }).isChecked(), true)
 
     await button('Adım ekle').click()
     await search.fill('servis eylemi')

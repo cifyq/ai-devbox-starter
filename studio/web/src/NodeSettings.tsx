@@ -3,6 +3,7 @@ import type { AgentProfile, Bindings, Connection, Flow, Graph, GraphNode, NodeTy
 import { projectPath } from './api'
 import { sameSource } from '@/lib/github-source'
 import type { GitHubSourcePreference } from '@/lib/github-source'
+import { DeliveryChoice } from './DeliveryChoice'
 import { gitDeliveryProvider, isPullRequestDelivery } from '@/lib/workflow-source'
 import type { WorkflowRepositoryChoice } from '@/lib/workflow-source'
 import { deliveryAccessOptions, eligibleRepositoryGrants, repositoryKeys, resourceScope } from '@/lib/workflow-access'
@@ -233,8 +234,8 @@ export function NodeSettings({ node, issueTask, profiles, onConfig, onActionChan
       const source = repositoryFields.repository ?? repositoryFields.project.source
       const pullRequest = isPullRequestDelivery(node)
       return <>
-      {select('Teslimat türü', 'mode', { diff: 'Çalışma farkı', 'draft-pr': 'Taslak çekme isteği', 'approved-pr': 'Onaydan sonra çekme isteği', 'merge-pr': 'Çekme isteği aç ve birleştir' }, 'diff',
-        mode => onConfig({ ...config, mode, repositoryGrantId: mode === 'diff' ? undefined : config.repositoryGrantId }))}
+      <DeliveryChoice legend="Teslimat türü" modes={['diff', 'draft-pr', 'approved-pr', 'merge-pr']} value={textValue(config.mode) || 'diff'}
+        onChange={mode => onConfig({ ...config, mode, repositoryGrantId: mode === 'diff' ? undefined : config.repositoryGrantId })} />
       {pullRequest && <>
         <p className="muted wrap-anywhere">Teslimat deposu <strong>{workflowSourceLabel(source)}</strong></p>
         <DeliveryAccessField {...repositoryFields} config={config} source={source} resources={resources} issueTask={issueTask}
