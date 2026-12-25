@@ -53,6 +53,22 @@ async function clarificationSmoke(browser, base) {
     steps: { trigger: { status: 'succeeded' }, coder: { status: 'running' } },
     clarifications: [{ nodeId: 'coder', round: 1, question: { ...unsupportedQuestion(true), source: 'unsupported_operation', operation: 'uzak dalları silme', report },
       answer: { optionId: 'code-only', label: 'Yalnızca kod değişikliği kısmını yap' }, answeredBy: 'owner', answeredAt: '2026-12-24T10:05:00Z' }] }
+  // Agent execution: self-reported evidence, usage, downgrade note and the agent error labels.
+  const agentRun = (id, status, output, extra = {}) => ({ ...waiting(id), status, pendingNodeId: undefined,
+    steps: { trigger: { status: 'succeeded' }, coder: { status: status === 'failed' ? 'failed' : 'succeeded', output } }, ...extra })
+  runs['agent-run'] = agentRun('agent-run', 'succeeded', { summary: 'Done.', execution: 'agent', interaction: 'autonomous', changed: true,
+    agentSummary: 'Hatayı <b>düzelttim</b>.\nİkinci satır.', agentUsage: { durationMs: 192000, turns: 18, costUsd: 0.42, inputTokens: 10, outputTokens: 5 },
+    agentTests: [{ command: 'dotnet test', exitCode: 0 }, { command: 'npm test <b>x</b>', exitCode: 2 }],
+    unsupportedOperations: [{ operation: 'uzak dalları silme', report: 'Sahibi <i>doğrulamalı</i>.' }], notImplemented: 'Bildirim e-postası yapılmadı.' })
+  runs['downgraded-run'] = agentRun('downgraded-run', 'succeeded', { summary: 'Done.', execution: 'prompt', executionDowngraded: 'intake', changed: true })
+  runs['agent-timeout-run'] = agentRun('agent-timeout-run', 'failed', { summary: 'The agent exceeded its time limit.', errorCode: 'agent_timeout', execution: 'agent', agentUsage: { durationMs: 900000 } })
+  runs['agent-policy-run'] = agentRun('agent-policy-run', 'failed', { summary: 'English.', errorCode: 'agent_patch_policy', execution: 'agent', paths: ['.github/workflows/ci.yml', 'secrets/<b>key</b>'] })
+  runs['agent-noreport-run'] = agentRun('agent-noreport-run', 'succeeded', { summary: 'Done.', execution: 'agent', agentSummary: '(no report)', changed: true })
+  runs['agent-failed-run'] = agentRun('agent-failed-run', 'failed', { summary: 'English.', errorCode: 'agent_failed', execution: 'agent' })
+  runs['agent-nochange-run'] = agentRun('agent-nochange-run', 'failed', { summary: 'English.', errorCode: 'agent_no_change', execution: 'agent' })
+  runs['auto-run'] = { ...waiting('auto-run'), status: 'running', pendingNodeId: undefined, steps: { trigger: { status: 'succeeded' }, coder: { status: 'running' } },
+    clarifications: [{ nodeId: 'coder', round: 1, question, answer: { optionId: 'explain', text: 'Proje sahibi otomatik modda.', auto: true },
+      answeredBy: 'Studio (otomatik mod)', answeredAt: '2026-12-24T10:05:00Z' }] }
   const answers = []
   const cancels = []
   const reads = []
@@ -312,6 +328,41 @@ async function clarificationSmoke(browser, base) {
     await page.getByRole('region', { name: 'Önceki yanıtlar', exact: true }).waitFor()
     assert.deepEqual({ ...answers.at(-1), requestId: undefined }, { requestId: undefined, nodeId: 'reviewer', gateToken: 'repair-token-1', round: 1,
       optionId: 'explain', text: 'Testleri atlayıp yalnızca derlemeyi doğrula.' })
+    // Agent agentEvidence: mode, usage, the agent's own words, self-reported tests, unsupported work and what was not implemented.
+    await open(owner, 'agent-run')
+    const agentEvidence = page.locator('.evidence').first()
+    await agentEvidence.getByTestId('execution-mode').waitFor()
+    assert.equal(await agentEvidence.getByTestId('execution-mode').textContent(), 'Ajan modu')
+    assert.equal(await agentEvidence.getByTestId('agent-usage').textContent(), 'Süre 3 dk 12 sn · Maliyet $0,42 · 18 tur')
+    assert.equal(await agentEvidence.getByTestId('agent-summary').locator('p').last().textContent(), 'Hatayı <b>düzelttim</b>.\nİkinci satır.')
+    await agentEvidence.getByTestId('agent-summary').getByText('Ajanın kendi sözleri; Studio doğrulamadı.').waitFor()
+    const agentTests = agentEvidence.getByTestId('agent-tests')
+    await agentTests.getByRole('heading', { name: 'Ajanın çalıştırdığı testler (kendi bildirimi)', exact: true }).waitFor()
+    assert.deepEqual(await agentTests.locator('li').allTextContents(), ['✓Geçti dotnet test', '✗Başarısız, çıkış kodu 2 npm test <b>x</b> (çıkış kodu 2)'])
+    await agentEvidence.getByTestId('agent-unsupported').getByText('uzak dalları silme', { exact: true }).waitFor()
+    assert.equal(await agentEvidence.getByTestId('agent-unsupported').getByText('Sahibi <i>doğrulamalı</i>.').count(), 1)
+    assert.equal(await agentEvidence.getByTestId('agent-not-implemented').locator('p').textContent(), 'Bildirim e-postası yapılmadı.')
+    assert.equal(await agentEvidence.locator('b, i').count(), 0)
+    await open(owner, 'agent-noreport-run')
+    await page.getByTestId('agent-summary').getByText('Ajan rapor vermedi.', { exact: true }).waitFor()
+    await open(owner, 'downgraded-run')
+    assert.equal(await page.getByTestId('execution-mode').textContent(), 'Prompt modu')
+    await page.getByTestId('execution-downgraded').getByText('Görev dışarıdan geldiği için prompt modunda çalıştı.').waitFor()
+    assert.equal(await page.getByTestId('agent-usage').count(), 0)
+    for (const [id, label] of [['agent-timeout-run', 'Ajan süre sınırını aştı. Yarım kalan çalışması atıldı.'],
+      ['agent-failed-run', 'Ajan oturumu başarısız oldu. Ayrıntı için ajan dökümüne ve ham adım çıktısına bakın.'],
+      ['agent-nochange-run', 'Ajan işini bitirdi ama hiçbir dosyayı değiştirmedi.'], ['agent-policy-run', 'Ajanın değişikliği diff kurallarına uymuyor.']]) {
+      await open(owner, id)
+      await page.locator('.evidence').first().getByText(label, { exact: true }).waitFor()
+    }
+    assert.deepEqual(await page.getByTestId('agent-policy-paths').locator('li').allTextContents(), ['.github/workflows/ci.yml', 'secrets/<b>key</b>'])
+    await open(owner, 'agent-timeout-run')
+    await page.getByTestId('agent-usage').getByText('Süre 15 dk 0 sn', { exact: true }).waitFor()
+    // An automatic answer is named and badged.
+    await open(owner, 'auto-run')
+    const autoHistory = page.getByRole('region', { name: 'Önceki yanıtlar', exact: true })
+    await autoHistory.getByText(/Studio \(otomatik mod\)/).waitFor()
+    assert.equal(await autoHistory.getByTestId('auto-answer-badge').textContent(), 'otomatik')
     console.log('PASS: clarification question, plain-text rendering, owner-only answers with stable request id, stale and error messages, history, overview label, and coder failure labels.')
   } finally {
     await page.close()

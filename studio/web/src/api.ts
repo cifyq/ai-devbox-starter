@@ -90,7 +90,7 @@ export interface ClarificationQuestion { question: string; options: Clarificatio
 /** One answered question of a coder step. The server stores them per run, node and round. */
 export interface ClarificationRecord {
   nodeId: string; round: number; question: ClarificationQuestion
-  answer: { optionId?: string; label?: string; text?: string }; answeredBy?: string; answeredAt?: string
+  answer: { optionId?: string; label?: string; text?: string; auto?: boolean }; answeredBy?: string; answeredAt?: string
 }
 /** Body of POST /runs/{run}/answer. `requestId` makes a repeated submit a no-op. */
 export interface ClarificationAnswer { requestId: string; nodeId: string; gateToken: string; round: number; optionId?: string; text?: string }

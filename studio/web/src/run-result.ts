@@ -41,7 +41,46 @@ export function coderFailure(code: unknown) {
     case 'coder_format_invalid': return 'Kodlayıcının yanıtı kullanılabilir bir diff değildi. Maskelenmiş yanıt ekte.'
     case 'coder_patch_rejected': return 'Kodlayıcının diff’i depoya uygulanamadı. Maskelenmiş yanıt ekte.'
     case 'clarification_invalid': return 'Kodlayıcı geçersiz bir soru gönderdi.'
+    case 'agent_timeout': return 'Ajan süre sınırını aştı. Yarım kalan çalışması atıldı.'
+    case 'agent_failed': return 'Ajan oturumu başarısız oldu. Ayrıntı için ajan dökümüne ve ham adım çıktısına bakın.'
+    case 'agent_no_change': return 'Ajan işini bitirdi ama hiçbir dosyayı değiştirmedi.'
+    case 'agent_patch_policy': return 'Ajanın değişikliği diff kurallarına uymuyor.'
   }
+}
+
+const number = (value: unknown) => typeof value === 'number' && Number.isFinite(value) ? value : undefined
+
+/** "3 dk 12 sn", "45 sn". */
+export function formatDuration(ms: number) {
+  const seconds = Math.max(0, Math.round(ms / 1000))
+  const minutes = Math.floor(seconds / 60)
+  return minutes ? `${minutes} dk ${seconds % 60} sn` : `${seconds} sn`
+}
+
+const costFormat = new Intl.NumberFormat('tr-TR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+
+/** What the agent run of a coder step reports about itself. Every part is optional. */
+export function readAgentEvidence(record?: Record<string, unknown>) {
+  if (!record) return undefined
+  const usage = outputRecord(record.agentUsage)
+  const duration = number(usage?.durationMs)
+  const cost = number(usage?.costUsd)
+  const turns = number(usage?.turns)
+  const usageLine = [duration !== undefined && `Süre ${formatDuration(duration)}`, cost !== undefined && `Maliyet $${costFormat.format(cost)}`,
+    turns !== undefined && `${turns} tur`].filter(Boolean).join(' · ')
+  const tests = (Array.isArray(record.agentTests) ? record.agentTests : []).flatMap(item => {
+    const test = outputRecord(item)
+    return typeof test?.command === 'string' && typeof test.exitCode === 'number' ? [{ command: test.command, exitCode: test.exitCode }] : []
+  })
+  const unsupported = (Array.isArray(record.unsupportedOperations) ? record.unsupportedOperations : []).flatMap(item => {
+    const entry = outputRecord(item)
+    return typeof entry?.operation === 'string' ? [{ operation: entry.operation, report: typeof entry.report === 'string' ? entry.report : '' }] : []
+  })
+  const text = (value: unknown) => typeof value === 'string' && value.trim() ? value : undefined
+  const execution = record.execution === 'agent' || record.execution === 'prompt' ? record.execution : undefined
+  const paths = (Array.isArray(record.paths) ? record.paths : []).filter((item): item is string => typeof item === 'string')
+  return { execution, downgraded: record.executionDowngraded === 'intake', summary: text(record.agentSummary) === '(no report)' ? undefined : text(record.agentSummary), noReport: record.agentSummary === '(no report)', usageLine, tests, unsupported,
+    notImplemented: text(record.notImplemented), paths: record.errorCode === 'agent_patch_policy' ? paths : [] }
 }
 
 export function correctionFormatError(code: unknown, summary: unknown) {

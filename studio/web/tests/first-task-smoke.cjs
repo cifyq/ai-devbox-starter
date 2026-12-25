@@ -183,6 +183,8 @@ async function firstTaskSmoke(browser, base) {
     assert.deepEqual(manual.graph.nodes.map(node => node.type), ['trigger', 'coder', 'test', 'reviewer', 'deliver'])
     assert.deepEqual(manual.graph.nodes[0].config, { repository: sourceOverride })
     assert.deepEqual([manual.graph.nodes[1].config.profileId, manual.graph.nodes[1].config.profileRevision], [profile.id, profile.revision])
+    // A profile-backed coder cannot run as an agent, so it keeps prompt execution without agent fields.
+    assert.deepEqual([manual.graph.nodes[1].config.execution, manual.graph.nodes[1].config.interaction, manual.graph.nodes[1].config.agentLimits], [undefined, undefined, undefined])
     assert.match(manual.graph.nodes[1].config.prompt, /Panelde girilen görevin başlığını ve açıklamasını/)
     assert.equal(manual.graph.nodes[3].config.agent, 'copilot')
     assert.deepEqual(manual.graph.nodes[4].config, { mode: 'merge-pr', connection: 'delivery', base: 'release' })

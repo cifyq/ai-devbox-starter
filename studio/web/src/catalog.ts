@@ -52,7 +52,8 @@ export const providerNames: Record<string, string> = {
 export function defaults(type: NodeType): Record<string, unknown> {
   switch (type) {
     case 'council': return { prompt: '', connections: { codex: 'codex', claude: 'claude' } }
-    case 'coder': case 'reviewer': return { agent: 'codex', prompt: '', connection: 'codex' }
+    case 'coder': return { agent: 'codex', prompt: '', connection: 'codex', ...coderMode('codex') }
+    case 'reviewer': return { agent: 'codex', prompt: '', connection: 'codex' }
     case 'staff': return { prompt: '' }
     case 'subflow': return { inputs: {} }
     case 'test': return { recipe: 'project' }
@@ -63,6 +64,14 @@ export function defaults(type: NodeType): Record<string, unknown> {
     case 'condition': return { operator: 'equals' }
     default: return {}
   }
+}
+
+/**
+ * New coders run as an agent without asking the owner. Tasks that start from outside text (GitHub issue, Jira, task trigger)
+ * and agents that cannot run as an agent keep prompt execution, matching what the server generates.
+ */
+export function coderMode(agent: string, intake = false): Record<string, unknown> {
+  return { execution: !intake && (agent === 'codex' || agent === 'claude') ? 'agent' : 'prompt', interaction: 'autonomous' }
 }
 
 export const sampleName = 'Tek ajan denemesi'
@@ -96,10 +105,10 @@ export function pullRequestTarget(source?: Source) {
   return { base: ref, required: false }
 }
 
-function codingSteps(task: string, agent: NativeAgent, profile?: AgentProfile, inputs = `${task} başlığını ve açıklamasını`): Array<[NodeType, string, GraphNode['config']]> {
+function codingSteps(task: string, agent: NativeAgent, profile?: AgentProfile, inputs = `${task} başlığını ve açıklamasını`, intake = false): Array<[NodeType, string, GraphNode['config']]> {
   return [
     ['coder', 'Görevi uygula', {
-      ...(profile ? { profileId: profile.id, profileRevision: profile.revision } : { agent, connection: agent }),
+      ...(profile ? { profileId: profile.id, profileRevision: profile.revision } : { agent, connection: agent, ...coderMode(agent, intake) }),
       prompt: `${inputs} temel alarak depodaki istenen davranışı uygula. Mevcut proje kurallarını izle. Kabul ölçütlerini doğrulayan proje testlerini ekle veya güncelle ve hangi kontrollerin çalıştırılacağını .studio/verification.json dosyasına kaydet.`,
     }],
     ['test', 'Proje kabul testleri', { recipe: 'project' }],
@@ -120,7 +129,7 @@ function codingTaskTemplate({
   const task = issue ? 'GitHub görevinin' : 'Panelde girilen görevin'
   const steps: Array<[NodeType, string, GraphNode['config']]> = [
     ['trigger', issue ? 'GitHub görevi açıldı' : 'Panel görevi', issue ? { githubIssueTask: true } : {}],
-    ...codingSteps(task, agent, profile),
+    ...codingSteps(task, agent, profile, undefined, issue),
     ['deliver', mode === 'merge-pr' ? 'Hedef dala birleştir' : mode === 'draft-pr' ? 'Taslak çekme isteği aç' : 'Kod farkını teslim et',
       mode === 'diff' ? { mode: 'diff' } : { mode, connection: pullRequestConnection, ...(base ? { base } : {}) }],
   ]
@@ -160,7 +169,7 @@ export function weatherTemplate(source?: Source, target?: string) {
       connections: { codex: 'codex', claude: 'claude' },
     } },
     { type: 'coder', label: 'Hava tahmini API’si', config: {
-      agent: 'codex', connection: 'codex',
+      agent: 'codex', connection: 'codex', ...coderMode('codex'),
       prompt: `Konsey kararını uygulayan bir .NET 10 Minimal API projesi oluştur. ${weatherContract} Paneldeki kabul ölçütlerini uygula.`,
     } },
     { type: 'test', label: 'API testleri', config: { recipe: 'project' } },
@@ -200,7 +209,7 @@ export function lifecycleGraph(actions: LifecycleAction[], resources: Integratio
   const steps: Array<[string, NodeType, string, GraphNode['config']]> = [
     ['trigger', 'trigger', 'Görev', {}],
     ['start', 'action', 'Görevi başlat', action('task.update', { taskId: taskIdentity, status: 'in_progress' })],
-    ['coder', 'coder', 'Değişikliği uygula', defaults('coder')],
+    ['coder', 'coder', 'Değişikliği uygula', { ...defaults('coder'), ...coderMode('codex', true) }],
     ['test', 'test', 'Kabul testleri', defaults('test')],
     ['reviewer', 'reviewer', 'Bağımsız inceleme', defaults('reviewer')],
     ['deliver', 'deliver', 'Birleştir', { mode: 'merge-pr', connection: 'delivery', ...(base ? { base } : {}) }],
@@ -345,7 +354,7 @@ export function jiraTaskGraph({ actions, resources, resourceId, delivery, agent 
   }
   const taskId = { from: 'trigger', path: 'taskId' }
   // Jira runs send { task, description } and panel runs send { title, description }.
-  const coding = codingSteps('Görevin', agent, profile, 'Görevin başlığını (`task` veya `title` alanı) ve açıklamasını (`description` alanı)')
+  const coding = codingSteps('Görevin', agent, profile, 'Görevin başlığını (`task` veya `title` alanı) ve açıklamasını (`description` alanı)', true)
   type Step = [string, NodeType, string, GraphNode['config']]
   const steps: Step[] = [
     ['trigger', 'trigger', 'Görev', {}],

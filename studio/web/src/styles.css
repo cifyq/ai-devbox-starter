@@ -508,3 +508,12 @@ select > .select-current-value { display: none; }
 .segmented > label:has(input:checked) { background: var(--white); color: var(--ink); box-shadow: 0 0 0 1px var(--line), 0 1px 2px var(--overlay-shadow); }
 .segmented > label:has(input:focus-visible) { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
 .segmented-field:disabled { opacity: .6; }
+.agent-mode { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+.field-error { display: block; margin-top: 2px; color: var(--error-ink); font-size: .8125rem; font-weight: 500; }
+.evidence section > h4 { margin-bottom: 4px; font-size: .85rem; font-weight: 600; }
+.evidence section > p { font-size: .85rem; }
+.evidence section li { font-size: .85rem; }
+.evidence section li code { font-size: .8rem; }
+.evidence .agent-operation { font-size: var(--text-body); font-weight: 600; }
+.segmented > label:has(input:disabled) { opacity: .5; cursor: not-allowed; }
+.segmented > label input:disabled { cursor: not-allowed; }

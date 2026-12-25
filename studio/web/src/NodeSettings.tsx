@@ -111,6 +111,92 @@ function DeliveryAccessField({ config, source, project, issueTask, checkoutGrant
   </>
 }
 
+const agentCapable = (provider: string) => provider === 'codex' || provider === 'claude'
+const timeoutRange = { min: 2, max: 25, fallback: 15 }
+const budgetRange = { min: 0.5, max: 50, fallback: 5 }
+
+/** Prompt execution: the agent-only fields are removed, the owner may be asked again. */
+function promptMode(): GraphNode['config'] {
+  return { execution: 'prompt', agentLimits: undefined, agentOnIntake: undefined }
+}
+
+function LimitField({ label, unit, value, min, max, onCommit }: {
+  label: string; unit: string; value: number; min: number; max: number; onCommit: (value: number) => void
+}) {
+  const [draft, setDraft] = useState<string>()
+  const text = draft ?? String(value).replace('.', ',')
+  const parsed = Number(text.replace(',', '.'))
+  const invalid = draft !== undefined && !(text.trim() && parsed >= min && parsed <= max)
+  const hint = useId()
+  return <label>{label} ({unit})
+    <input type="text" inputMode="decimal" value={text} aria-invalid={invalid || undefined}
+      aria-describedby={invalid ? hint : undefined}
+      onChange={event => {
+        setDraft(event.target.value)
+        const next = Number(event.target.value.replace(',', '.'))
+        if (event.target.value.trim() && next >= min && next <= max) onCommit(next)
+      }} onBlur={() => setDraft(undefined)} />
+    {invalid && <span id={hint} className="field-error" role="alert">{min} ile {max} arasında olmalı.</span>}
+  </label>
+}
+
+function CoderMode({ config, profileSelected, onConfig }: { config: GraphNode['config']; profileSelected: boolean; onConfig: (config: GraphNode['config']) => void }) {
+  const name = useId()
+  const hint = `${name}-hint`
+  const provider = textValue(config.agent) || 'codex'
+  const agent = config.execution === 'agent'
+  const reason = profileSelected ? 'Ajan profili seçiliyken ajan modu kullanılamaz.'
+    : !agentCapable(provider) ? 'Ajan modu yalnızca Codex ve Claude ile kullanılabilir.' : undefined
+  const interaction = textValue(config.interaction) || (agent ? 'autonomous' : 'ask')
+  const limits = (config.agentLimits ?? {}) as { timeoutSeconds?: number; maxBudgetUsd?: number }
+  const setLimit = (key: 'timeoutSeconds' | 'maxBudgetUsd', value: number) =>
+    onConfig({ ...config, agentLimits: { ...limits, [key]: value } })
+  const modes = [
+    { id: 'agent', title: 'Ajan modu', unavailable: reason, description: 'Kodlayıcı deponun kopyasında dosyaları kendisi okur, düzenler ve testleri çalıştırır. Yalnızca Codex ve Claude.' },
+    { id: 'prompt', title: 'Prompt modu', description: 'Studio ilgili dosyaları modele gönderir, model bir değişiklik farkı döner.' },
+  ]
+  return <>
+    <fieldset className="delivery-choice">
+      <legend>Çalışma şekli</legend>
+      <div className="delivery-choice-cards">
+        {modes.map(mode => {
+          const id = `${name}-${mode.id}`
+          const selected = (mode.id === 'agent') === agent
+          return <label className="delivery-card" key={mode.id} data-selected={selected ? 'true' : undefined} data-unavailable={mode.unavailable && !selected ? 'true' : undefined}>
+            <input type="radio" name={name} value={mode.id} checked={selected} disabled={Boolean(mode.unavailable) && !selected}
+              aria-labelledby={`${id}-title`} aria-describedby={`${id}-description`}
+              onChange={() => onConfig(mode.id === 'agent'
+                ? { ...config, execution: 'agent', interaction: 'autonomous', agent: provider, connection: textValue(config.connection) || provider }
+                : { ...config, ...promptMode() })} />
+            <span className="delivery-card-body"><strong id={`${id}-title`}>{mode.title}</strong>
+              <span id={`${id}-description`}>{mode.description}{mode.unavailable && !selected && <em> {mode.unavailable}</em>}</span></span>
+          </label>
+        })}
+      </div>
+    </fieldset>
+    <fieldset className="segmented-field">
+      <legend>Etkileşim</legend>
+      <div className="segmented">
+        {[['autonomous', 'Soru sormadan'], ['ask', 'Gerektiğinde sor']].map(([value, label]) => <label key={value}>
+          <input type="radio" name={`${name}-interaction`} value={value} checked={interaction === value} disabled={agent && value === 'ask'}
+            aria-describedby={agent && value === 'ask' ? hint : undefined}
+            onChange={() => onConfig({ ...config, interaction: value })} />{label}</label>)}
+      </div>
+      {agent && <p className="muted" id={hint}>Ajan modunda kodlayıcı soru soramaz.</p>}
+    </fieldset>
+    {agent && <>
+      <LimitField label="Süre sınırı" unit="dakika" min={timeoutRange.min} max={timeoutRange.max}
+        value={(limits.timeoutSeconds ?? timeoutRange.fallback * 60) / 60} onCommit={minutes => setLimit('timeoutSeconds', Math.round(minutes * 60))} />
+      {provider === 'claude' && <LimitField label="Maliyet sınırı" unit="$" min={budgetRange.min} max={budgetRange.max}
+        value={limits.maxBudgetUsd ?? budgetRange.fallback} onCommit={dollars => setLimit('maxBudgetUsd', dollars)} />}
+      {provider !== 'claude' && <p className="muted">Codex'te yalnızca süre sınırı uygulanır.</p>}
+      <label className="checkbox-row"><input type="checkbox" checked={config.agentOnIntake === true}
+        onChange={event => onConfig({ ...config, agentOnIntake: event.target.checked ? true : undefined })} /> Dışarıdan gelen görevlerde de ajan modu</label>
+      <p className="muted">Jira, GitHub issue ve webhook ile başlayan çalıştırmalar varsayılan olarak prompt moduna geçer. Bu görevlerin metnini dışarıdan biri yazabilir.</p>
+    </>}
+  </>
+}
+
 export function NodeSettings({ node, issueTask, profiles, onConfig, onActionChange, onDeliveryAccess, memberBinding, buffers, onBuffer, sources, actions, resources, onResources, subflows, ...repositoryFields }: {
   node: GraphNode; issueTask: boolean; profiles: AgentProfile[]; onConfig: (config: GraphNode['config']) => void
   onActionChange: (config: GraphNode['config'], provider?: string) => void
@@ -181,7 +267,7 @@ export function NodeSettings({ node, issueTask, profiles, onConfig, onActionChan
       const options = profiles.filter(profile => profile.role === node.type)
       const selected = options.find(profile => profile.id === profileId)
       function selectProfile(profile?: AgentProfile) {
-        onConfig({ ...config, profile: undefined, profileId: profile?.id, profileRevision: profile?.revision,
+        onConfig({ ...config, ...(node.type === 'coder' ? promptMode() : {}), profile: undefined, profileId: profile?.id, profileRevision: profile?.revision,
           agent: profile || staff ? undefined : 'codex', connection: profile || staff ? undefined : 'codex', model: undefined })
       }
       return <>
@@ -197,8 +283,9 @@ export function NodeSettings({ node, issueTask, profiles, onConfig, onActionChan
         </div>}
         {!staff && !profileId && <label>Ajan<select value={textValue(config.agent) || 'codex'} onChange={event => {
           const provider = event.target.value
-          onConfig({ ...config, agent: provider, connection: provider })
+          onConfig({ ...config, ...(node.type === 'coder' && !agentCapable(provider) ? promptMode() : {}), agent: provider, connection: provider })
         }}>{agents.filter(agent => agent.active).map(agent => <option key={agent.id} value={agent.id}>{agent.name}</option>)}</select></label>}
+        {node.type === 'coder' && <CoderMode config={config} profileSelected={Boolean(profileId)} onConfig={onConfig} />}
         {area(node.type === 'coder' ? 'Uygulama istemi' : staff ? 'Görev istemi' : 'İnceleme istemi', 'prompt')}
         {!staff && !profileId && text('Bağlantı adı', 'connection', 'codex')}
         {!staff && <details><summary>{profileId ? 'Depo erişimi' : 'Model ve depo erişimi'}</summary><div className="stack-compact">

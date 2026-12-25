@@ -89,6 +89,8 @@ async function jiraTaskTemplateSmoke(browser, base) {
       await page.waitForURL(url => url.searchParams.get('flow') === `jira-flow-${created.length}`)
       const graph = created.at(-1).graph
       assert.deepEqual(graph.nodes.map(node => node.id), ['trigger', 'coder', 'test', 'reviewer', 'deliver'])
+      // Jira text comes from outside, so the coder keeps prompt execution.
+      assert.deepEqual([graph.nodes[1].config.execution, graph.nodes[1].config.interaction], ['prompt', 'autonomous'])
     }
     await manualOnly()
     actions = catalog.actions.filter(action => action.id !== 'task.update')

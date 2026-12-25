@@ -88,7 +88,8 @@ export function ClarificationHistory({ entries }: { entries: ClarificationRecord
     <h4>Önceki yanıtlar</h4>
     <ol className="stack-compact">
       {[...entries].sort((a, b) => a.round - b.round).map(entry => <li key={`${entry.nodeId}-${entry.round}`}>
-        <p className="muted">Tur {entry.round}{entry.answeredBy ? ` · ${entry.answeredBy}` : ''}{entry.answeredAt ? ` · ${displayDate(entry.answeredAt)}` : ''}</p>
+        <p className="muted">Tur {entry.round}{entry.answeredBy ? ` · ${entry.answeredBy}` : ''}{entry.answeredAt ? ` · ${displayDate(entry.answeredAt)}` : ''}
+          {entry.answer.auto && <> <span className="subtle-badge" data-testid="auto-answer-badge">otomatik</span></>}</p>
         <p className="wrap-anywhere" style={plain}>{entry.question.question}</p>
         {entry.question.report && <details><summary>Kodlayıcının raporu</summary><p className="wrap-anywhere" style={plain} data-testid="history-report">{entry.question.report}</p></details>}
         <p className="wrap-anywhere" style={plain}><strong>{entry.answer.label ?? entry.answer.optionId}</strong>

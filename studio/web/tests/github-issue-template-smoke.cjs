@@ -169,6 +169,9 @@ async function githubIssueTemplateSmoke(browser, base) {
     await page.waitForURL(url => url.searchParams.get('flow') === `${fresh.id}-draft`)
     assert.deepEqual(submissions.get(fresh.id).graph.nodes.filter(node => node.type === 'coder' || node.type === 'reviewer')
       .map(node => [node.config.agent, node.config.connection]), [['claude', 'claude'], ['claude', 'claude']])
+    // The GitHub issue text is untrusted, so the issue template's coder keeps prompt execution and never asks.
+    assert.deepEqual(submissions.get(fresh.id).graph.nodes.find(node => node.type === 'coder').config.execution, 'prompt')
+    assert.equal(submissions.get(fresh.id).graph.nodes.find(node => node.type === 'coder').config.interaction, 'autonomous')
 
     await openProject(existing)
     await button(legacy.name).waitFor()
@@ -240,6 +243,7 @@ async function githubIssueTemplateSmoke(browser, base) {
     await page.waitForURL(url => url.searchParams.get('flow') === `${local.id}-draft`)
     const { graph } = submissions.get(local.id)
     assert.deepEqual(graph.nodes.map(node => node.type), ['trigger', 'coder', 'test', 'reviewer', 'deliver'])
+    assert.deepEqual([graph.nodes[1].config.execution, graph.nodes[1].config.interaction], ['prompt', 'autonomous'])
     assert.deepEqual(graph.edges.map(edge => [edge.source, edge.target]), [
       ['trigger', 'coder'], ['coder', 'test'], ['test', 'reviewer'], ['reviewer', 'deliver'],
     ])

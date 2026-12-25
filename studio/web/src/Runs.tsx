@@ -15,7 +15,7 @@ import { RunConfiguration } from './RunConfiguration'
 import { identifyGitFailure, RunFailure, safeRunEvidence } from './RunFailure'
 import { describeRun, missingGrantMessage } from './run-setup'
 import type { PublishedLaunchFlow } from './run-setup'
-import { activeRunStatuses as active, coderFailure, readClarification, runStatusLabels, awaitingCorrection as isAwaitingCorrection, correctionFormatError, deliveryPullRequest, directPullRequest, outputRecord, pullRequestStates, runDelivery, runRepair, reviewCorrectionLimitReached, unsuccessfulManualCorrection } from './run-result'
+import { activeRunStatuses as active, coderFailure, readAgentEvidence, readClarification, runStatusLabels, awaitingCorrection as isAwaitingCorrection, correctionFormatError, deliveryPullRequest, directPullRequest, outputRecord, pullRequestStates, runDelivery, runRepair, reviewCorrectionLimitReached, unsuccessfulManualCorrection } from './run-result'
 import { Empty, Feedback, Loading, Modal, PageTitle, useAction, useResource } from './ui'
 import './run-history.css'
 
@@ -675,6 +675,7 @@ function Evidence({ output, delivery, source }: { output: unknown; delivery?: bo
   const record = outputRecord(output)
   const artifacts = Array.isArray(record?.artifacts) ? record.artifacts as Artifact[] : []
   const failure = coderFailure(record?.errorCode)
+  const agent = readAgentEvidence(record)
   const unsupportedFailure = record?.errorCode === 'unsupported_operation'
   const report = unsupportedFailure ? textValue(record?.report) : ''
   const reason = record?.errorCode === 'coder_cannot_implement' || unsupportedFailure ? textValue(record?.reason) : ''
@@ -701,7 +702,25 @@ function Evidence({ output, delivery, source }: { output: unknown; delivery?: bo
     {mergeState && <strong className="review-verdict">{mergeState}</strong>}
     {pullRequest && <a href={pullRequest} target="_blank" rel="noreferrer" className="text-button">Çekme isteğini aç <ExternalLink size={15} aria-hidden="true" /></a>}
     {providerLink && providerLink !== pullRequest && <a href={providerLink} target="_blank" rel="noreferrer" className="text-button">Sağlayıcıda aç <ExternalLink size={15} aria-hidden="true" /></a>}
+    {agent?.execution && <div className="agent-mode"><span className="subtle-badge" data-testid="execution-mode">{agent.execution === 'agent' ? 'Ajan modu' : 'Prompt modu'}</span>
+      {agent.usageLine && <span className="muted" data-testid="agent-usage">{agent.usageLine}</span>}</div>}
+    {!agent?.execution && agent?.usageLine && <p className="muted" data-testid="agent-usage">{agent.usageLine}</p>}
+    {agent?.downgraded && <p className="muted" data-testid="execution-downgraded">Görev dışarıdan geldiği için prompt modunda çalıştı.</p>}
     {summary ? <p className="wrap-anywhere">{summary}</p> : null}
+    {agent && agent.paths.length > 0 && <ul className="stack-compact" aria-label="Kural dışı dosya yolları" data-testid="agent-policy-paths">
+      {agent.paths.map(path => <li key={path} className="wrap-anywhere"><code>{path}</code></li>)}</ul>}
+    {(agent?.summary || agent?.noReport) && <section aria-label="Ajanın özeti" data-testid="agent-summary"><h4>Ajanın özeti</h4>
+      <p className="muted">Ajanın kendi sözleri; Studio doğrulamadı.</p>
+      <p className="wrap-anywhere" style={{ whiteSpace: 'pre-wrap', color: 'var(--ink)' }}>{agent.summary ?? 'Ajan rapor vermedi.'}</p></section>}
+    {agent && agent.tests.length > 0 && <section aria-label="Ajanın çalıştırdığı testler" data-testid="agent-tests"><h4>Ajanın çalıştırdığı testler (kendi bildirimi)</h4>
+      <ul className="stack-compact">{agent.tests.map((test, index) => <li key={index} className="wrap-anywhere">
+        <span aria-hidden="true">{test.exitCode === 0 ? '✓' : '✗'}</span><span className="sr-only">{test.exitCode === 0 ? 'Geçti' : `Başarısız, çıkış kodu ${test.exitCode}`}</span> <code>{test.command}</code>
+        {test.exitCode !== 0 && <span className="muted"> (çıkış kodu {test.exitCode})</span>}</li>)}</ul></section>}
+    {agent && agent.unsupported.length > 0 && <section aria-label="Studio'nun yapamadığı işler" data-testid="agent-unsupported"><h4>Studio'nun yapamadığı işler</h4>
+      <ul className="stack-compact">{agent.unsupported.map((item, index) => <li key={index} className="wrap-anywhere"><strong className="agent-operation">{item.operation}</strong>
+        {item.report && <details><summary>Rapor</summary><p className="muted" style={{ whiteSpace: 'pre-wrap' }}>{item.report}</p></details>}</li>)}</ul></section>}
+    {agent?.notImplemented && <section aria-label="Yapılamayan kısım" data-testid="agent-not-implemented"><h4>Yapılamayan kısım</h4>
+      <p className="wrap-anywhere" style={{ whiteSpace: 'pre-wrap' }}>{agent.notImplemented}</p></section>}
     {reason ? <p className="wrap-anywhere" style={{ whiteSpace: 'pre-wrap' }}>{reason}</p> : null}
     {report ? <section aria-label="Kodlayıcının raporu" data-testid="coder-report"><h4>Kodlayıcının raporu</h4><p className="wrap-anywhere" style={{ whiteSpace: 'pre-wrap' }}>{report}</p></section> : null}
     {referenceName ? <p className="wrap-anywhere">Referans dal: <code>{referenceName}</code>{referenceRevision ? ` (${referenceRevision.slice(0, 7)})` : ''}. Kod bu daldan okundu; değişiklik çalıştırmanın hedef dalına teslim edilir.</p> : null}
