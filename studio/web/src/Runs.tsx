@@ -15,7 +15,9 @@ import { RunConfiguration } from './RunConfiguration'
 import { identifyGitFailure, RunFailure, safeRunEvidence } from './RunFailure'
 import { describeRun, missingGrantMessage } from './run-setup'
 import type { PublishedLaunchFlow } from './run-setup'
-import { activeRunStatuses as active, coderFailure, readAgentEvidence, readClarification, runStatusLabels, awaitingCorrection as isAwaitingCorrection, correctionFormatError, deliveryPullRequest, directPullRequest, outputRecord, pullRequestStates, runDelivery, runRepair, reviewCorrectionLimitReached, unsuccessfulManualCorrection } from './run-result'
+import { activeRunStatuses as active, coderFailure, readAgentEvidence, readAgentTrace, readModelUsage, readClarification, runStatusLabels, awaitingCorrection as isAwaitingCorrection, correctionFormatError, deliveryPullRequest, directPullRequest, outputRecord, pullRequestStates, runDelivery, runRepair, reviewCorrectionLimitReached, unsuccessfulManualCorrection } from './run-result'
+import { AgentTrace } from './AgentTrace'
+import { RunTotals, StepDuration } from './RunTiming'
 import { Empty, Feedback, Loading, Modal, PageTitle, useAction, useResource } from './ui'
 import './run-history.css'
 
@@ -480,7 +482,7 @@ export function RunDetail({ project, user, runId, flows, connections, onConnecti
           onChange={next => setOverrides(changedBindings(run.connectionIds, next))} requiredAliases={missingAliases} /><div className="button-row"><button type="button" className="button primary" disabled={action.busy || missingAliases?.some(alias => !currentBindings[alias])} onClick={() => void action.act(() => update('resume', { connectionIds: overrides }))}>Çalıştırmayı sürdür</button><button type="button" className="button secondary" onClick={() => setAddConnection(true)}>Bağlantı ekle</button></div></div>}
       </section>}
       <div className="run-layout"><section className="timeline" id="run-evidence"><h2>Adımlar ve kanıtlar</h2>
-        {graph.nodes.map(node => <RunStep key={node.id} id={node.id} node={node} step={steps[node.id]} runStatus={run.status} source={run.source}
+        {graph.nodes.map(node => <RunStep key={node.id} id={node.id} node={node} step={steps[node.id]} runStatus={run.status} spans={run.stepSpans} source={run.source}
           pending={run.pendingNodeId === node.id ? (clarification ? 'awaiting_answer' : run.status) : undefined}
           clarifications={run.clarifications?.filter(entry => entry.nodeId === node.id)} operations={run.operations?.filter(operation => operation.nodeId === node.id)}
           repairing={repair?.historicalFailures.has(node.id)} retryLabel={node.id === retryNode?.id ? undefined : retryLabel(node)}
@@ -488,11 +490,11 @@ export function RunDetail({ project, user, runId, flows, connections, onConnecti
           awaitingCorrection={awaitingCorrection} retryBusy={action.busy} onRetry={() => void action.act(() => retryStep(node.id))}
           onChildRun={node.type === 'subflow' ? onRun : undefined} />)}
         {Object.entries(steps).filter(([id]) => !nodeIds.has(id)).map(([id, step]) => <RunStep key={id} id={id} step={step}
-          runStatus={run.status} source={run.source} correctionRoundLimit={correctionRoundLimit}
+          runStatus={run.status} spans={run.stepSpans} source={run.source} correctionRoundLimit={correctionRoundLimit}
           manualCorrectionFailed={manualCorrectionFailed} hardCorrectionLimitReached={hardCorrectionLimitReached} awaitingCorrection={awaitingCorrection} repairing={repair?.historicalFailures.has(id)} />)}
         {!graph.nodes.length && !Object.keys(steps).length && <p className="muted">Adım kayıtları henüz oluşmadı.</p>}
       </section><aside className="run-context panel"><h2>Çalıştırma bilgileri</h2><dl className="metadata">
-        <div><dt>Kimlik</dt><dd className="wrap-anywhere">{run.id}</dd></div><div><dt>Son güncelleme</dt><dd>{displayDate(run.updatedAt)}</dd></div><div><dt>Tetikleyici</dt><dd>{providerNames[run.trigger?.provider ?? ''] ?? 'Panel'}</dd></div>
+        <div><dt>Kimlik</dt><dd className="wrap-anywhere">{run.id}</dd></div><div><dt>Son güncelleme</dt><dd>{displayDate(run.updatedAt)}</dd></div><RunTotals spans={run.stepSpans} createdAt={run.createdAt} active={active.has(run.status)} /><div><dt>Tetikleyici</dt><dd>{providerNames[run.trigger?.provider ?? ''] ?? 'Panel'}</dd></div>
         {run.trigger?.eventId && <div><dt>Olay kimliği</dt><dd className="wrap-anywhere">{run.trigger.eventId}</dd></div>}
         {run.trigger?.intake === 'pull' && run.trigger.taskIdentity && <div><dt>Kaynak</dt><dd className="wrap-anywhere">Jira’dan panelde alındı · {run.trigger.taskIdentity.taskId}</dd></div>}
         {run.trigger?.taskIdentity && <div><dt>Görev kimliği</dt><dd className="wrap-anywhere">{run.trigger.taskIdentity.taskId}</dd></div>}
@@ -562,11 +564,12 @@ function ApprovalControls({ note, onNote, onDecide, disabled }: {
 
 function formatOutput(value: unknown) { return typeof value === 'string' ? value : JSON.stringify(value, null, 2) ?? '—' }
 
-function RunStep({ id, node, step, runStatus, pending, clarifications, source, repairing, operations, correctionRoundLimit, manualCorrectionFailed, hardCorrectionLimitReached, awaitingCorrection, retryLabel, retryBusy, onRetry, onChildRun }: {
+function RunStep({ id, node, step, runStatus, spans, pending, clarifications, source, repairing, operations, correctionRoundLimit, manualCorrectionFailed, hardCorrectionLimitReached, awaitingCorrection, retryLabel, retryBusy, onRetry, onChildRun }: {
   id: string
   node?: GraphNode
   step?: Step
   runStatus: RunStatus
+  spans?: unknown
   pending?: string
   clarifications?: ClarificationRecord[]
   awaitingCorrection: boolean
@@ -590,10 +593,10 @@ function RunStep({ id, node, step, runStatus, pending, clarifications, source, r
   const status = state === 'awaiting_confirmation' ? 'awaiting_confirmation' : pending || (repairing && (!step || step.status === 'failed' || step.status === 'pending') ? 'repairing' : step?.status) || 'pending'
   return <article className="timeline-step" id={`run-step-${id}`} data-status={status}>
     <span className={`node-icon ${catalog?.tone ?? 'blue'}`}>{catalog ? <catalog.icon size={17} aria-hidden="true" /> : <CircleDot size={16} aria-hidden="true" />}</span>
-    <div className="step-content"><header><div><h3>{node?.label || id}</h3>{catalog && <p className="step-type">{catalog.title}</p>}</div><Status status={status} /></header>
+    <div className="step-content"><header><div><h3>{node?.label || id}</h3>{catalog && <p className="step-type">{catalog.title}</p>}<StepDuration spans={spans} nodeId={id} runActive={active.has(runStatus)} /></div><Status status={status} /></header>
       {(step?.actor || step?.actedAt) && <p className="muted">{[step.actor, step.actedAt ? displayDate(step.actedAt) : undefined].filter(Boolean).join(' · ')}</p>}
       {step?.repairHistory?.length
-        ? <RepairHistory awaitingAnswer={pending === 'awaiting_answer'} entries={step.repairHistory} state={state} mode={step.repairMode} kind={step.repairKind} runStatus={runStatus}
+        ? <RepairHistory awaitingAnswer={pending === 'awaiting_answer'} entries={step.repairHistory} spans={spans} state={state} mode={step.repairMode} kind={step.repairKind} runStatus={runStatus}
           correctionRoundLimit={correctionRoundLimit} manualCorrectionFailed={manualCorrectionFailed} hardCorrectionLimitReached={hardCorrectionLimitReached} source={source} />
         : step?.output !== undefined && step.output !== null && <Evidence output={step.output} delivery={node?.type === 'deliver'} source={source} />}
       {skipped.length > 0 && <section className="skipped-findings" aria-label="Atlanan bulgular" data-testid="skipped-findings">
@@ -639,9 +642,10 @@ function repairMessage(awaitingAnswer: boolean, state: Step['repairState'], runS
   return 'Düzeltme turu durdu.'
 }
 
-function RepairHistory({ awaitingAnswer, entries, state, kind, mode, runStatus, correctionRoundLimit, manualCorrectionFailed, hardCorrectionLimitReached, source }: {
+function RepairHistory({ awaitingAnswer, entries, spans, state, kind, mode, runStatus, correctionRoundLimit, manualCorrectionFailed, hardCorrectionLimitReached, source }: {
   awaitingAnswer: boolean
   entries: RepairEntry[]
+  spans?: unknown
   state?: Step['repairState']
   mode?: Step['repairMode']
   kind?: Step['repairKind']
@@ -663,7 +667,7 @@ function RepairHistory({ awaitingAnswer, entries, state, kind, mode, runStatus, 
       <h4>{round > 0 ? `Düzeltme turu ${round}` : kind === 'merge-conflict' ? 'İlk teslimat' : kind === 'staging' ? 'İlk ortam doğrulaması' : results.some(result => result.type === 'reviewer') ? 'İlk uygulama ve inceleme' : 'İlk uygulama ve test'}</h4>
       <ol>
         {results.map(({ nodeId, type, status, output }, index) => <li className="repair-result" key={`${nodeId}-${index}`}>
-          <header><h5>{nodeCatalog[type].title}</h5><Status status={status} /></header>
+          <header><h5>{nodeCatalog[type].title}</h5><StepDuration spans={spans} nodeId={nodeId} runActive={active.has(runStatus)} round={round} /><Status status={status} /></header>
           {output !== undefined && output !== null ? <Evidence output={output} delivery={type === 'deliver'} source={source} /> : null}
         </li>)}
       </ol>
@@ -676,6 +680,8 @@ function Evidence({ output, delivery, source }: { output: unknown; delivery?: bo
   const artifacts = Array.isArray(record?.artifacts) ? record.artifacts as Artifact[] : []
   const failure = coderFailure(record?.errorCode)
   const agent = readAgentEvidence(record)
+  const trace = readAgentTrace(output)
+  const modelUsage = readModelUsage(output)
   const unsupportedFailure = record?.errorCode === 'unsupported_operation'
   const report = unsupportedFailure ? textValue(record?.report) : ''
   const reason = record?.errorCode === 'coder_cannot_implement' || unsupportedFailure ? textValue(record?.reason) : ''
@@ -705,6 +711,7 @@ function Evidence({ output, delivery, source }: { output: unknown; delivery?: bo
     {agent?.execution && <div className="agent-mode"><span className="subtle-badge" data-testid="execution-mode">{agent.execution === 'agent' ? 'Ajan modu' : 'Prompt modu'}</span>
       {agent.usageLine && <span className="muted" data-testid="agent-usage">{agent.usageLine}</span>}</div>}
     {!agent?.execution && agent?.usageLine && <p className="muted" data-testid="agent-usage">{agent.usageLine}</p>}
+    {modelUsage && <p className="muted" data-testid="model-usage">{modelUsage}</p>}
     {agent?.downgraded && <p className="muted" data-testid="execution-downgraded">Görev dışarıdan geldiği için prompt modunda çalıştı.</p>}
     {summary ? <p className="wrap-anywhere">{summary}</p> : null}
     {agent && agent.paths.length > 0 && <ul className="stack-compact" aria-label="Kural dışı dosya yolları" data-testid="agent-policy-paths">
@@ -743,6 +750,7 @@ function Evidence({ output, delivery, source }: { output: unknown; delivery?: bo
     {Array.isArray(record?.verification) ? <ProjectVerification checks={record.verification} /> : null}
     {artifacts.filter(artifact => artifact && (!pullRequest || artifact.type !== 'link' || artifact.content !== pullRequest))
       .map((artifact, index) => <ArtifactView key={`${artifact.name}-${index}`} artifact={artifact} delivery={delivery} source={source} />)}
+    {trace && <AgentTrace trace={trace} />}
     <details><summary>Ham adım çıktısı</summary><pre>{formatOutput(safeRunEvidence(output))}</pre></details>
   </div>
 }

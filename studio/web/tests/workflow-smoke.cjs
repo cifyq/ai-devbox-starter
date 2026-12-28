@@ -26,6 +26,7 @@ const { launchRunOverviewSmoke } = require('./launch-run-overview-smoke.cjs')
 const { githubOAuthRepositorySmoke } = require('./github-oauth-repository-smoke.cjs')
 const { githubConnectionSetupSmoke } = require('./github-connection-setup-smoke.cjs')
 const { projectSettingsSmoke } = require('./project-settings-smoke.cjs')
+const { runTraceSmoke } = require('./run-trace-smoke.cjs')
 const { firstTaskSmoke } = require('./first-task-smoke.cjs')
 const { memberTaskSmoke } = require('./member-task-smoke.cjs')
 
@@ -216,6 +217,7 @@ async function smoke() {
     await githubSourceSmoke(browser, base)
     await githubAppSmoke(browser, base)
     await projectSettingsSmoke(browser, base)
+    await runTraceSmoke(browser, base)
   } finally {
     await browser.close()
   }

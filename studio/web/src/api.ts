@@ -94,7 +94,25 @@ export interface ClarificationRecord {
 }
 /** Body of POST /runs/{run}/answer. `requestId` makes a repeated submit a no-op. */
 export interface ClarificationAnswer { requestId: string; nodeId: string; gateToken: string; round: number; optionId?: string; text?: string }
-export interface Run extends RunSummary { clarifications?: ClarificationRecord[]; input?: unknown; steps?: Record<string, Step>; connectionIds?: Bindings; error?: string; graph?: Graph; source?: Source; operations?: Operation[]; capabilities?: RecoveryCapabilities; approvals?: Record<string, { approved: boolean; input?: unknown; actor?: string; actedAt?: string; gateToken?: string; snapshot?: string; stagingCorrectionCycle?: number }> }
+/** One timed execution of a node, recorded by the server from Postgres time. A span without finishedAt is not closed. */
+export interface StepSpan { node: string; kind: 'step' | 'correction' | 'staging' | 'staff'; round?: number; startedAt: string; finishedAt?: string; status: string }
+export type TraceKind = 'turn' | 'message' | 'reasoning' | 'command' | 'tool' | 'file' | 'error' | 'log' | 'gap'
+export type TraceSeverity = 'info' | 'warning' | 'error'
+/** Display-safe agent session event. Fields other than seq, t, kind and severity depend on the kind. */
+export interface TraceEvent {
+  seq: number; t: number | null; kind: TraceKind; severity: TraceSeverity
+  index?: number; status?: string; inputTokens?: number; cachedInputTokens?: number; outputTokens?: number; reasoningTokens?: number
+  durationMs?: number; text?: string; phase?: string; command?: string; exitCode?: number | null; output?: string
+  name?: string; input?: string; action?: string; paths?: string[]; pattern?: string; source?: string; level?: string; target?: string
+  repeat?: number; omitted?: number
+}
+export interface AgentTrace {
+  cli: string; model?: string; durationMs?: number
+  totals: { turns: number; inputTokens: number; cachedInputTokens: number; outputTokens: number; reasoningTokens: number; costUsd?: number
+    commands: number; failedCommands: number; filesChanged: number; errors: number; warnings: number; events: number }
+  events: TraceEvent[]; truncated: boolean
+}
+export interface Run extends RunSummary { stepSpans?: StepSpan[]; clarifications?: ClarificationRecord[]; input?: unknown; steps?: Record<string, Step>; connectionIds?: Bindings; error?: string; graph?: Graph; source?: Source; operations?: Operation[]; capabilities?: RecoveryCapabilities; approvals?: Record<string, { approved: boolean; input?: unknown; actor?: string; actedAt?: string; gateToken?: string; snapshot?: string; stagingCorrectionCycle?: number }> }
 export type TriggerFilter = Partial<Record<'event' | 'repository' | 'type' | 'state' | 'label', string>>
 export interface Trigger { id: string; name: string; flowId: string; provider: string; url: string; filter?: TriggerFilter; taskResourceId?: string }
 

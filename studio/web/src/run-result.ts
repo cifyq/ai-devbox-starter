@@ -1,5 +1,5 @@
 import { githubRepository } from '@/lib/github-source'
-import type { Graph, Run, Source, Step } from './api'
+import type { AgentTrace, Graph, Run, Source, Step, StepSpan, TraceEvent, TraceKind, TraceSeverity } from './api'
 
 export const activeRunStatuses = new Set(['queued', 'running', 'waiting_approval', 'waiting_connection', 'waiting_external'])
 
@@ -81,6 +81,114 @@ export function readAgentEvidence(record?: Record<string, unknown>) {
   const paths = (Array.isArray(record.paths) ? record.paths : []).filter((item): item is string => typeof item === 'string')
   return { execution, downgraded: record.executionDowngraded === 'intake', summary: text(record.agentSummary) === '(no report)' ? undefined : text(record.agentSummary), noReport: record.agentSummary === '(no report)', usageLine, tests, unsupported,
     notImplemented: text(record.notImplemented), paths: record.errorCode === 'agent_patch_policy' ? paths : [] }
+}
+
+const tokenFormat = new Intl.NumberFormat('tr-TR')
+const spanKinds = new Set(['step', 'correction', 'staging', 'staff'])
+const maxSpans = 200
+
+/** The valid spans of a run. A malformed list or entry is dropped; the rest of the page still renders. */
+function readSpans(value: unknown) {
+  return (Array.isArray(value) ? value.slice(0, maxSpans) : []).flatMap(item => {
+    const span = outputRecord(item)
+    if (typeof span?.node !== 'string' || typeof span.startedAt !== 'string' || !Number.isFinite(Date.parse(span.startedAt))) return []
+    if (span.finishedAt !== undefined && span.finishedAt !== null && (typeof span.finishedAt !== 'string' || !Number.isFinite(Date.parse(span.finishedAt)))) return []
+    const kind = typeof span.kind === 'string' && spanKinds.has(span.kind) ? span.kind as StepSpan['kind'] : 'step'
+    return [{ node: span.node, kind, round: number(span.round), startedAt: span.startedAt,
+      finishedAt: typeof span.finishedAt === 'string' ? span.finishedAt : undefined, status: typeof span.status === 'string' ? span.status : 'unknown' }]
+  })
+}
+
+/**
+ * Time a node spent executing. Without a round it covers the node's own step and staff spans; with a round it covers
+ * that correction or staging round. An open span on an active run is running; on a finished run, or after an
+ * interruption, its end is unknown and never guessed.
+ */
+export function readStepTiming(value: unknown, nodeId: string, runActive: boolean, round?: number) {
+  const spans = readSpans(value).filter(span => span.node === nodeId &&
+    (round === undefined ? span.kind === 'step' || span.kind === 'staff' : (span.kind === 'correction' || span.kind === 'staging') && span.round === round))
+  if (!spans.length) return undefined
+  const closed = spans.filter(span => span.finishedAt)
+  const open = spans.filter(span => !span.finishedAt)
+  const last = spans.at(-1)!
+  const running = runActive && !last.finishedAt && last.status !== 'interrupted'
+  return {
+    attempts: spans.length,
+    durationMs: closed.reduce((total, span) => total + Math.max(0, Date.parse(span.finishedAt!) - Date.parse(span.startedAt)), 0),
+    closed: closed.length, running, unknown: !running && open.length > 0,
+    startedAt: spans[0].startedAt, finishedAt: closed.length ? closed.map(span => span.finishedAt!).sort().at(-1) : undefined,
+    runningSince: running ? Date.parse(last.startedAt) : undefined,
+  }
+}
+
+/** Run totals from the spans: the first start to the last finish, and the time spent inside closed spans. */
+export function readRunTiming(value: unknown, createdAt: string) {
+  const spans = readSpans(value)
+  const created = Date.parse(createdAt)
+  if (!spans.length || !Number.isFinite(created)) return undefined
+  const finished = spans.flatMap(span => span.finishedAt ? [Date.parse(span.finishedAt)] : [])
+  return { createdMs: created, lastFinishedMs: finished.length ? Math.max(...finished) : undefined,
+    workMs: spans.reduce((total, span) => total + (span.finishedAt ? Math.max(0, Date.parse(span.finishedAt) - Date.parse(span.startedAt)) : 0), 0) }
+}
+
+/** "1 dk 5 sn" as an ISO 8601 duration for the time element. */
+export function isoDuration(ms: number) { return `PT${Math.max(0, Math.round(ms / 1000))}S` }
+
+const traceKinds = new Set<string>(['turn', 'message', 'reasoning', 'command', 'tool', 'file', 'error', 'log', 'gap'])
+const traceSeverities = new Set<string>(['info', 'warning', 'error'])
+const maxTraceEvents = 400
+const maxTraceText = 4000
+
+const count = (value: unknown) => { const result = number(value); return result === undefined ? 0 : Math.max(0, result) }
+const text = (value: unknown) => typeof value === 'string' && value ? value.slice(0, maxTraceText) : undefined
+
+/** The agent session trace of a step output, or nothing when it is missing or unusable. Every field is validated; text stays plain. */
+export function readAgentTrace(output: unknown): AgentTrace | undefined {
+  const trace = outputRecord(outputRecord(output)?.agentTrace)
+  if (!trace || !Array.isArray(trace.events)) return undefined
+  const events = trace.events.slice(0, maxTraceEvents).flatMap((item, position): TraceEvent[] => {
+    const event = outputRecord(item)
+    if (!event) return []
+    const kind = (typeof event.kind === 'string' && traceKinds.has(event.kind) ? event.kind : undefined) as TraceKind | undefined
+    if (!kind) return []
+    const severity = (typeof event.severity === 'string' && traceSeverities.has(event.severity) ? event.severity : 'info') as TraceSeverity
+    const exit = event.exitCode === null ? null : number(event.exitCode)
+    return [{ seq: number(event.seq) ?? position, t: number(event.t) !== undefined && event.t as number >= 0 ? event.t as number : null, kind, severity,
+      index: number(event.index), status: text(event.status), inputTokens: number(event.inputTokens), cachedInputTokens: number(event.cachedInputTokens),
+      outputTokens: number(event.outputTokens), reasoningTokens: number(event.reasoningTokens), durationMs: number(event.durationMs),
+      text: text(event.text) ?? text(event.error), phase: text(event.phase), command: text(event.command), exitCode: exit, output: text(event.output),
+      name: text(event.name), input: text(event.input), action: text(event.action),
+      paths: Array.isArray(event.paths) ? event.paths.flatMap(path => typeof path === 'string' ? [path.slice(0, 300)] : []).slice(0, 20) : undefined,
+      pattern: text(event.pattern), source: text(event.source), level: text(event.level), target: text(event.target),
+      repeat: number(event.repeat), omitted: number(event.omitted) }]
+  })
+  const totals = outputRecord(trace.totals)
+  const cut = outputRecord(trace.truncated)
+  return {
+    cli: text(trace.cli) ?? 'agent', model: text(trace.model)?.slice(0, 100), durationMs: number(trace.durationMs),
+    totals: { turns: count(totals?.turns), inputTokens: count(totals?.inputTokens), cachedInputTokens: count(totals?.cachedInputTokens),
+      outputTokens: count(totals?.outputTokens), reasoningTokens: count(totals?.reasoningTokens), costUsd: number(totals?.costUsd),
+      commands: count(totals?.commands), failedCommands: count(totals?.failedCommands), filesChanged: count(totals?.filesChanged),
+      errors: count(totals?.errors), warnings: count(totals?.warnings), events: count(totals?.events) || events.length },
+    events, truncated: Boolean(cut && Object.keys(cut).length),
+  }
+}
+
+/** "30.695 giriş / 323 çıkış token" and "$0,42", for the trace summary and the prompt-mode usage line. */
+export function usageParts(input?: number, output?: number, cost?: number) {
+  return [input !== undefined && output !== undefined ? `${tokenFormat.format(input)} giriş / ${tokenFormat.format(output)} çıkış token`
+    : input !== undefined ? `${tokenFormat.format(input)} giriş token` : output !== undefined ? `${tokenFormat.format(output)} çıkış token` : undefined,
+    cost !== undefined && `$${costFormat.format(cost)}`].filter((part): part is string => Boolean(part))
+}
+
+/** What prompt-mode coder and reviewer calls cost, as one line. Unknown fields are left out. */
+export function readModelUsage(output: unknown) {
+  const usage = outputRecord(outputRecord(output)?.modelUsage)
+  const calls = number(usage?.calls)
+  if (!usage || calls === undefined || calls < 0) return undefined
+  const duration = number(usage.durationMs)
+  return ['Model kullanımı: ' + `${calls} çağrı`, duration !== undefined && formatDuration(duration),
+    ...usageParts(number(usage.inputTokens), number(usage.outputTokens), number(usage.costUsd))].filter(Boolean).join(' · ')
 }
 
 export function correctionFormatError(code: unknown, summary: unknown) {

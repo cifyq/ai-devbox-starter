@@ -84,10 +84,19 @@ function safeGitRef(source?: Record<string, unknown>) {
 }
 
 export function safeRunEvidence(value: unknown) {
-  const output = asRecord(value)
+  const evidence = withoutTraceBody(value)
+  const output = asRecord(evidence)
   const source = asRecord(output?.source)
-  if (source?.kind !== 'git' || (!gitCode(output?.errorCode) && !isLegacyGit(output?.summary))) return value
+  if (source?.kind !== 'git' || (!gitCode(output?.errorCode) && !isLegacyGit(output?.summary))) return evidence
   return { ...output, source: { kind: 'git', location: safeGitLocation(source), ref: safeGitRef(source) } }
+}
+
+/** The agent session has its own section; the raw view only says how many events it holds. */
+function withoutTraceBody(value: unknown) {
+  const output = asRecord(value)
+  if (!output || !('agentTrace' in output)) return value
+  const events = asRecord(output.agentTrace)?.events
+  return { ...output, agentTrace: `[${Array.isArray(events) ? events.length : 0} olay — Ajan oturumu bölümünde]` }
 }
 
 export function RunFailure({ run, graph, gitFailure, project, user, onSourceSettings, onGitHubSettings, onConnections, onWorkflow, onFreshRun, onRetrySame, busy }: {
