@@ -162,3 +162,17 @@ export function saveAnswerDraft(userId: string, runId: string, nodeId: string, r
 export function clearAnswerDraft(userId: string, runId: string, nodeId: string, round: number) {
   try { sessionStorage.removeItem(answerKey(userId, runId, nodeId, round)) } catch { /* Storage is optional. */ }
 }
+
+const lastTaskFlowKey = (userId: string, projectId: string) =>
+  `studio-task-flow/v1/${encodeURIComponent(userId)}/${encodeURIComponent(projectId)}`
+
+/** The task flow this user last ran in this project. It is only a preference; the caller checks it is still available. */
+export function readLastTaskFlow(userId: string, projectId: string) {
+  try { return localStorage.getItem(lastTaskFlowKey(userId, projectId)) || undefined }
+  catch { return undefined }
+}
+
+export function saveLastTaskFlow(userId: string, projectId: string, flowId: string) {
+  try { localStorage.setItem(lastTaskFlowKey(userId, projectId), flowId) }
+  catch { /* Storage is optional. */ }
+}

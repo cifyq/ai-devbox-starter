@@ -532,6 +532,7 @@ async function firstTaskSmoke(browser, base) {
     const publishRevisions = []
     let runBody
     let publishedTask
+    let releaseFlows
     await page.route('**/api/projects', route => route.fulfill({ json: [composerProject] }))
     await page.route(`**/api/projects/${composerProject.id}/**`, route => {
       const request = route.request()
@@ -603,8 +604,9 @@ async function firstTaskSmoke(browser, base) {
     await diffNote.waitFor()
     await diffNote.getByRole('button', { name: 'Akışı düzenle' }).waitFor()
     assert.deepEqual(composerPosts, { create: 1, publish: 0, run: 0 })
-    assert.equal(composerFlows[0].name, 'Sepet toplamını düzelt')
+    assert.equal(composerFlows[0].name, 'Görev akışı', 'A new task flow gets a generic name, not the task title.')
     assert.deepEqual(composerFlows[0].graph.nodes.at(-1).config, { mode: 'diff' })
+    const manualGraph = structuredClone(composerFlows[0].graph)
     await publishTask.click()
     await composer.getByRole('alert').getByText('Yayımlama başarısız.').waitFor()
     assert.equal(await composer.getByLabel('Görev açıklaması ve kabul ölçütleri').inputValue(), 'İndirimli toplam, kuruşa yuvarlanır.')
@@ -659,8 +661,14 @@ async function firstTaskSmoke(browser, base) {
     await page.getByRole('link', { name: 'Akışlar', exact: true }).click()
     await composer.getByLabel('Görev başlığı').fill('İkinci sepet görevi')
     await composer.getByLabel('Görev açıklaması ve kabul ölçütleri').fill('Boş sepetin toplamı sıfır.')
-    await composer.getByText('Ayarları değiştir', { exact: true }).click()
     const savedFlowSelect = composer.getByLabel('Görev akışı')
+    // The flow that was just run is preselected and shown above the task fields, outside the settings.
+    await composer.getByText(/Bu görev şu akışla çalışacak:/).waitFor()
+    assert.equal(await savedFlowSelect.inputValue(), 'composed-task')
+    assert.equal(await page.evaluate(() => Object.entries(localStorage).find(([key]) => key.startsWith('studio-task-flow/'))?.[1]), 'composed-task')
+    assert.equal(await composer.getByText('Ayarları değiştir', { exact: true }).count(), 0, 'An existing flow shows no new-flow settings.')
+    assert.deepEqual(composerPosts, { create: 1, publish: 3, run: 2 }, 'Opening the next task does not create or publish a flow.')
+    await composer.getByRole('button', { name: 'Akışı düzenle' }).waitFor()
     await savedFlowSelect.selectOption('composed-task')
     await composer.getByRole('button', { name: 'Çalıştırmayı hazırla' }).click()
     await launch.waitFor()
@@ -671,12 +679,107 @@ async function firstTaskSmoke(browser, base) {
     publishedTask = { ...publishedTask, graph: nonManual, version: 4 }
     await button('Akışları yenile').click()
     await composer.getByRole('alert').getByText('Seçilen akış artık kullanılamıyor.').waitFor()
-    if (!(await savedFlowSelect.isVisible())) await composer.getByText('Ayarları değiştir', { exact: true }).click()
     await savedFlowSelect.selectOption('')
     await giveTask.waitFor()
+    await composer.getByText('Ayarları değiştir', { exact: true }).waitFor()
     assert.equal(await composer.getByLabel('Görev başlığı').inputValue(), 'İkinci sepet görevi')
     assert.equal(await composer.getByLabel('Görev açıklaması ve kabul ölçütleri').inputValue(), 'Boş sepetin toplamı sıfır.')
     assert.deepEqual(composerPosts, { create: 1, publish: 3, run: 2 })
+    // Preselection rules against a separate project: loading and failed flow lists, last-used with draft edits,
+    // stale or non-task last-used ids, and the generic name on collision.
+    const pick = { ...composerProject, id: 'pick-fixture' }
+    const nonTask = { nodes: [manualGraph.nodes[0]], edges: [] }
+    const taskFlow = (id, name, extra = {}) => ({ id, name, revision: 1, publishedVersion: 1, graph: manualGraph, connectionIds: { copilot: copilot.id }, ...extra })
+    const published = { clean: taskFlow('clean', 'Temiz akış'), edited: taskFlow('edited', 'Düzenlenen akış', { draftDiffersFromPublished: true }),
+      broken: taskFlow('broken', 'Bozulan akış', { draftDiffersFromPublished: true }),
+      taken: taskFlow('taken', 'Görev akışı', { draftDiffersFromPublished: true }) }
+    const publishedGraphs = { clean: manualGraph, edited: manualGraph, broken: nonTask, taken: nonTask }
+    let pickList = []
+    let holdFlows
+    let failFlows = false
+    let failPublished = false
+    const pickPosts = []
+    await page.route('**/api/projects', route => route.fulfill({ json: [pick] }))
+    await page.route(`**/api/projects/${pick.id}/**`, async route => {
+      const request = route.request()
+      const path = new URL(request.url()).pathname.split(pick.id)[1]
+      const reply = (json, status = 200) => route.fulfill({ json, status })
+      if (path === '/connections') return reply([copilot, personalCopilot, personalWriter])
+      if (path === '/connection-defaults') return reply({ personal: { 'github-write': personalWriter.id }, shared: {} })
+      if (path === '/agent-profiles') return reply([{ ...profile, model: 'fixture-coding-model' }])
+      if (path === '/flows' && request.method() === 'POST') {
+        pickPosts.push(request.postDataJSON())
+        return reply({ ...request.postDataJSON(), id: 'made', revision: 1 }, 201)
+      }
+      if (path === '/flows') {
+        await holdFlows
+        return failFlows ? reply({ error: 'Akışlar yüklenemedi.' }, 503) : reply(pickList)
+      }
+      const [, id, tail] = /^\/flows\/([^/]+)(.*)$/.exec(path) ?? []
+      if (tail === '/published' && failPublished) return reply({ error: 'Yayımlanan sürüm okunamadı.' }, 503)
+      if (tail === '/published' && publishedGraphs[id]) return reply({ version: 1, graph: publishedGraphs[id], connectionIds: { copilot: copilot.id }, source: initialSource })
+      return reply([])
+    })
+    const lastUsedKey = `studio-task-flow/v1/${owner.id}/${pick.id}`
+    const openPick = async (list, lastUsed) => {
+      pickList = list
+      await page.evaluate(([key, value]) => value ? localStorage.setItem(key, value) : localStorage.removeItem(key), [lastUsedKey, lastUsed])
+      await page.goto(url(pick.id))
+    }
+    const choice = () => composer.getByLabel('Görev akışı')
+    holdFlows = new Promise(resolve => { releaseFlows = resolve })
+    await openPick([published.clean])
+    await composer.getByText('Görev akışları yükleniyor…').waitFor()
+    await composer.getByText('Görev akışı seçiliyor…').waitFor()
+    await composer.getByLabel('Görev başlığı').fill('Yüklenirken görev')
+    await composer.getByLabel('Görev açıklaması ve kabul ölçütleri').fill('Liste gelmeden akış oluşmaz.')
+    assert.equal(await giveTask.isDisabled(), true, 'No task starts before the flow list loads.')
+    assert.equal(pickPosts.length, 0)
+    releaseFlows()
+    await choice().waitFor()
+    assert.equal(await choice().inputValue(), 'clean')
+    holdFlows = undefined
+    failFlows = true
+    await openPick([published.clean])
+    await composer.getByRole('alert').getByText('Akışlar yüklenemedi.').waitFor()
+    assert.equal(await giveTask.isDisabled(), true, 'No flow is created while the flow list failed to load.')
+    assert.equal(await page.getByText('Akışlar yükleniyor…').count(), 0, 'The library does not keep loading after the list failed.')
+    failFlows = false
+    await composer.getByRole('button', { name: 'Tekrar dene' }).click()
+    await choice().waitFor()
+    assert.equal(await choice().inputValue(), 'clean')
+    assert.equal(pickPosts.length, 0)
+    failPublished = true
+    await openPick([published.edited])
+    await composer.getByRole('alert').getByText('Yayımlanan sürüm okunamadı.').waitFor()
+    assert.equal(await giveTask.isDisabled(), true, 'A failed published check does not default to a new flow.')
+    failPublished = false
+    await composer.getByRole('button', { name: 'Tekrar dene' }).click()
+    await choice().waitFor()
+    assert.equal(await choice().inputValue(), 'edited')
+    assert.equal(pickPosts.length, 0)
+    await openPick([published.clean, published.edited], 'edited')
+    await choice().waitFor()
+    assert.equal(await choice().inputValue(), 'edited', 'The last-used flow is kept even with unpublished edits.')
+    await openPick([published.clean, published.edited], 'removed-flow')
+    await choice().waitFor()
+    assert.equal(await choice().inputValue(), 'clean', 'A stale last-used id falls back to the first runnable flow.')
+    await openPick([published.broken, published.clean], 'broken')
+    await choice().waitFor()
+    assert.equal(await choice().inputValue(), 'clean', 'A last-used flow whose published version is not a panel task is skipped.')
+    await openPick([published.broken, published.edited, published.taken])
+    await choice().waitFor()
+    assert.equal(await choice().inputValue(), 'edited', 'With no last-used flow, a flow with unpublished edits is preselected when its published version is a task.')
+    await openPick([published.broken, published.taken])
+    await choice().waitFor()
+    assert.equal(await choice().inputValue(), '', 'Without a runnable flow the composer defaults to a new flow.')
+    await composer.getByText('Ayarları değiştir', { exact: true }).waitFor()
+    await composer.getByLabel('Görev başlığı').fill('Çakışan ad')
+    await composer.getByLabel('Görev açıklaması ve kabul ölçütleri').fill('Genel ad numaralanır.')
+    await giveTask.click()
+    await composer.getByText('Taslak akış:').waitFor()
+    assert.equal(pickPosts.length, 1)
+    assert.equal(pickPosts[0].name, 'Görev akışı 2')
     console.log('PASS: mobile task entry, explicit publish and launch, draft and published-version recovery, and fallback from an unavailable saved flow.')
 
     console.log('PASS: first panel task with tested profile and configurable PR, scoped detour and OAuth restoration, manual launch draft, optional profile-backed GitHub intake, and personal-only manual fallback.')

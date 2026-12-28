@@ -97,11 +97,13 @@ function TemplateLibrary({ hasFlows, weather, lifecycleAvailable, onTemplate }: 
   </details>
 }
 
-export function WorkflowLibrary({ flows, weather, lifecycleAvailable, error, pending, setup, composer, onRefresh, onNew, onGenerate, onOpen, onTemplate, onConnect }: {
+export function WorkflowLibrary({ flows, weather, lifecycleAvailable, error, quietError, pending, setup, composer, onRefresh, onNew, onGenerate, onOpen, onTemplate, onConnect }: {
   flows?: Flow[]
   weather: WeatherTemplate
   lifecycleAvailable: boolean
   error?: string
+  /** The error is shown elsewhere (the composer), so this list only stops loading. */
+  quietError?: boolean
   pending: boolean
   setup?: ReactNode
   composer: ReactNode
@@ -129,7 +131,7 @@ export function WorkflowLibrary({ flows, weather, lifecycleAvailable, error, pen
         <RefreshCw aria-hidden="true" /> Akışları yenile
       </Button>
     </div>
-    <Feedback error={error} />
+    <Feedback error={quietError ? undefined : error} />
     {flows ? <>
       {flows.length ? <section className="flow-library-results" aria-labelledby="flow-list-title">
         <div className="flow-library-filters">

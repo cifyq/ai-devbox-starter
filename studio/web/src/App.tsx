@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useEffectEvent, useId, useLayoutEffect, useRef, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
 import {
   Activity, ArrowLeft, Cable, ChevronDown, ChevronRight, CircleHelp, FolderGit2, GitGraph,
@@ -18,7 +18,7 @@ import { githubIssueName, githubIssueTemplate, githubIssueTemplateId, isJiraTask
   sampleDetail, sampleGraph, sampleName, sourceNames, templates, weatherTemplate } from './catalog'
 import type { ConnectionDefaultsValue } from './ConnectionDefaults'
 import type { FlowDraft } from './form-drafts'
-import { clearFlowDraft, clearFlowDrafts, draftRepositoryIdentity, readFlowDraft, reconcileFlowDraft, saveFlowDraft } from './form-drafts'
+import { clearFlowDraft, clearFlowDrafts, draftRepositoryIdentity, readFlowDraft, readLastTaskFlow, reconcileFlowDraft, saveFlowDraft, saveLastTaskFlow } from './form-drafts'
 import { GitHubAppReturn } from './GitHubAppReturn'
 import type { GitHubReturn } from './GitHubAppReturn'
 import { GitHubConnectionSetupReturn } from './GitHubConnectionSetup'
@@ -321,7 +321,8 @@ type TaskJourney = {
   settings: FlowDraft
   launch: StartRunDraft
   launchTarget?: { id: string; version?: number | null }
-  selectedId: string
+  /** undefined follows the preselected task flow; '' is an explicit new flow. */
+  selectedId?: string
   created?: Flow
   refreshVersion?: number
   pending?: boolean
@@ -334,7 +335,16 @@ function emptyTask(project: Project): TaskJourney {
   return {
     settings: { template: manualTaskTemplateId, name: '', inheritedRepository: draftRepositoryIdentity(project.source), deliveryId: '', writeGrantId: '' },
     launch: { title: '', description: '', input: '', bindings: {} },
-    selectedId: '',
+  }
+}
+
+const genericTaskFlowName = 'Görev akışı'
+
+function newTaskFlowName(flows: Flow[]) {
+  const taken = new Set(flows.map(flow => flow.name.trim().toLocaleLowerCase('tr-TR')))
+  for (let number = 1; ; number++) {
+    const name = number === 1 ? genericTaskFlowName : `${genericTaskFlowName} ${number}`
+    if (!taken.has(name.toLocaleLowerCase('tr-TR'))) return name
   }
 }
 
@@ -416,7 +426,57 @@ function ProjectWorkspace({ project, user, route, navigate, onProject, onDirtyCh
     })
   }
 
-  const flowList = flows.value ?? []
+  // A failed reload keeps the last good list, so the composer neither forgets the selection nor names a flow from an empty list.
+  const goodFlows = useRef<{ projectId: string; list: Flow[] }>(undefined)
+  if (flows.value) goodFlows.current = { projectId: project.id, list: flows.value }
+  const loadedFlows = flows.value ?? (goodFlows.current?.projectId === project.id ? goodFlows.current.list : undefined)
+  const flowList = loadedFlows ?? []
+  const savedTaskFlows = flowList.filter(flow => flow.publishedVersion && (isManualTask(flow.graph) || flow.draftDiffersFromPublished))
+  const [lastTaskFlowRevision, setLastTaskFlowRevision] = useState(0)
+  const lastTaskFlowId = useMemo(() => readLastTaskFlow(user.id, project.id), [user.id, project.id, lastTaskFlowRevision])
+  // Whether a flow with unpublished edits still publishes a panel task, keyed by flow and published version.
+  const [publishedTasks, setPublishedTasks] = useState<Record<string, boolean>>({})
+  const checkKey = (flow: Flow) => `${project.id}/${flow.id}/${flow.publishedVersion}`
+  const [checkFailure, setCheckFailure] = useState<{ key: string; message: string }>()
+  const [checkAttempt, setCheckAttempt] = useState(0)
+  // Only an owner without a draft needs a default; a draft or a member never reads published versions.
+  const preselecting = task.selectedId === undefined && loadedFlows !== undefined && project.role === 'owner' && !task.created
+  const maxEditedChecks = 5
+  const lastTaskFlow = savedTaskFlows.find(flow => flow.id === lastTaskFlowId)
+  let preselected: Flow | undefined
+  let unchecked: Flow | undefined
+  let editedSeen = 0
+  if (preselecting) {
+    // The last-used flow comes first, then the server order (newest first). Only the first usable flow is needed.
+    for (const flow of lastTaskFlow ? [lastTaskFlow, ...savedTaskFlows.filter(item => item !== lastTaskFlow)] : savedTaskFlows) {
+      if (flow.draftDiffersFromPublished && ++editedSeen > maxEditedChecks) break
+      const known = flow.draftDiffersFromPublished ? publishedTasks[checkKey(flow)] : isManualTask(flow.graph)
+      if (known === undefined) { unchecked = flow; break }
+      if (known) { preselected = flow; break }
+    }
+  }
+  const uncheckedKey = unchecked && checkKey(unchecked)
+  const uncheckedId = unchecked?.id
+  useEffect(() => {
+    if (!uncheckedKey || !uncheckedId) return
+    let current = true
+    request<PublishedLaunchFlow>(projectPath(project.id, `/flows/${encodeURIComponent(uncheckedId)}/published`))
+      .then(value => { if (current) setPublishedTasks(previous => ({ ...previous, [uncheckedKey]: isManualTask(value.graph) })) },
+        failure => { if (current) setCheckFailure({ key: uncheckedKey, message: message(failure) }) })
+    return () => { current = false }
+  }, [uncheckedKey, uncheckedId, project.id, checkAttempt])
+  function retryPublishedCheck() {
+    setCheckFailure(undefined)
+    setCheckAttempt(current => current + 1)
+  }
+  const preselectedId = preselected?.id ?? ''
+  // A failed read is reported with a retry instead of silently defaulting to a new flow.
+  const checkFailed = Boolean(uncheckedKey && checkFailure?.key === uncheckedKey)
+  useEffect(() => {
+    if (task.selectedId === undefined && loadedFlows && (project.role !== 'owner' || task.created)) setTask(current => current.selectedId === undefined ? { ...current, selectedId: '' } : current)
+    else if (preselecting && !uncheckedKey) setTask(current => current.selectedId === undefined ? { ...current, selectedId: preselectedId } : current)
+  }, [preselecting, uncheckedKey, preselectedId, task.selectedId, task.created, loadedFlows, project.role])
+  const taskSelectedId = task.selectedId ?? ''
   const listedTaskFlow = flowList.find(flow => flow.id === task.created?.id)
   const taskFlow = listedTaskFlow && task.created && (listedTaskFlow.revision > task.created.revision ||
     (listedTaskFlow.publishedVersion ?? 0) > (task.created.publishedVersion ?? 0)) ? listedTaskFlow : task.created
@@ -581,7 +641,11 @@ function ProjectWorkspace({ project, user, route, navigate, onProject, onDirtyCh
         clearFlowDraft(user.id, project.id, formId)
         flows.reload()
       }
-      if (journey.kind === 'run' && journey.fromTask) setTask(emptyTask(project))
+      if (journey.kind === 'run' && journey.fromTask) {
+        saveLastTaskFlow(user.id, project.id, journey.flow.id)
+        setLastTaskFlowRevision(current => current + 1)
+        setTask(emptyTask(project))
+      }
       if (isActiveForm(journey) && !navigate(destination, true)) navigate({ ...journey.origin, form: undefined }, true)
     } catch (failure) {
       // A Jira key start explains its own 409 (active run, moved issue, reconnect). Those messages are shown as sent.
@@ -650,13 +714,15 @@ function ProjectWorkspace({ project, user, route, navigate, onProject, onDirtyCh
       stepFocus={workflowFocus?.flowId === route.flow ? workflowFocus : undefined} onStepFocus={() => setWorkflowFocus(undefined)}
       subflows={flowList.filter(flow => flow.publishedVersion && flow.id !== route.flow)}
       profiles={profileList} profilesError={profiles.error} onDirtyChange={onDirtyChange} onBack={() => go('flows')} onPublished={flows.reload} onRun={openRun} />
-      : <WorkflowLibrary flows={flows.value} weather={weather} lifecycleAvailable={lifecycleAvailable} error={flows.error}
+      : <WorkflowLibrary flows={flows.value} weather={weather} lifecycleAvailable={lifecycleAvailable} error={flows.error} quietError={!loadedFlows}
         pending={flows.pending} onRefresh={refreshTaskPublication} onNew={() => openTemplate(manualTaskTemplateId)} onGenerate={() => setGenerating(true)}
         onConnect={connections.value && !connectionList.length ? () => go('connections') : undefined}
         onOpen={id => go('flows', id)} onTemplate={openTemplate}
-        composer={<FlowDialog project={project} draft={{ ...reconcileFlowDraft(task.settings, project.source), name: task.launch.title.trim() }}
-          task={{ ...task, created: taskFlow }} taskPreviewPaused={activeForm?.kind === 'run' && activeForm.fromTask}
-          savedFlows={flowList.filter(flow => flow.publishedVersion && (isManualTask(flow.graph) || flow.draftDiffersFromPublished))}
+        composer={<FlowDialog project={project} draft={{ ...reconcileFlowDraft(task.settings, project.source), name: newTaskFlowName(flowList) }}
+          task={{ ...task, selectedId: taskSelectedId, created: taskFlow }} taskPreviewPaused={activeForm?.kind === 'run' && activeForm.fromTask}
+          savedFlows={savedTaskFlows} flowsReady={task.selectedId !== undefined && loadedFlows !== undefined}
+          flowsError={loadedFlows === undefined ? flows.error : checkFailed ? checkFailure?.message : undefined}
+          onReloadFlows={loadedFlows === undefined ? flows.reload : retryPublishedCheck}
           onTaskChange={change => editTask(current => ({ ...current, launch: { ...current.launch, ...change }, error: undefined }))}
           onResetTask={() => editTask(() => emptyTask(project))} onOpenRun={id => go('runs', id)} onEditFlow={id => go('flows', id)}
           onSelectTaskFlow={selectedId => editTask(current => ({ ...current, selectedId, error: undefined, launchTarget: undefined,
@@ -785,7 +851,7 @@ const nativeAgents: NativeAgent[] = ['codex', 'claude', 'copilot']
 function FlowDialog({ project, draft, repositoryChanged, busy, submitError, onDraftChange: edit, coders, readyCoder,
   connections: loadedConnections, connectionsError, profilesPending, onReloadConnections, actions, resources, lifecycleAvailable,
   onClose, onSourceSettings, onConnections, onResources, onRepositoryGrant, onSubmit, task, savedFlows = [],
-  onTaskChange, onSelectTaskFlow, onPrepare, onResetTask, onOpenRun, onEditFlow, taskPreviewPaused }: {
+  onTaskChange, onSelectTaskFlow, onPrepare, onResetTask, onOpenRun, onEditFlow, taskPreviewPaused, flowsReady, flowsError, onReloadFlows }: {
   project: Project; draft: FlowDraft; repositoryChanged: boolean; busy: boolean; submitError?: string
   onDraftChange: (changes: Partial<FlowDraft>) => void; profilesPending: boolean
   coders: AgentProfile[]; readyCoder?: AgentProfile; connections?: Connection[]; connectionsError?: string; onReloadConnections: () => void
@@ -800,6 +866,7 @@ function FlowDialog({ project, draft, repositoryChanged, busy, submitError, onDr
   onSelectTaskFlow?: (id: string) => void
   onPrepare?: (selected?: Flow) => void
   onResetTask?: () => void
+  flowsReady?: boolean; flowsError?: string; onReloadFlows?: () => void
 }) {
   const { template, name, linked, targetBranch, deliveryId, writeGrantId } = draft
   const selected = savedFlows.find(flow => flow.id === task?.selectedId)
@@ -903,7 +970,7 @@ function FlowDialog({ project, draft, repositoryChanged, busy, submitError, onDr
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (busy || savedError) return
+    if (busy || savedError || (task && !flowsReady)) return
     if (publishedFlow) {
       if (snapshot && !published.pending) onPrepare?.({ ...publishedFlow, publishedVersion: snapshot.version })
       return
@@ -1084,7 +1151,7 @@ function FlowDialog({ project, draft, repositoryChanged, busy, submitError, onDr
     const needsPublish = Boolean(task.created && !task.created.publishedVersion)
     const action = preparing ? 'Çalıştırmayı hazırla' : needsPublish ? 'Akışı yayımla' : 'Görev ver'
     const ownerOnly = project.role !== 'owner'
-    const detail = ownerOnly ? 'Görevleri yalnızca proje sahipleri başlatabilir ve akışları yayımlayabilir.' : published.pending ? 'Yayımlanan ayarlar yükleniyor…' : preparing
+    const detail = ownerOnly ? 'Görevleri yalnızca proje sahipleri başlatabilir ve akışları yayımlayabilir.' : !flowsReady ? (flowsError ? 'Görev akışları yüklenene kadar görev verilemez.' : 'Görev akışı seçiliyor…') : published.pending ? 'Yayımlanan ayarlar yükleniyor…' : preparing
       ? snapshot ? `Başlatmadan önce yayımlanan v${snapshot.version} ayarlarını kontrol edin.` : 'Başlatmadan önce yayımlanan ayarları kontrol edin.'
       : needsPublish ? 'Taslak kaydedildi. Akışı yayımladıktan sonra çalıştırmayı onaylayın.'
         : modelConnectionsError ? 'Bağlantıları ayarlardan yeniden yükleyin.'
@@ -1114,16 +1181,17 @@ function FlowDialog({ project, draft, repositoryChanged, busy, submitError, onDr
     } : undefined
     return <TaskComposer jira={jiraState} notice={publishedFlow ? <DraftPullRequestNote project={project} flowId={publishedFlow.id} /> : undefined}
       title={task.launch.title} description={task.launch.description} onTaskChange={onTaskChange}
-      onSubmit={submit} busy={busy} disabled={Boolean(ownerOnly || savedError || unavailable || jiraBlocked || (!task.created && !publishedFlow && !modelReady))}
-      action={jiraIntake === 'jira' ? 'Jira görevini çalıştır' : action} detail={detail} error={savedError || submitError || (!task.created && !publishedFlow ? modelConnectionsError : undefined)}
+      onSubmit={submit} busy={busy} disabled={Boolean(ownerOnly || !flowsReady || savedError || unavailable || jiraBlocked || (!task.created && !publishedFlow && !modelReady))}
+      action={jiraIntake === 'jira' ? 'Jira görevini çalıştır' : action} detail={detail} error={flowsError || savedError || submitError || (!task.created && !publishedFlow ? modelConnectionsError : undefined)}
       repository={unavailable ? '—' : actual?.repository ?? workflowSourceLabel(source)}
       branch={branchSummary}
       agent={unavailable ? '—' : [agentName, model, agentStatus].filter(Boolean).join(' · ')}
       onConnections={unconfigured && !manualOptions.length ? onConnections : undefined}
-      onRetry={published.error ? published.reload : undefined}
+      onRetry={flowsError ? onReloadFlows : published.error ? published.reload : undefined}
+      flowsPending={!ownerOnly && !flowsReady && !flowsError}
       delivery={unavailable ? '—' : deliveryLabel ?? actual?.delivery ?? deliveryModeLabels[manualPr ? manualMode : 'diff']}
       diffOnly={!unavailable && deliveryMode === 'diff'} onEditFlow={(publishedFlow ?? task.created) && onEditFlow ? () => onEditFlow((publishedFlow ?? task.created)!.id) : undefined}
-      draftName={task.created?.name} onReset={onResetTask} savedFlows={ownerOnly ? [] : savedFlows} selectedId={task.selectedId} onSelectFlow={onSelectTaskFlow}>
+      draftName={task.created?.name} onReset={onResetTask} savedFlows={ownerOnly ? [] : savedFlows} selectedId={task.selectedId ?? ''} onSelectFlow={onSelectTaskFlow}>
       {!publishedFlow && settings}
     </TaskComposer>
   }

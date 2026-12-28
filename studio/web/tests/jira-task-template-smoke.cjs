@@ -224,8 +224,9 @@ async function jiraTaskTemplateSmoke(browser, base) {
     listed = [flowFor('jira-flow-1', 'Jira taslak PR', created[0]), flowFor('jira-flow-2', 'Jira birleştir', created[1]),
       flowFor('jira-flow-3', 'Jira dağıt', created[2]), flowFor('life', 'Yaşam döngüsü', lifecycleLike), flowFor('gh', 'GitHub görevi', githubIssue)]
     await open(withJira)
-    await page.getByText('Ayarları değiştir', { exact: true }).click()
     await page.getByRole('combobox', { name: 'Görev akışı' }).waitFor()
+    // With published task flows the composer opens on one of them instead of the new-flow settings.
+    assert.equal(await page.getByRole('combobox', { name: 'Görev akışı' }).inputValue(), 'jira-flow-1')
     const offered = await page.getByRole('combobox', { name: 'Görev akışı' }).locator('option').allTextContents()
     assert.deepEqual(offered.filter(text => text !== 'Yeni görev akışı'), ['Jira taslak PR · v1', 'Jira birleştir · v1', 'Jira dağıt · v1'])
     // Choosing the merge variant loads a snapshot that can be prepared for launch.

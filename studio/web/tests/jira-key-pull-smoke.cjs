@@ -88,7 +88,6 @@ async function jiraKeyPullSmoke(browser, base) {
       await composer.waitFor()
     }
     const choose = async flowId => {
-      await composer.getByText('Ayarları değiştir', { exact: true }).click()
       await composer.getByRole('combobox', { name: 'Görev akışı' }).selectOption(flowId)
     }
     const jiraSource = () => composer.getByRole('radio', { name: 'Jira’dan al' })
