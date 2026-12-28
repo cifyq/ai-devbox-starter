@@ -18,11 +18,13 @@ async function firstTaskSmoke(browser, base) {
     instructions: 'Fixture profile instructions.', skills: [], mcpServers: [],
   }
   const otherProfile = { ...profile, id: 'codex-profile', name: 'Codex kodlayıcısı', agent: 'codex', connectionId: codex.id }
+  const bare = { id: 'bare-task', name: 'Bağlantısız görev projesi', role: 'owner',
+    source: { kind: 'git', location: 'https://github.com/team/bare.git', ref: 'main' } }
   const owner = { id: 'first-owner', username: 'owner', isAdmin: true }
   const sourceOverride = { kind: 'git', location: 'https://github.com/team/override.git' }
   const initialSource = project.source
   const nextSource = { kind: 'git', location: 'https://github.com/team/new-default.git', ref: 'new-main' }
-  const flows = new Map([[project.id, []], [personal.id, []]])
+  const flows = new Map([[project.id, []], [personal.id, []], [bare.id, []]])
   const posted = []
   const runs = []
   let actor = owner
@@ -38,7 +40,7 @@ async function firstTaskSmoke(browser, base) {
       const path = new URL(request.url()).pathname
       const reply = (json, status = 200) => route.fulfill({ json, status })
       if (path === '/api/auth/me') return reply(actor)
-      if (path === '/api/projects') return reply([project, personal])
+      if (path === '/api/projects') return reply([project, personal, bare])
       if (path === '/api/action-catalog') return reply({ actions: [] })
       const [, id, tail] = /^\/api\/projects\/([^/]+)(.*)$/.exec(path) ?? []
       const list = flows.get(id)
@@ -47,10 +49,10 @@ async function firstTaskSmoke(browser, base) {
         project.source = request.postDataJSON()
         return reply(project)
       }
-      if (tail === '/connections') return reply(id === project.id ? [codex, copilot, personalCopilot, projectWriter, personalWriter] : [personalClaude])
+      if (tail === '/connections') return reply(id === project.id ? [codex, copilot, personalCopilot, projectWriter, personalWriter] : id === bare.id ? [codex] : [personalClaude])
       if (tail === '/connection-defaults') return reply(id === project.id
         ? { shared: { codex: codex.id, 'github-write': project.source.location.toLowerCase().includes('/first-task') ? projectWriter.id : undefined }, personal: {} }
-        : { shared: {}, personal: { claude: personalClaude.id } })
+        : id === bare.id ? { shared: { codex: codex.id }, personal: {} } : { shared: {}, personal: { claude: personalClaude.id } })
       if (tail === '/integrations/resources') return reply(repositoryGrants)
       if (tail === '/github-source') return reply({ source: project.source, connectionId: null })
       if (tail === '/github-source/app') return reply({ installUrl: null })
@@ -255,8 +257,8 @@ async function firstTaskSmoke(browser, base) {
       await dialog.getByText('team/new-default', { exact: true }).waitFor()
       assert.equal(await draftName.inputValue(), name)
       assert.equal(await coder.inputValue(), profile.id)
-      assert.equal(await dialog.getByRole('radio', { name: 'Yalnızca kod farkı', exact: true }).isChecked(), true)
-      await dialog.getByRole('radio', { name: 'Taslak çekme isteği', exact: true }).check()
+      assert.equal(await dialog.getByRole('radio', { name: 'Taslak çekme isteği', exact: true }).isChecked(), true,
+        'Draft PR stays the default while a writer connection can be chosen, even without a selected writer.')
       assert.equal(await branch.inputValue(), nextSource.ref)
       await writer.getByRole('option', { name: /Kişisel PR anahtarı/ }).waitFor({ state: 'attached' })
       assert.equal(await writer.inputValue(), '')
@@ -282,6 +284,27 @@ async function firstTaskSmoke(browser, base) {
     await page.goto(url(project.id, '&view=connections&oauth=linked'))
     await returnDraft.click()
     await checkInvalidated('Hesap dönüşünde bekleyen taslak')
+    await dialog.getByRole('button', { name: 'Pencereyi kapat' }).click()
+
+    project.source = nextSource
+    await openInheritedDraft('Açık kod farkı seçimi')
+    await writer.selectOption('')
+    await dialog.getByRole('radio', { name: 'Taslak çekme isteği', exact: true }).check()
+    await dialog.getByText('Yazma bağlantısını yukarıdan ya da çalıştırırken seçebilirsiniz.').waitFor()
+    assert.equal(await dialog.getByText('bu depoya ayrı bir yazma bağlantısı veya izni ekleyin').count(), 0)
+    await dialog.getByRole('radio', { name: 'Yalnızca kod farkı', exact: true }).check()
+    await dialog.getByRole('button', { name: 'Bağlantılar', exact: true }).click()
+    await returnDraft.click()
+    assert.equal(await dialog.getByRole('radio', { name: 'Yalnızca kod farkı', exact: true }).isChecked(), true, 'A saved explicit diff choice is kept.')
+    await dialog.getByRole('button', { name: 'Pencereyi kapat' }).click()
+
+    await page.goto(url(bare.id))
+    await button('Akış oluştur').click()
+    assert.equal(await dialog.getByRole('radio', { name: 'Yalnızca kod farkı', exact: true }).isChecked(), true, 'Without a PR writer the default falls back to diff.')
+    await dialog.getByText('Çekme isteği açmak için bir GitHub yazma bağlantısı gerekir', { exact: false }).waitFor()
+    await dialog.getByText('Çekme isteği açmak için bir GitHub yazma bağlantısı gerekir', { exact: false }).getByRole('button', { name: 'Bağlantılar', exact: true }).waitFor()
+    await dialog.getByRole('radio', { name: 'Taslak çekme isteği', exact: true }).check()
+    await dialog.getByText('Çekme isteği için bu depoya ayrı bir yazma bağlantısı veya izni ekleyin.').waitFor()
     await dialog.getByRole('button', { name: 'Pencereyi kapat' }).click()
 
     const validGrant = { id: 'selected-checkout', name: 'Seçilen depo', kind: 'repository', provider: 'github', source: sourceOverride,

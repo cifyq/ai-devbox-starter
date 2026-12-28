@@ -870,7 +870,9 @@ function FlowDialog({ project, draft, repositoryChanged, busy, submitError, onDr
   const inheritedWrite = sameProjectRepository && !writeGrant ? githubWriteConnections.find(connection =>
     connection.id === (issueTask ? shared?.['github-write'] : inherited('github-write'))) : undefined
   const inheritedModels = ['codex', 'claude'].flatMap(key => connections.find(connection => connection.id === inherited(key))?.name ?? [])
-  const storedManualMode = draft.manualDelivery ?? (writeGrant || inheritedWrite || selectedDelivery ? 'draft-pr' : 'diff')
+  // A pull request writer that can still be chosen is enough: draft PR is the default, and an explicit choice always wins.
+  const canWritePullRequest = Boolean(github && (writeGrant || inheritedWrite || selectedDelivery || deliveryOptions.length || writeGrants.length))
+  const storedManualMode = draft.manualDelivery ?? (canWritePullRequest ? 'draft-pr' : 'diff')
   const manualMode = github ? storedManualMode : 'diff'
   const manualPr = Boolean(manualTask && manualMode !== 'diff')
   const provider = manualTask && !manualPr ? undefined : candidateProvider
@@ -986,6 +988,9 @@ function FlowDialog({ project, draft, repositoryChanged, busy, submitError, onDr
       {manualTask && <DeliveryChoice modes={['diff', 'draft-pr', 'merge-pr']} value={manualMode} disabled={busy}
         pullRequestsDisabled={!github} onChange={mode => edit({ manualDelivery: mode === 'approved-pr' ? undefined : mode })} />}
       {manualTask && !github && <p className="muted text-sm">Teslimat, indirilebilir kod farkı olarak hazırlanır.</p>}
+      {manualTask && github && !canWritePullRequest && !draft.manualDelivery && <p className="muted text-sm">
+        Çekme isteği açmak için bir GitHub yazma bağlantısı gerekir; şimdilik teslimat kod farkı olarak hazırlanır.{' '}
+        <button type="button" className="text-button" onClick={onConnections}>Bağlantılar</button> bölümünden ekleyebilirsiniz.</p>}
       {provider && <TargetBranch source={source} branch={targetBranch ?? target.base} required={target.required}
         onChange={targetBranch => edit({ targetBranch })} />}
       {provider === 'github' && <PullRequestFields options={deliveryOptions} value={deliveryId} inheritedWrite={inheritedWrite}
@@ -1017,7 +1022,9 @@ function FlowDialog({ project, draft, repositoryChanged, busy, submitError, onDr
         ? <p className="muted text-sm">Kodlama ve bağımsız inceleme için <strong>{manualModel.name}</strong> kullanılır. Çalıştırırken bağlantıyı değiştirebilirsiniz.</p>
         : <p className="muted text-sm">Görevi çalıştırmak için {providerNames[manualAgent]} bağlantısı seçin.</p>)}
       {manualPr && !writeGrant && !inheritedWrite && !selectedDelivery &&
-        <p className="muted text-sm">Çekme isteği için bu depoya ayrı bir yazma bağlantısı veya izni ekleyin.</p>}
+        <p className="muted text-sm">{deliveryOptions.length || writeGrants.length
+          ? 'Yazma bağlantısını yukarıdan ya da çalıştırırken seçebilirsiniz.'
+          : 'Çekme isteği için bu depoya ayrı bir yazma bağlantısı veya izni ekleyin.'}</p>}
       <div className="button-row text-sm">
         {!issueNeedsAgent && <button type="button" className="text-button" onClick={onConnections}>Bağlantılar</button>}
         {!issueNeedsRepositoryGrants && <button type="button" className="text-button" onClick={onResources}>Proje kaynakları</button>}
