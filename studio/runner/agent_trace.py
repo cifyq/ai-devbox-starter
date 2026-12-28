@@ -193,7 +193,7 @@ def codex_item(trace, item, t, started):
     kind = item.get("type")
     text = trace.text
     millis = duration(item.get("duration_ms"))
-    if millis is None and started is not None and t is not None and t >= started:
+    if millis is None and started is not None and t is not None and t > started:
         millis = t - started
     status = status_of(item.get("status"))
     if kind == "agent_message":
@@ -255,7 +255,7 @@ def parse_codex(trace, entries):
         elif kind == "turn.completed":
             usage = payload.get("usage") if isinstance(payload.get("usage"), dict) else {}
             turns += 1
-            millis = t - turn_start if t is not None and turn_start is not None and t >= turn_start else None
+            millis = t - turn_start if t is not None and turn_start is not None and t > turn_start else None
             event = trace.turn(t, turns, "completed", {
                 "inputTokens": usage.get("input_tokens"), "cachedInputTokens": usage.get("cached_input_tokens"),
                 "outputTokens": usage.get("output_tokens"), "reasoningTokens": usage.get("reasoning_output_tokens")})
@@ -318,7 +318,7 @@ def claude_result(trace, event, block, t):
     failed = block.get("is_error") is True
     event.pop("_pending", None)
     started = event.get("_start")
-    millis = t - started if t is not None and started is not None and t >= started else None
+    millis = t - started if t is not None and started is not None and t > started else None
     code = EXIT_LINE.match(body)
     if event["kind"] == "command":
         exit_code = int(code.group(1)) if code and len(code.group(1)) < 10 else (None if failed else 0)

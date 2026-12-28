@@ -77,6 +77,25 @@ class CodexTrace(unittest.TestCase):
         self.assertEqual(1, trace["totals"]["failedCommands"])
         self.assertEqual(1, trace["truncated"]["fields"])
 
+    def test_an_arrival_duration_needs_a_start_that_arrived_strictly_earlier(self):
+        def command(identifier, status, **extra):
+            return {"id": identifier, "type": "command_execution", "command": identifier, "aggregated_output": "", "exit_code": 0,
+                    "status": status, **extra}
+
+        def item(kind, t, body):
+            return {"t": t, "s": "o", "j": {"type": kind, "item": body}}
+
+        trace = build("codex", [
+            item("item.started", 100, command("same-ms", "in_progress")), item("item.completed", 100, command("same-ms", "completed")),
+            item("item.completed", 120, command("no-start", "completed")),
+            item("item.started", 130, command("later", "in_progress")), item("item.completed", 180, command("later", "completed")),
+            item("item.started", 200, command("reported", "in_progress")),
+            item("item.completed", 200, command("reported", "completed", duration_ms=0)),
+            item("item.started", 300, command("reported-big", "in_progress")),
+            item("item.completed", 300, command("reported-big", "completed", duration_ms=1234))])
+        self.assertEqual({"same-ms": None, "no-start": None, "later": 50, "reported": 0, "reported-big": 1234},
+                         {event["command"]: event["durationMs"] for event in kinds(trace, "command")})
+
 
 class ClaudeTrace(unittest.TestCase):
     def test_stream_json_counts_usage_once_per_message_id_pairs_tools_and_reports_cost_and_the_budget_error(self):
@@ -93,6 +112,10 @@ class ClaudeTrace(unittest.TestCase):
         self.assertEqual(0.42, trace["totals"]["costUsd"])
         self.assertEqual(2, trace["totals"]["turns"])
         self.assertEqual("error_max_budget_usd", kinds(trace, "error")[0]["text"])
+        same = [{"t": 5, "s": "o", "j": {"type": "assistant", "message": {"id": "m", "usage": {}, "content": [
+                    {"type": "tool_use", "id": "u", "name": "Bash", "input": {"command": "ls"}}]}}},
+                {"t": 5, "s": "o", "j": {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "u", "content": "x"}]}}}]
+        self.assertIsNone(kinds(build("claude", same), "command")[0]["durationMs"])
         self.assertEqual(1, trace["totals"]["filesChanged"])
 
 

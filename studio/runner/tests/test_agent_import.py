@@ -154,6 +154,18 @@ class Importer(unittest.TestCase):
                 self.assertNotIn("agentTrace", roles.relevant_results({"previous": {"build": result}}))
         self.assertNotIn("agentTrace", self.run_import(self.result(new_file("u.txt"), report(), capture="junk"))["output"])
 
+    def test_files_changed_comes_from_the_imported_diff_not_from_the_agents_events(self):
+        capture = {"version": 1, "omitted": 0, "entries": [{"t": 1, "s": "o", "j": {"type": "item.completed", "item": {
+            "id": "a", "type": "command_execution", "command": "python3 edit.py", "exit_code": 0, "status": "completed"}}}]}
+        two = new_file("a.txt") + new_file("b.txt")
+        output = self.run_import(self.result(two, report(), capture=capture))["output"]
+        self.assertEqual((0, 1), (len([e for e in output["agentTrace"]["events"] if e["kind"] == "file"]),
+                                  output["agentTrace"]["totals"]["commands"]))
+        self.assertEqual(2, output["agentTrace"]["totals"]["filesChanged"])
+        # Nothing imported on a failure: the figure stays the event-based count.
+        failed = self.run_import(self.result(None, None, capture=capture))["output"]
+        self.assertEqual(0, failed["agentTrace"]["totals"]["filesChanged"])
+
     def test_evidence_only_correction_uses_the_existing_unchanged_path(self):
         repair = self.repair()
         result = self.run_import(self.result(None, report(noCodeChange="Retest only.")), repair=repair)

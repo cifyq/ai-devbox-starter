@@ -1317,6 +1317,15 @@ def agent_secrets(payload):
     return plain, redaction_values(connections + [{"secret": value} for value in plain])
 
 
+def changed_file_count(revision):
+    """Files in the commit that was just imported, from git rather than from anything the agent reported."""
+    try:
+        names = repository.bare("diff", "--name-only", "-z", "--no-renames", f"{revision}^", revision).stdout.split(b"\0")
+    except (JobError, OSError, subprocess.SubprocessError):
+        return None
+    return len([name for name in names if name])
+
+
 def import_agent_result(payload, work):
     """Turn the untrusted result of an agent session into a recorded commit, or a precise failure.
 
@@ -1441,6 +1450,9 @@ def import_agent_result(payload, work):
         code = ("agent_no_change" if "proposed no changes" in text
                 else "agent_patch_policy" if "exceeds the artifact limit" in text else "agent_failed")
         return agent_failure(text, code, current, cli, extra, notes)
+    if "agentTrace" in extra and (files := changed_file_count(revision)) is not None:
+        # The agent may edit through a shell script, so the event count misses files; the imported diff is the truth.
+        extra["agentTrace"]["totals"]["filesChanged"] = files
     if repair is None and staging is None:
         if reference:
             repository.record_reference(node["id"], reference)
