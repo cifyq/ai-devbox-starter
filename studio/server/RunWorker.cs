@@ -46,10 +46,10 @@ internal sealed class RunWorker(RunQueue queue, ActionOperations actions, Subflo
                 await queue.Save(claim, "failed", null, "The run requester no longer has access to this project.", lease.Token);
                 return;
             }
-            async Task Mark(string nodeId, CancellationToken ct)
+            async Task Mark(string nodeId, CancellationToken ct, string? kind = null, int? round = null)
             {
                 activeNode = nodeId;
-                if (!await queue.MarkNode(claim, nodeId, ct))
+                if (!await queue.MarkNode(claim, nodeId, ct, kind, round))
                 {
                     await lease.CancelAsync();
                     ct.ThrowIfCancellationRequested();
@@ -66,13 +66,14 @@ internal sealed class RunWorker(RunQueue queue, ActionOperations actions, Subflo
             string next;
             string? error = null;
             string? gateNode = null;
+            string? spanStatus = null;
             if (staging is not null)
             {
                 nodeId = staging.Stage.NodeId;
                 var node = claim.Graph["nodes"]!.AsArray().OfType<JsonObject>()
                     .Single(item => item["id"]!.GetValue<string>() == nodeId).DeepClone().AsObject();
-                await Mark(nodeId, lease.Token);
-                (next, error) = await ExecuteStagingRepair(claim, steps, completed, staging, node, lease.Token);
+                await Mark(nodeId, lease.Token, "staging", staging.Cycle);
+                (next, error) = await ExecuteStagingRepair(claim, steps, completed, staging, node, lease.Token, status => spanStatus = status);
             }
             else if (repair is not null && ReviewRepair.BlockUnsafeDispatch(steps, repair, claim.AgentProfiles) is { } blockedRepair)
             {
@@ -84,7 +85,7 @@ internal sealed class RunWorker(RunQueue queue, ActionOperations actions, Subflo
                 nodeId = repair.NodeId;
                 var node = claim.Graph["nodes"]!.AsArray().OfType<JsonObject>()
                     .Single(item => item["id"]!.GetValue<string>() == nodeId).DeepClone().AsObject();
-                await Mark(nodeId, lease.Token);
+                await Mark(nodeId, lease.Token, "correction", repair.Request.Round);
                 JsonObject RepairEvidence(JsonObject previous) => ReviewRepair.DispatchEvidence(previous, steps, repair);
                 var type = node["type"]!.GetValue<string>();
                 var result = type == "deliver"
@@ -92,6 +93,7 @@ internal sealed class RunWorker(RunQueue queue, ActionOperations actions, Subflo
                     : await ExecuteRemote(claim, node, node["config"]!.AsObject(), completed, lease.Token,
                         repair.DispatchRequest, repair.TestIds, prepareEvidence: RepairEvidence,
                         correctionCoder: type == "coder" ? repair.CoderOverride : null);
+                spanStatus = result["status"]?.GetValue<string>();
                 ReviewRepair.Transition? transition = null;
                 if (ReviewRepair.CanAskOwner(steps, repair, type, result, claim.AgentProfiles))
                 {
@@ -145,11 +147,12 @@ internal sealed class RunWorker(RunQueue queue, ActionOperations actions, Subflo
                 JsonObject? executedNode = null;
                 var step = await Graph.StepAsync(claim.Graph, completed, async (node, ct) =>
                 {
-                    await Mark(node["id"]!.GetValue<string>(), ct);
+                    await Mark(node["id"]!.GetValue<string>(), ct, node["type"]?.GetValue<string>() == "staff" ? "staff" : "step");
                     executedNode = node;
                     return await ExecuteNode(claim, node, completed, ct);
                 }, lease.Token);
                 var status = step["status"]!.GetValue<string>();
+                spanStatus = executedNode is null ? null : status;
                 nodeId = step["nodeId"]?.GetValue<string>();
                 if (nodeId is not null)
                 {
@@ -211,13 +214,14 @@ internal sealed class RunWorker(RunQueue queue, ActionOperations actions, Subflo
                     ReviewRepair.StopForEvidenceLimit(steps, repair.OwnerId);
                 next = "failed";
                 error = ReviewRepair.EvidenceLimit;
+                spanStatus = "failed";
             }
             var pending = next is "waiting_connection" or "waiting_approval" or "waiting_external" or "interrupted" ||
                 next == "failed" && steps[nodeId ?? ""]?["output"] is JsonObject details &&
                 (details.ContainsKey("operationId") || details.ContainsKey("retryable")) ? gateNode ?? nodeId : null;
             if (next == "failed")
                 error ??= "A workflow step failed. Review the step evidence.";
-            await queue.Save(claim with { Run = claim.Run with { Steps = steps } }, next, pending, error, lease.Token);
+            await queue.Save(claim with { Run = claim.Run with { Steps = steps } }, next, pending, error, lease.Token, spanStatus);
         }
         catch (OperationCanceledException) when (lease.IsCancellationRequested)
         {
@@ -237,7 +241,7 @@ internal sealed class RunWorker(RunQueue queue, ActionOperations actions, Subflo
     }
 
     private async Task<ReviewRepair.Transition> ExecuteStagingRepair(RunQueue.Claim claim, JsonObject steps, JsonObject completed,
-        StagingRepair.Checkpoint checkpoint, JsonObject node, CancellationToken ct)
+        StagingRepair.Checkpoint checkpoint, JsonObject node, CancellationToken ct, Action<string?> executed)
     {
         var stage = checkpoint.Stage;
         var verify = steps[checkpoint.VerifyId]!.AsObject();
@@ -253,8 +257,10 @@ internal sealed class RunWorker(RunQueue queue, ActionOperations actions, Subflo
                     ["gateToken"] = Guid.NewGuid().ToString("D")
                 });
                 StagingRepair.SaveCheckpoint(verify, checkpoint with { ApprovalRequested = true });
+                executed("waiting_approval");
                 return new("waiting_approval");
             }
+            executed(steps[stage.NodeId]?["status"]?.GetValue<string>());
             return StagingRepair.Advance(steps, checkpoint, steps[stage.NodeId]!.AsObject());
         }
 
@@ -290,6 +296,7 @@ internal sealed class RunWorker(RunQueue queue, ActionOperations actions, Subflo
         else
             result = await ExecuteRemote(claim, node, config, completed, ct, checkpoint.Repair, checkpoint.TestIds,
                 staging: checkpoint.Source, prepareEvidence: RepairEvidence);
+        executed(result["status"]?.GetValue<string>());
         return StagingRepair.Advance(steps, checkpoint, result);
     }
 
@@ -319,7 +326,7 @@ internal sealed class RunWorker(RunQueue queue, ActionOperations actions, Subflo
                 result = Result("interrupted", new JsonObject { ["summary"] = "The staff runner did not confirm its result." });
             }
             result["staffBatch"] = true;
-            if (!await queue.SaveStaffResult(claim, id, result, ct))
+            if (!await queue.SaveStaffResult(claim, id, result, ct, closeSpan: true))
                 throw new OperationCanceledException("The staff batch lost its run claim.");
             return (Id: id, Result: result, Status: result["status"]!.GetValue<string>());
         }));
@@ -988,7 +995,8 @@ internal sealed class RunWorker(RunQueue queue, ActionOperations actions, Subflo
         ? ReviewRepair.Snapshot(step["output"] as JsonObject) : null;
 
     private static JsonObject CopyEvidence(JsonObject completed, IEnumerable<string> ids) =>
-        new(ids.Select(id => KeyValuePair.Create(id, completed[id]?.DeepClone())));
+        new(ids.Select(id => KeyValuePair.Create(id, completed[id]?.DeepClone() is JsonObject copy
+            ? ReviewRepair.ForPrevious(copy) : completed[id]?.DeepClone())));
 
     internal static List<string> ConnectionAliases(string type, JsonObject config, bool codexOnly, bool repositoryDelivery)
     {

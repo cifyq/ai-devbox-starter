@@ -202,6 +202,49 @@ ALTER TABLE studio_runs ADD COLUMN IF NOT EXISTS github_source_connection_id uui
 ALTER TABLE studio_runs ADD COLUMN IF NOT EXISTS action_poll_at timestamptz;
 -- NULL until retirement is claimed, then the next cleanup attempt. Infinity records completion.
 ALTER TABLE studio_runs ADD COLUMN IF NOT EXISTS volume_cleanup_at timestamptz;
+-- Step timing spans use only the database clock. A span without finishedAt is not closed; status "interrupted" stays unclosed.
+ALTER TABLE studio_runs ADD COLUMN IF NOT EXISTS step_spans jsonb NOT NULL DEFAULT '[]';
+CREATE OR REPLACE FUNCTION studio_interrupt_spans(spans jsonb) RETURNS jsonb LANGUAGE sql STABLE AS $fn$
+    SELECT coalesce(jsonb_agg(CASE WHEN s.value ? 'finishedAt' OR s.value->>'status'='interrupted' THEN s.value
+        ELSE s.value || '{"status":"interrupted"}'::jsonb END ORDER BY s.ord),'[]'::jsonb)
+    FROM jsonb_array_elements(CASE WHEN jsonb_typeof(spans)='array' THEN spans ELSE '[]'::jsonb END) WITH ORDINALITY s(value,ord)
+$fn$;
+-- Interrupts every open span, then opens one span per node. Recording stops at 200 entries.
+CREATE OR REPLACE FUNCTION studio_open_spans(spans jsonb, nodes text[], kind text, round integer) RETURNS jsonb
+LANGUAGE sql STABLE AS $fn$
+    SELECT base.value || coalesce((
+        SELECT jsonb_agg(jsonb_strip_nulls(jsonb_build_object('node',n.node,'kind',coalesce(kind,'step'),'round',round,
+            'startedAt',to_jsonb(now()),'status','unknown')) ORDER BY n.ord)
+        FROM unnest(nodes) WITH ORDINALITY n(node,ord) WHERE n.ord <= 200 - jsonb_array_length(base.value)
+    ),'[]'::jsonb)
+    FROM (SELECT studio_interrupt_spans(spans) AS value) base
+$fn$;
+-- Polling a waiting_external step re-executes its node. The last closed waiting_external span of that node and kind is reopened
+-- (finishedAt removed, startedAt kept) so one waiting period stays one span. Otherwise this opens a new span.
+CREATE OR REPLACE FUNCTION studio_open_span(spans jsonb, node text, kind text, round integer) RETURNS jsonb
+LANGUAGE plpgsql STABLE AS $fn$
+DECLARE
+    base jsonb := studio_interrupt_spans(spans);
+    last integer;
+BEGIN
+    SELECT max(s.ord) - 1 INTO last FROM jsonb_array_elements(base) WITH ORDINALITY s(value,ord) WHERE s.value->>'node' = node;
+    IF last IS NOT NULL AND base->last->>'status' = 'waiting_external' AND base->last ? 'finishedAt'
+        AND coalesce(base->last->>'kind','step') = coalesce(kind,'step') AND base->last->>'round' IS NOT DISTINCT FROM round::text THEN
+        RETURN jsonb_set(base, ARRAY[last::text], (base->last) - 'finishedAt' || '{"status":"unknown"}'::jsonb);
+    END IF;
+    RETURN studio_open_spans(base, ARRAY[node], kind, round);
+END $fn$;
+-- Closes open spans (all, or only those of one node) with the executed status. Unknown statuses are recorded as "unknown".
+CREATE OR REPLACE FUNCTION studio_close_spans(spans jsonb, node text, status text) RETURNS jsonb LANGUAGE sql STABLE AS $fn$
+    SELECT coalesce(jsonb_agg(CASE
+        WHEN s.value ? 'finishedAt' OR s.value->>'status'='interrupted' OR node IS NOT NULL AND s.value->>'node' IS DISTINCT FROM node
+            THEN s.value
+        WHEN norm.status='interrupted' THEN s.value || '{"status":"interrupted"}'::jsonb
+        ELSE s.value || jsonb_build_object('status',norm.status,'finishedAt',to_jsonb(now())) END ORDER BY s.ord),'[]'::jsonb)
+    FROM jsonb_array_elements(CASE WHEN jsonb_typeof(spans)='array' THEN spans ELSE '[]'::jsonb END) WITH ORDINALITY s(value,ord)
+    CROSS JOIN (SELECT CASE WHEN status IN ('succeeded','failed','waiting_approval','waiting_connection','waiting_external',
+        'interrupted','skipped','queued') THEN status ELSE 'unknown' END AS status) norm
+$fn$;
 DO $$ BEGIN
     IF EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='studio_runs'::regclass AND conname='studio_runs_status_check'
         AND pg_get_constraintdef(oid) NOT LIKE '%waiting_external%') THEN

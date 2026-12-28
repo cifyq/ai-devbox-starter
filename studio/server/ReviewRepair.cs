@@ -76,6 +76,8 @@ internal static partial class ReviewRepair
         }
     }
 
+    internal const string AgentTraceField = "agentTrace";
+
     public static JsonObject ForPrevious(JsonObject step)
     {
         var previous = step.DeepClone().AsObject();
@@ -87,6 +89,8 @@ internal static partial class ReviewRepair
         previous.Remove("repairMode");
         previous.Remove("repairHistory");
         previous.Remove("repairKind");
+        // The agent session trace is display-only evidence and never feeds later prompts.
+        (previous["output"] as JsonObject)?.Remove(AgentTraceField);
         return previous;
     }
 

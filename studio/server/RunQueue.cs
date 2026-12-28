@@ -25,7 +25,7 @@ internal sealed class RunQueue(Store store, IHttpClientFactory clients)
                             ('dispatching','interrupted','failed','waiting_connection')))[1] AS stop
                 FROM expired CROSS JOIN LATERAL jsonb_each(expired.steps) step GROUP BY expired.id
             )
-            UPDATE studio_runs r SET steps=recovered.steps,pending_node=recovered.stop,
+            UPDATE studio_runs r SET steps=recovered.steps,pending_node=recovered.stop,step_spans=studio_interrupt_spans(r.step_spans),
                 status=coalesce(recovered.steps->recovered.stop->>'status','queued'),
                 error=CASE WHEN recovered.steps->recovered.stop->>'status' IN ('failed','interrupted')
                     THEN 'The dispatcher lost its lease. Check the recorded staff step evidence.' END,
@@ -39,7 +39,7 @@ internal sealed class RunQueue(Store store, IHttpClientFactory clients)
                     EXISTS (SELECT 1 FROM studio_run_subflows sub WHERE sub.parent_run_id=r.id AND sub.node_id=r.pending_node) OR
                     EXISTS (SELECT 1 FROM jsonb_each(r.steps) step WHERE step.value ? 'stagingCheckpoint') OR
                     r.steps->r.pending_node->'output'->>'mergeState'='pending' THEN 'queued' ELSE 'interrupted' END,
-                claim_id=NULL,claim_expires_at=NULL,updated_at=now(),
+                claim_id=NULL,claim_expires_at=NULL,updated_at=now(),step_spans=studio_interrupt_spans(step_spans),
                 error='The dispatcher lost its lease. Check the recorded step evidence.'
             WHERE status='running' AND claim_expires_at<=now() AND steps->pending_node->>'staffBatch' IS DISTINCT FROM 'true'
             """, ct);
@@ -64,7 +64,7 @@ internal sealed class RunQueue(Store store, IHttpClientFactory clients)
             )
             SELECT {RunFields},r.project_id,v.graph,v.agent_profiles
             FROM claimed r JOIN studio_versions v ON (v.project_id,v.flow_id,v.version)=(r.project_id,r.flow_id,r.version)
-            """, row => new Claim(claimId, row.GetGuid(17), Runs.Read(row), row.Object(18), row.Object(19)), ct, claimId);
+            """, row => new Claim(claimId, row.GetGuid(18), Runs.Read(row), row.Object(19), row.Object(20)), ct, claimId);
         await tx.CommitAsync(ct);
         return claim;
     }
@@ -78,15 +78,17 @@ internal sealed class RunQueue(Store store, IHttpClientFactory clients)
             """, ct, claim.Run.Id, claim.Id) == 1;
     }
 
-    public async Task<bool> MarkNode(Claim claim, string nodeId, CancellationToken ct)
+    public async Task<bool> MarkNode(Claim claim, string nodeId, CancellationToken ct, string? kind = null, int? round = null)
     {
         await using var db = await store.Open(ct);
         return await db.Execute("""
-            UPDATE studio_runs SET pending_node=@p0,updated_at=now() WHERE id=@p1 AND claim_id=@p2 AND status='running' AND claim_expires_at>now()
-            """, ct, nodeId, claim.Run.Id, claim.Id) == 1;
+            UPDATE studio_runs SET pending_node=@p0,updated_at=now(),step_spans=studio_open_span(step_spans,@p0::text,@p3::text,@p4::integer)
+            WHERE id=@p1 AND claim_id=@p2 AND status='running' AND claim_expires_at>now()
+            """, ct, nodeId, claim.Run.Id, claim.Id, kind, round) == 1;
     }
 
-    public async Task Save(Claim claim, string status, string? nodeId, string? error, CancellationToken ct)
+    /// <param name="spanStatus">The executed node's result status for its timing span. It falls back to the pending step's status.</param>
+    public async Task Save(Claim claim, string status, string? nodeId, string? error, CancellationToken ct, string? spanStatus = null)
     {
         await using var db = await store.Open(ct);
         await db.Execute("""
@@ -97,9 +99,10 @@ internal sealed class RunQueue(Store store, IHttpClientFactory clients)
                 ),'{}'::jsonb),
                 pending_node=CASE WHEN status<>'canceled' THEN @p2::text END,
                 error=CASE WHEN status='canceled' THEN error ELSE @p3 END,claim_id=NULL,claim_expires_at=NULL,
-                action_poll_at=CASE WHEN status<>'canceled' AND @p0='waiting_external' THEN now()+interval '3 seconds' END,updated_at=now()
+                action_poll_at=CASE WHEN status<>'canceled' AND @p0='waiting_external' THEN now()+interval '3 seconds' END,updated_at=now(),
+                step_spans=studio_close_spans(step_spans,NULL,coalesce(@p6::text,@p1::jsonb->(@p2::text)->>'status','unknown'))
             WHERE id=@p4 AND claim_id=@p5 AND status IN ('running','canceled') AND claim_expires_at>now()
-            """, ct, status, claim.Run.Steps.ToJsonString(), nodeId, error, claim.Run.Id, claim.Id);
+            """, ct, status, claim.Run.Steps.ToJsonString(), nodeId, error, claim.Run.Id, claim.Id, spanStatus);
     }
 
     public async Task<bool> ReserveStaff(Claim claim, string[] nodes, CancellationToken ct)
@@ -107,7 +110,8 @@ internal sealed class RunQueue(Store store, IHttpClientFactory clients)
         await using var db = await store.Open(ct);
         return await db.Execute("""
             UPDATE studio_runs SET pending_node=@p0,updated_at=now(),steps=steps || (
-                SELECT jsonb_object_agg(node_id,'{"status":"queued","staffBatch":true}'::jsonb) FROM unnest(@p1) AS nodes(node_id))
+                SELECT jsonb_object_agg(node_id,'{"status":"queued","staffBatch":true}'::jsonb) FROM unnest(@p1) AS nodes(node_id)),
+                step_spans=studio_open_spans(step_spans,@p1,'staff',NULL)
             WHERE id=@p2 AND claim_id=@p3 AND status='running' AND claim_expires_at>now()
             """, ct, nodes[0], nodes, claim.Run.Id, claim.Id) == 1;
     }
@@ -129,13 +133,15 @@ internal sealed class RunQueue(Store store, IHttpClientFactory clients)
             """, ct, delivery, nodeId, claim.Run.Id, claim.Id, correctionCoder?.Id, correctionCoder?.Provider, correctionCoder?.OwnerId) == 1;
     }
 
-    public async Task<bool> SaveStaffResult(Claim claim, string nodeId, JsonObject result, CancellationToken ct)
+    /// <param name="closeSpan">Closes only this node's timing span with the result status. Checkpoint saves leave spans alone.</param>
+    public async Task<bool> SaveStaffResult(Claim claim, string nodeId, JsonObject result, CancellationToken ct, bool closeSpan = false)
     {
         await using var db = await store.Open(ct);
         return await db.Execute("""
-            UPDATE studio_runs SET steps=jsonb_set(steps,ARRAY[@p0],@p1::jsonb,true),updated_at=now()
+            UPDATE studio_runs SET steps=jsonb_set(steps,ARRAY[@p0],@p1::jsonb,true),updated_at=now(),
+                step_spans=CASE WHEN @p4 THEN studio_close_spans(step_spans,@p0::text,coalesce(@p1::jsonb->>'status','unknown')) ELSE step_spans END
             WHERE id=@p2 AND claim_id=@p3 AND status IN ('running','canceled') AND claim_expires_at>now()
-            """, ct, nodeId, result.ToJsonString(), claim.Run.Id, claim.Id) == 1;
+            """, ct, nodeId, result.ToJsonString(), claim.Run.Id, claim.Id, closeSpan) == 1;
     }
 
     public async Task Interrupt(Claim claim, string? nodeId, string error, CancellationToken ct)
@@ -146,7 +152,7 @@ internal sealed class RunQueue(Store store, IHttpClientFactory clients)
                 pending_node=CASE WHEN status<>'canceled' THEN @p0::text END,
                 error=CASE WHEN status='canceled' THEN error ELSE @p1 END,
                 claim_id=NULL,claim_expires_at=CASE WHEN status='running' AND steps->pending_node->>'staffBatch'='true' THEN now() END,
-                updated_at=now()
+                updated_at=now(),step_spans=studio_interrupt_spans(step_spans)
             WHERE id=@p2 AND status IN ('running','canceled') AND claim_id=@p3 AND claim_expires_at>now()
             """, ct, nodeId, error, claim.Run.Id, claim.Id);
     }

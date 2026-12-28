@@ -8,7 +8,7 @@ namespace Studio.Server;
 
 internal static class Runs
 {
-    internal const string Fields = "id,flow_id,version,status,input,steps,created_at,updated_at,pending_node,parent_run_id,bindings,error,actor_id,approvals,source,origin,github_source_connection_id";
+    internal const string Fields = "id,flow_id,version,status,input,steps,created_at,updated_at,pending_node,parent_run_id,bindings,error,actor_id,approvals,source,origin,github_source_connection_id,step_spans";
 
     public static void Map(RouteGroupBuilder api)
     {
@@ -557,7 +557,7 @@ internal static class Runs
         status='canceled',pending_node=NULL,action_poll_at=NULL,
         claim_id=CASE WHEN status='running' THEN claim_id END,claim_expires_at=CASE WHEN status='running' THEN claim_expires_at END,
         error=CASE WHEN status IN ('running','waiting_external') THEN 'The provider may still be processing the recorded operation.' END,
-        updated_at=now()
+        step_spans=studio_interrupt_spans(step_spans),updated_at=now()
         """;
 
     private static async Task<Run> Cancel(Guid projectId, Guid runId, HttpContext ctx, Store store, CancellationToken ct)
@@ -590,7 +590,7 @@ internal static class Runs
         bool includeTaskTitle = false) =>
         await db.One($"SELECT {Fields}{(includeTaskTitle ? "," + RunOverview.TitleField : "")} FROM studio_runs r " +
             $"WHERE project_id=@p0 AND id=@p1{(lockRow ? " FOR UPDATE" : "")}",
-            row => includeTaskTitle ? Read(row) with { TaskTitle = RunOverview.DisplayText(row.OptionalString(17)) } : Read(row),
+            row => includeTaskTitle ? Read(row) with { TaskTitle = RunOverview.DisplayText(row.OptionalString(18)) } : Read(row),
             ct, projectId, runId) ?? throw ApiError.Missing();
 
     internal static async Task<Run> Visible(NpgsqlConnection db, Guid projectId, User actor, Run run, CancellationToken ct)
@@ -609,7 +609,7 @@ internal static class Runs
     internal static Run Read(NpgsqlDataReader row) => new(row.GetGuid(0), row.GetGuid(1), row.GetInt32(2), row.GetString(3),
         row.Json(4), row.Object(5), row.GetDateTime(6), row.GetDateTime(7), row.OptionalString(8), row.OptionalId(9),
         row.Object(10), row.OptionalString(11), row.OptionalId(12), row.Object(13), row.Object(14), row.Object(15),
-        GitHubSourceConnectionId: row.OptionalId(16));
+        GitHubSourceConnectionId: row.OptionalId(16), StepSpans: row.Json(17) as JsonArray);
 
     internal sealed record StartRequest(Guid FlowId, JsonNode? Input, Dictionary<string, Guid>? ConnectionIds, int? ExpectedVersion,
         Guid? GitHubSourceConnectionId);
@@ -634,5 +634,5 @@ internal static class Runs
         JsonObject Approvals, JsonObject Source, JsonObject Trigger, JsonObject? Graph = null,
         [property: JsonIgnore] Guid? GitHubSourceConnectionId = null,
         IReadOnlyList<ActionOperations.AttemptView>? Operations = null, RecoveryCapabilities? Capabilities = null, string? TaskTitle = null,
-        IReadOnlyList<Clarifications.ClarificationView>? Clarifications = null);
+        IReadOnlyList<Clarifications.ClarificationView>? Clarifications = null, JsonArray? StepSpans = null);
 }
