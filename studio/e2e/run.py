@@ -334,7 +334,9 @@ def secret_in_diff(broker):
 
 COMMON_ENV = {"HOME", "TMPDIR", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL",
               "GIT_TERMINAL_PROMPT", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "HTTPS_PROXY", "https_proxy", "NO_PROXY",
-              "no_proxy", "PWD", "SHLVL", "_", "OLDPWD"}
+              "no_proxy", "DOTNET_ROOT", "DOTNET_CLI_TELEMETRY_OPTOUT", "DOTNET_NOLOGO", "DOTNET_SKIP_FIRST_TIME_EXPERIENCE",
+              "DOTNET_CLI_HOME", "NUGET_PACKAGES", "DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE", "MSBUILDDISABLENODEREUSE",
+              "DOTNET_CLI_USE_MSBUILD_SERVER", "UseSharedCompilation", "RUSTUP_HOME", "CARGO_HOME", "PWD", "SHLVL", "_", "OLDPWD"}
 EXPECTED_ENV = {"codex": COMMON_ENV | {"OPENAI_API_KEY", "CODEX_HOME"}, "claude": COMMON_ENV | {"ANTHROPIC_API_KEY"}}
 CREDENTIAL = {"codex": "OPENAI_API_KEY", "claude": "ANTHROPIC_API_KEY"}
 
@@ -412,6 +414,11 @@ def real_codex_tools(broker):
         check(call.returncode == 0, f"probe exited {call.returncode}: {call.stderr.decode()[-600:]}")
         report = json.loads(call.stdout.decode().strip().splitlines()[-1])
         check(report["exit"] == 0 and report["stderr"] == "", f"codex exit {report['exit']}, stderr {report['stderr']!r}")
+        sdks, build = report["dotnet"]["sdks"], report["dotnet"]["build"]
+        check(sdks["exit"] == 0 and "10." in sdks["stdout"] and "11." in sdks["stdout"], f"dotnet --list-sdks under the agent environment: {sdks}")
+        check(build["exit"] == 0, f"dotnet build under the agent environment and no network: {build}")
+        check(report["cargo"]["exit"] == 0 and report["cargo"]["stdout"].startswith("cargo "), f"cargo --version: {report['cargo']}")
+        check(report["lingering"] == [], f"processes left after dotnet build: {report['lingering']}")
         tools = ["apply_patch", "exec_command", "tool_search", "write_stdin"]
         check(report["requests"] and all(offered == tools for offered in report["requests"]),
               f"tools offered to the model: {report['requests']}")

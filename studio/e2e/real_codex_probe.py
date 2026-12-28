@@ -67,5 +67,19 @@ ctx = {"cli": "codex", "connection": {"provider": "codex", "secret": "sk-probe",
 argv, env, _ = agent_job.default_launch(ctx)
 run = subprocess.run(argv, env=env, cwd=checkout, input="make files", capture_output=True, text=True, timeout=120)
 files = {path.name: path.read_text() for path in checkout.iterdir() if path.name.startswith("probe_")}
-print(json.dumps({"exit": run.returncode, "stderr": run.stderr[-800:], "requests": REQUESTS, "files": files,
+# The agent's own toolchain, offline: dotnet resolves from PATH, lists its SDKs and builds a project with no packages.
+project = work / "tiny"
+project.mkdir()
+(project / "tiny.csproj").write_text('<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType>'
+                                     "<TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>")
+(project / "Program.cs").write_text('System.Console.WriteLine("tiny");')
+dotnet = {}
+for key, command in (("sdks", ["dotnet", "--list-sdks"]), ("build", ["dotnet", "build", "--nologo", "-v", "q"])):
+    call = subprocess.run(command, env=env, cwd=project, capture_output=True, text=True, timeout=240)
+    dotnet[key] = {"exit": call.returncode, "stdout": call.stdout[-600:], "stderr": call.stderr[-600:]}
+call = subprocess.run(["cargo", "--version"], env=env, cwd=project, capture_output=True, text=True, timeout=60)
+cargo = {"exit": call.returncode, "stdout": call.stdout[-200:], "stderr": call.stderr[-400:]}
+ps = subprocess.run(["ps", "-eo", "args="], capture_output=True, text=True).stdout.splitlines()
+lingering = [line[:200] for line in ps if "dotnet" in line or "VBCSCompiler" in line or "MSBuild" in line]
+print(json.dumps({"cargo": cargo, "lingering": lingering, "dotnet": dotnet, "exit": run.returncode, "stderr": run.stderr[-800:], "requests": REQUESTS, "files": files,
                   "stdout": run.stdout[-200_000:]}))

@@ -33,6 +33,7 @@ ENVIRONMENT = {
     "PATH": "/opt/dotnet:/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
     "HOME": "/tmp/home", "LANG": "C.UTF-8", "NO_COLOR": "1", "TERM": "dumb", "TMPDIR": "/tmp",
     "DOTNET_ROOT": "/opt/dotnet", "DOTNET_CLI_TELEMETRY_OPTOUT": "1", "DOTNET_NOLOGO": "1",
+    "RUSTUP_HOME": "/usr/local/rustup", "CARGO_HOME": "/tmp/home/.cargo",
     "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_TERMINAL_PROMPT": "0",
 }
 

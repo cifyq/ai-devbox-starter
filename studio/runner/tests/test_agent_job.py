@@ -161,6 +161,15 @@ class CliConfiguration(unittest.TestCase):
         self.assertEqual("0", env["GIT_TERMINAL_PROMPT"])
         self.assertEqual("/tmp/home", env["HOME"])
         self.assertEqual("http://egress:3128", env["HTTPS_PROXY"])
+        self.assertEqual(["/opt/dotnet", "/usr/local/cargo/bin", "/usr/local/bin", "/usr/bin", "/bin"], env["PATH"].split(":"))
+        self.assertEqual({"DOTNET_ROOT": "/opt/dotnet", "DOTNET_CLI_TELEMETRY_OPTOUT": "1", "DOTNET_NOLOGO": "1",
+                          "DOTNET_SKIP_FIRST_TIME_EXPERIENCE": "1", "DOTNET_CLI_HOME": "/tmp/home",
+                          "DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE": "1", "DOTNET_CLI_USE_MSBUILD_SERVER": "0",
+                          "NUGET_PACKAGES": "/tmp/home/.nuget/packages"},
+                         {key: value for key, value in env.items() if key.startswith(("DOTNET", "NUGET"))})
+        self.assertEqual({"MSBUILDDISABLENODEREUSE": "1", "UseSharedCompilation": "false", "RUSTUP_HOME": "/usr/local/rustup",
+                          "CARGO_HOME": "/tmp/home/.cargo"},
+                         {key: env[key] for key in ("MSBUILDDISABLENODEREUSE", "UseSharedCompilation", "RUSTUP_HOME", "CARGO_HOME")})
         self.assertEqual([], [key for key in env if any(word in key for word in ("TOKEN", "ASKPASS", "AWS", "SECRET", "PASSWORD"))])
 
     def test_codex_and_claude_are_started_with_the_designed_isolation_flags(self):

@@ -37,10 +37,20 @@ PROXY_ALIAS = "egress"
 PROXY_URL = f"http://{PROXY_ALIAS}:{PROXY_PORT}"
 # The only variables an agent process receives, besides the credential variables the CLI setup adds.
 BASE_ENVIRONMENT = {
-    "PATH": "/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8", "NO_COLOR": "1", "TERM": "dumb",
+    "PATH": "/opt/dotnet:/usr/local/cargo/bin:/usr/local/bin:/usr/bin:/bin", "LANG": "C.UTF-8", "NO_COLOR": "1", "TERM": "dumb",
     "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_TERMINAL_PROMPT": "0",
     "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
 }
+# The job image's .NET SDK lives in /opt/dotnet, like in prompt-mode verification (roles.ENVIRONMENT); the other
+# toolchains (node, npm, python3, cargo) are on the PATH above. Restore needs a package source: only the model host is
+# reachable, so packages that are not in the SDK itself cannot be restored.
+DOTNET_ENVIRONMENT = {"DOTNET_ROOT": "/opt/dotnet", "DOTNET_CLI_TELEMETRY_OPTOUT": "1", "DOTNET_NOLOGO": "1",
+                      "DOTNET_SKIP_FIRST_TIME_EXPERIENCE": "1",
+                      "DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE": "1",
+                      # No lingering build servers after a dotnet build.
+                      "MSBUILDDISABLENODEREUSE": "1", "DOTNET_CLI_USE_MSBUILD_SERVER": "0", "UseSharedCompilation": "false",
+                      # The rustup toolchains are installed here; cargo itself keeps its state under the agent HOME.
+                      "RUSTUP_HOME": "/usr/local/rustup"}
 CREDENTIAL_VARIABLES = ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "ANTHROPIC_MODEL", "CODEX_HOME")
 REPORT_BYTES = 64 * 1024
 TAIL_BYTES = 16 * 1024
@@ -97,8 +107,9 @@ def claude_argv(budget):
 
 def environment(inherited, home, proxy=PROXY_URL):
     """The agent's complete environment: fixed values, proxy, and only the credential variables the CLI setup set."""
-    env = dict(BASE_ENVIRONMENT, HOME=str(home), TMPDIR=str(home / "tmp"), XDG_CONFIG_HOME=str(home / ".config"),
-               XDG_CACHE_HOME=str(home / ".cache"))
+    env = dict(BASE_ENVIRONMENT, **DOTNET_ENVIRONMENT, HOME=str(home), TMPDIR=str(home / "tmp"),
+               XDG_CONFIG_HOME=str(home / ".config"), XDG_CACHE_HOME=str(home / ".cache"),
+               DOTNET_CLI_HOME=str(home), CARGO_HOME=str(home / ".cargo"), NUGET_PACKAGES=str(home / ".nuget" / "packages"))
     for name in CREDENTIAL_VARIABLES:
         if inherited.get(name):
             env[name] = inherited[name]
