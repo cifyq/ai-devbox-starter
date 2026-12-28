@@ -184,6 +184,19 @@ def no_commit(volume, output):
     check("coder.patch" not in {item.get("name") for item in output.get("artifacts", [])}, "a coder.patch artifact was produced")
 
 
+def assert_trace(output, agent):
+    """AC-TR-RUN-10: the capture of the fake session reaches the stored output as a bounded agentTrace."""
+    trace = output.get("agentTrace")
+    check(isinstance(trace, dict) and trace.get("cli") == agent, f"{agent}: no agentTrace in the output: {str(trace)[:300]}")
+    events = trace["events"]
+    for kind in ("command", "file"):
+        check(any(event["kind"] == kind for event in events), f"{agent}: no {kind} event in {[e['kind'] for e in events]}")
+    check(any(event["severity"] == "error" for event in events), f"{agent}: no error event in {[e['kind'] for e in events]}")
+    check(trace["totals"]["commands"] >= 1 and trace["totals"]["failedCommands"] >= 1 and trace["totals"]["filesChanged"] >= 1,
+          f"{agent}: totals {trace['totals']}")
+    check(len(json.dumps(trace).encode()) <= 64 * 1024, f"{agent}: agentTrace over 64 KiB")
+
+
 @case("ac3-commit-codex")
 def ok_codex(broker):
     """AC-3/AC-12/AC-13: the diff of the agent's worktree becomes the commit, including a file above 64 KiB."""
@@ -199,6 +212,7 @@ def ok_codex(broker):
         seen = observations(result)
         check(seen["verification"]["exit"] == 0, f"verification_cli check --run exited {seen['verification']}")
         check(output.get("execution") == "agent" and output["agentUsage"]["turns"] == 1, f"mode/usage output: {output}")
+        assert_trace(output, "codex")
         assert_no_credential(result, volume)
         return f"snapshot {output['snapshot'][:10]}, big.txt {tree['big.txt'][1]} bytes, verification exit {seen['verification']['exit']}"
     finally:
@@ -224,6 +238,9 @@ def ok_claude(broker):
         output = succeeded(result)
         check("feature.txt" in commit_tree(volume, output["snapshot"]), "edit missing from the commit")
         check(output["agentUsage"]["costUsd"] == 0.01, f"usage: {output['agentUsage']}")
+        assert_trace(output, "claude")
+        check(output["agentTrace"]["model"] == "e2e-model" and output["agentTrace"]["totals"]["costUsd"] == 0.01,
+              f"claude trace header: {output['agentTrace']['model']}")
         assert_no_credential(result, volume, "claude")
         return f"snapshot {output['snapshot'][:10]}, cost {output['agentUsage']['costUsd']}"
     finally:
@@ -377,6 +394,46 @@ def sweep(broker):
         return "child started, did not survive the sweep"
     finally:
         drop(volume)
+
+
+@case("real-codex-tools")
+def real_codex_tools(broker):
+    """The real codex in the real job image, under the agent argv/environment of default_launch and with no network,
+    offers the model exactly its command, stdin, patch and tool-search tools, and executes a command and a patch."""
+    real = f"e2e-studio-job-real:{NAMESPACE}"
+    docker("build", "--target", "studio-job", "-t", real, str(ROOT), timeout=1800)
+    name = f"e2e-real-codex-{uuid.uuid4().hex[:8]}"
+    try:
+        docker("create", "--name", name, "--network", "none", "--label", f"devbox.studio.deployment={NAMESPACE}",
+               "--tmpfs", "/tmp:rw,nosuid,nodev,exec,size=1g,mode=1777", "--entrypoint", "/usr/bin/python3", real,
+               "-I", "/probe.py")
+        docker("cp", str(Path(__file__).with_name("real_codex_probe.py")), f"{name}:/probe.py")
+        call = docker("start", "--attach", name, check_status=False, timeout=300)
+        check(call.returncode == 0, f"probe exited {call.returncode}: {call.stderr.decode()[-600:]}")
+        report = json.loads(call.stdout.decode().strip().splitlines()[-1])
+        check(report["exit"] == 0 and report["stderr"] == "", f"codex exit {report['exit']}, stderr {report['stderr']!r}")
+        tools = ["apply_patch", "exec_command", "tool_search", "write_stdin"]
+        check(report["requests"] and all(offered == tools for offered in report["requests"]),
+              f"tools offered to the model: {report['requests']}")
+        check(report["files"] == {"probe_shell.txt": "shell-ran\n", "probe_patch.txt": "patched\n"}, f"files: {report['files']}")
+        # The parser of container C reads the real 0.180 stream that this very session produced.
+        sys.path.insert(0, str(ROOT / "studio" / "runner"))
+        import agent_trace
+        entries = [{"t": 100 * number, "s": "o", "j": json.loads(line)} for number, line in enumerate(report["stdout"].splitlines())]
+        trace = agent_trace.build("codex", {"version": 1, "entries": entries, "omitted": 0}, {"durationMs": 1}, [], [])
+        check(trace is not None, "agent_trace.build returned nothing for the real codex stream")
+        commands = [event for event in trace["events"] if event["kind"] == "command"]
+        files = [event for event in trace["events"] if event["kind"] == "file"]
+        check(len(commands) == 1 and "probe_shell.txt" in commands[0]["command"] and commands[0]["exitCode"] == 0,
+              f"command events from the real stream: {commands}")
+        check(len(files) == 1 and files[0]["action"] == "add" and files[0]["paths"][0].endswith("probe_patch.txt"),
+              f"file events from the real stream: {files}")
+        check(trace["totals"]["turns"] == 1 and trace["totals"]["outputTokens"] == 3, f"totals from the real stream: {trace['totals']}")
+        return (f"{len(report['requests'])} model requests, each offering exactly {', '.join(tools)}; command and patch executed; "
+                f"agent_trace parsed {len(trace['events'])} real events")
+    finally:
+        docker("rm", "--force", name, check_status=False)
+        docker("image", "rm", "--force", real, check_status=False)
 
 
 @case("ac8-timeout")

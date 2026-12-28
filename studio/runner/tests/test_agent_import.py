@@ -132,6 +132,28 @@ class Importer(unittest.TestCase):
         self.assertEqual((output["agentUsage"]["turns"], [item["name"] for item in output["artifacts"]]),
                          (3, ["agent-transcript.txt"]))
 
+    def test_agent_trace_is_stored_on_every_outcome_and_never_reaches_the_evidence_prompt_lines(self):
+        stderr = f"2026-12-28T06:53:20Z ERROR codex_core::tools::router: error=boom {SECRET}"
+        capture = {"version": 1, "omitted": 0, "entries": [
+            {"t": 1, "s": "o", "j": {"type": "item.completed", "item": {"id": "a", "type": "command_execution", "command": "ls", "exit_code": 0, "status": "completed"}}},
+            {"t": 2, "s": "o", "j": {"type": "item.completed", "item": {"id": "b", "type": "file_change", "changes": [{"path": "a.txt", "kind": "add"}], "status": "completed"}}},
+            {"t": 3, "s": "e", "x": stderr}]}
+        cases = (("timeout", lambda: self.result(None, None, capture=capture, exit={"code": None, "timedOut": True}), "agent_timeout"),
+                 ("policy", lambda: self.result(None, report(), capture=capture, patchRejected="oversize", patchBytes=9), "agent_patch_policy"),
+                 ("no change", lambda: self.result(None, None, capture=capture), "agent_no_change"),
+                 ("success", lambda: self.result(new_file("t.txt"), report(), capture=capture), None))
+        for name, make, code in cases:
+            with self.subTest(name=name):
+                result = self.run_import(make())
+                output = result["output"]
+                self.assertEqual(code, output.get("errorCode"))
+                trace = output["agentTrace"]
+                self.assertEqual((1, 1, 3), (trace["totals"]["commands"], trace["totals"]["filesChanged"], len(trace["events"])))
+                self.assertNotIn(SECRET, json.dumps(output))
+                # The prompt evidence picks named fields only, so the trace can never reach a prompt.
+                self.assertNotIn("agentTrace", roles.relevant_results({"previous": {"build": result}}))
+        self.assertNotIn("agentTrace", self.run_import(self.result(new_file("u.txt"), report(), capture="junk"))["output"])
+
     def test_evidence_only_correction_uses_the_existing_unchanged_path(self):
         repair = self.repair()
         result = self.run_import(self.result(None, report(noCodeChange="Retest only.")), repair=repair)

@@ -108,6 +108,16 @@ class StaffRunnerTests(unittest.TestCase):
         self.assertIn("Keep the credits after the demo.", prompt)
         self.assertNotIn("ignore-", prompt)
 
+    def test_display_only_trace_and_usage_never_enter_the_staff_prompt(self):
+        previous = {"build": outcome("succeeded", "Done", agentTrace={"events": ["TRACE-MARK"]}, modelUsage={"calls": 9}, snapshot="s")}
+        payload = {**self.scope, "httpOrigins": [], "mcpOrigins": [], "previous": previous}
+        with patch.object(roles, "invoke", return_value="ok") as invoked:
+            job.dispatch(payload, io.BytesIO(), Path("/unused"))
+        prompt = invoked.call_args.args[2]
+        self.assertIn('"snapshot": "s"', prompt.replace('"snapshot":"s"', '"snapshot": "s"'))
+        self.assertNotIn("TRACE-MARK", prompt)
+        self.assertNotIn("modelUsage", prompt)
+
 
 if __name__ == "__main__":
     unittest.main()

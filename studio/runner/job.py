@@ -21,7 +21,7 @@ from common import (
 from connectors import api_chat, deliver, http_node, http_response, query
 from plans import propose
 import repository
-from roles import ENVIRONMENT, coder, council, mcp_discover, profile_test, reviewer, staff
+from roles import ENVIRONMENT, coder, council, mcp_discover, model_usage, profile_test, reviewer, staff
 from staging import verify_staging
 import verification
 
@@ -317,6 +317,15 @@ def dispatch(payload, transfer, work):
     return routes[node_type](payload)
 
 
+def add_model_usage(payload, result):
+    """Display-only usage of the prompt-mode model calls of a coder or reviewer node."""
+    node = payload.get("node") if isinstance(payload.get("node"), dict) else {}
+    config = node.get("config") if isinstance(node.get("config"), dict) else {}
+    usage = model_usage()
+    if usage and node.get("type") in ("coder", "reviewer") and config.get("execution") != "agent" and isinstance(result.get("output"), dict):
+        result["output"]["modelUsage"] = usage
+
+
 def main():
     transfer = sys.stdin.buffer
     raw = transfer.readline(REQUEST_LIMIT + 1)
@@ -332,6 +341,7 @@ def main():
                 result = dispatch(payload, transfer, Path(directory))
             except MissingConnection as exc:
                 result = outcome("waiting_connection", str(exc))
+        add_model_usage(payload, result)
         if result["status"] == "waiting_connection" and payload.get("source", {}).get("kind") == "local":
             result["output"]["snapshot"] = repository.snapshot()
     except repository.GitFetchError as exc:

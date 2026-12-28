@@ -1,0 +1,12 @@
+{"type":"thread.started","thread_id":"01a2bb6c-bd2d-7e13-b231-b08acae5184d"}
+{"type":"item.completed","item":{"id":"item_0","type":"error","message":"Code Mode is unavailable because code-mode host is disabled. Code mode will fail closed; enable `features.code_mode_host` and install `codex-code-mode-host`.","severity":"warning"}}
+{"type":"turn.started"}
+{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"Main anlık görüntüsünü ve mevcut testleri inceleyeceğim. Studio uzak dalları silemediği için dal temizliğiyle ilgili bulguları raporda paylaşacağım.","phase":"commentary"}}
+{"type":"item.started","item":{"id":"item_2","type":"tool_call","tool":"exec"}}
+{"type":"item.completed","item":{"id":"item_2","type":"tool_call","tool":"exec"}}
+{"type":"item.started","item":{"id":"item_3","type":"tool_call","tool":"exec"}}
+{"type":"item.completed","item":{"id":"item_3","type":"tool_call","tool":"exec"}}
+{"type":"item.started","item":{"id":"item_4","type":"tool_call","tool":"exec"}}
+{"type":"item.completed","item":{"id":"item_4","type":"tool_call","tool":"exec"}}
+{"type":"item.completed","item":{"id":"item_5","type":"agent_message","text":"{\"summary\":\"Çalışma ortamında komut yürütme ve dosya düzenleme araçları devre dışı olduğundan depo incelenemedi ve değişiklik yapılamadı.\",\"unsupported\":[{\"operation\":\"Gereksiz uzak dalları silme\",\"report\":\"Studio uzak dalları silemez. Depo sahibi, main dalına birleştirilmiş ve artık kullanılmayan dalları kontrol ederek Git sağlayıcısının arayüzünden silmelidir. Birleştirilmemiş değişiklikleri içeren dallar korunmalıdır.\"}],\"notImplemented\":\"Araç erişimi sağlanamadığı için main dalının incelenmesi, eksiklerin tespiti, .NET testlerinin eklenmesi, .studio/verification.json dosyasının hazırlanması ve zorunlu doğrulama komutunun çalıştırılması tamamlanamadı. Silinmeye uygun dallar belirlenemedi.\",\"noCodeChange\":null,\"referenceBranch\":null,\"testsRun\":[]}","phase":"final_answer"}}
+{"type":"turn.completed","usage":{"input_tokens":30695,"cached_input_tokens":22951,"cache_write_input_tokens":0,"output_tokens":323,"reasoning_output_tokens":8}}

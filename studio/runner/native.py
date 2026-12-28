@@ -8,9 +8,11 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 sys.path[:0] = ["/opt/studio", "/usr/local/share/devbox-agent-toolkit"]
 
+import agent_cli
 from account_login import (
     ACCOUNT_MOUNTS, account_secrets, configure_copilot, credential_name, publish_file, read_credential, verified_credential,
 )
@@ -168,7 +170,19 @@ def open_account(cli, conn):
     return account, original, list(account_secrets(cli, original))
 
 
-def native_turn(cli, payload):
+def call_usage(cli, stdout, millis):
+    """Duration plus the token and cost figures the CLI printed; display-only, so any failure just omits them."""
+    usage = {"durationMs": millis}
+    try:
+        raw = stdout.read_text(errors="replace")
+        decoded = agent_cli.decode_codex(raw, None)[1] if cli == "codex" else agent_cli.decode_claude(raw)[1] if cli == "claude" else {}
+        usage.update({key: decoded[key] for key in ("inputTokens", "outputTokens", "costUsd") if decoded.get(key) is not None})
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return usage
+
+
+def native_turn(cli, payload, usage=None):
     conn = payload["connection"]
     model = payload.get("model")
     timeout = payload.get("timeout")
@@ -191,7 +205,10 @@ def native_turn(cli, payload):
                 reply = github_copilot(payload["prompt"], home, model, timeout)
             else:
                 options = {"timeout": timeout} if timeout is not None else {}
+                began = time.monotonic()
                 reply = run_participant(cli, payload["prompt"], home / "transcript", **options)
+                if usage is not None:
+                    usage.update(call_usage(cli, home / "transcript" / "stdout", int((time.monotonic() - began) * 1000)))
         except (OSError, ValueError, JobError, subprocess.SubprocessError) as exc:
             transcript = [home / "stdout", home / "stderr", home / "transcript" / "stdout", home / "transcript" / "stderr"]
             logs = [path for path in transcript[::2] if path.is_file()]
@@ -233,7 +250,9 @@ def native_turn(cli, payload):
 
 if __name__ == "__main__":
     try:
-        print(json.dumps({"reply": native_turn(sys.argv[1], json.load(sys.stdin))}))
+        usage = {}
+        reply = native_turn(sys.argv[1], json.load(sys.stdin), usage)
+        print(json.dumps({"reply": reply, "usage": usage}))
     except MissingConnection as error:
         print(json.dumps({"waiting_connection": str(error)}))
     except JobError as error:

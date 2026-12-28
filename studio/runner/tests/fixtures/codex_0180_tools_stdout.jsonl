@@ -1,0 +1,8 @@
+{"type":"thread.started","thread_id":"01a2bb8c-7567-7581-a420-8c9fac4a471c"}
+{"type":"turn.started"}
+{"type":"item.started","item":{"id":"item_0","type":"command_execution","command":"/bin/sh -lc 'echo shell-ran > probe_shell.txt'","aggregated_output":"","exit_code":null,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_0","type":"command_execution","command":"/bin/sh -lc 'echo shell-ran > probe_shell.txt'","aggregated_output":"","exit_code":0,"status":"completed"}}
+{"type":"item.started","item":{"id":"item_1","type":"file_change","changes":[{"path":"/tmp/studio-agent-bztcxk4r/checkout/probe_patch.txt","kind":"add"}],"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_1","type":"file_change","changes":[{"path":"/tmp/studio-agent-bztcxk4r/checkout/probe_patch.txt","kind":"add"}],"status":"completed"}}
+{"type":"item.completed","item":{"id":"item_2","type":"agent_message","text":"{\"summary\": \"done\", \"unsupported\": [], \"notImplemented\": null, \"noCodeChange\": null, \"referenceBranch\": null, \"testsRun\": []}"}}
+{"type":"turn.completed","usage":{"input_tokens":3,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":3,"reasoning_output_tokens":0}}

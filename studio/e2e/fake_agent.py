@@ -205,11 +205,43 @@ def main():
     if EXECUTABLE == "codex":
         if "--output-last-message" in sys.argv:
             write(sys.argv[sys.argv.index("--output-last-message") + 1], text)
-        print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": text}}))
-        print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 10, "output_tokens": 5}}))
+        emit_codex(text)
     else:
-        print(json.dumps({"type": "result", "result": text, "num_turns": 1, "total_cost_usd": 0.01,
-                          "usage": {"input_tokens": 10, "output_tokens": 5}}))
+        emit_claude(text)
+
+
+def emit(event):
+    print(json.dumps(event), flush=True)
+
+
+def emit_codex(text):
+    """The shapes codex 0.180 prints with its tools on, and its tool router's stderr error line."""
+    emit({"type": "thread.started", "thread_id": "e2e-thread"})
+    emit({"type": "turn.started"})
+    command = {"id": "item_0", "type": "command_execution", "command": "/bin/sh -lc 'pytest -q'", "aggregated_output": "",
+               "exit_code": None, "status": "in_progress"}
+    emit({"type": "item.started", "item": command})
+    print("2026-12-28T06:53:20.333370Z ERROR codex_core::tools::router: error=exec failed", file=sys.stderr, flush=True)
+    emit({"type": "item.completed", "item": dict(command, aggregated_output="FAILED test_a\\n", exit_code=1, status="failed")})
+    change = {"id": "item_1", "type": "file_change", "changes": [{"path": "feature.txt", "kind": "add"}], "status": "completed"}
+    emit({"type": "item.completed", "item": change})
+    emit({"type": "item.completed", "item": {"id": "item_2", "type": "agent_message", "text": text}})
+    emit({"type": "turn.completed", "usage": {"input_tokens": 10, "cached_input_tokens": 4, "cache_write_input_tokens": 0,
+                                              "output_tokens": 5, "reasoning_output_tokens": 1}})
+
+
+def emit_claude(text):
+    """claude --output-format stream-json --verbose: init, assistant blocks, tool results and the final result."""
+    emit({"type": "system", "subtype": "init", "model": "e2e-model", "session_id": "e2e"})
+    emit({"type": "assistant", "message": {"id": "msg_1", "role": "assistant", "content": [
+        {"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {"command": "pytest -q"}},
+        {"type": "tool_use", "id": "toolu_2", "name": "Write", "input": {"file_path": "feature.txt", "content": "x"}}],
+        "usage": {"input_tokens": 3, "cache_creation_input_tokens": 1, "cache_read_input_tokens": 4, "output_tokens": 2}}})
+    emit({"type": "user", "message": {"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": "toolu_1", "content": "Exit code 1\\nFAILED test_a", "is_error": True},
+        {"type": "tool_result", "tool_use_id": "toolu_2", "content": "written"}]}})
+    emit({"type": "result", "subtype": "success", "is_error": False, "result": text, "num_turns": 1, "total_cost_usd": 0.01,
+          "usage": {"input_tokens": 10, "output_tokens": 5}})
 
 
 main()

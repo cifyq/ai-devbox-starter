@@ -3,12 +3,33 @@
 import json
 import re
 
-# Every flag below was checked against codex-cli 0.177.4 and Claude Code 2.1.346 --help. The -c keys and the
+# Every flag below was checked against codex-cli 0.180.0 and Claude Code 2.1.358 --help. The -c keys and the
 # --settings keys are values rather than flags, so only a live provider session proves they are honoured.
 CLAUDE_TOOLS = "Bash,Read,Edit,Write,Glob,Grep,TodoWrite"
 CLAUDE_DENIED = "WebFetch,WebSearch,Task"
 CLAUDE_SETTINGS = {"disableAllHooks": True, "disableClaudeAiConnectors": True, "fallbackModel": [], "switchModelsOnFlag": False}
-CODEX_SETTINGS = ('approval_policy="never"', 'web_search="disabled"', "agents.enabled=false", "analytics.enabled=false",
+# The council's verified list (council_primary._CODEX_FEATURES) minus the tool hosts, plus browser_use_external and
+# the stable features below that reach outside the checkout (tool suggestions, app-server daemon, in-app browser,
+# remote plugins, memory import, workspace dependencies, MCP elicitation). The council list also disables shell_tool,
+# unified_exec, shell_snapshot, code_mode, code_mode_only, code_mode_host and view_image; in codex 0.180 that leaves no
+# tool host ("code-mode host is disabled" on every exec), so shell_tool, unified_exec and code_mode_host stay on
+# (code_mode and code_mode_only stay at their default off). Not every feature is disabled: system_proxy_fallback
+# (proxy handling) and sleep_tool stay on, and the model-facing tool set is what bounds the agent; the e2e case
+# real-codex-tools proves it is exactly exec_command, write_stdin, apply_patch and tool_search.
+# Names come from `codex features list` of 0.180.0; features it removed are omitted because only existing names are
+# safe under --strict-config. Rerun the list when the codex version in the image changes.
+CODEX_DISABLED_FEATURES = (
+    "shell_snapshot", "multi_agent", "multi_agent_v2", "multi_agent_v2_dynamic_tools", "agent_message_board",
+    "agent_message_board_mcp", "apps", "plugins", "hooks", "memories", "browser_use", "browser_use_external",
+    "computer_use", "artifact", "request_permissions_tool", "image_generation", "view_image", "goals",
+    "skill_mcp_dependency_install", "step_model_switching",
+    "tool_suggest", "daemon_auto_start", "daemon_updates", "in_app_browser", "browser_use_full_cdp_access",
+    "remote_plugin", "external_agent_memory_import", "workspace_dependencies", "tool_call_mcp_elicitation",
+)
+# web_search and agents.enabled are `exec --web-search <MODE>` and `exec --no-subagents` since 0.180 (the -c keys
+# print deprecation warnings), so they are exec flags in codex_argv rather than -c settings.
+CODEX_EXEC_FLAGS = ("--web-search", "disabled", "--no-subagents")
+CODEX_SETTINGS = ('approval_policy="never"', "analytics.enabled=false",
                   "project_doc_max_bytes=0", "skills.include_instructions=false", "skills.bundled.enabled=false",
                   'shell_environment_policy.inherit="core"', "shell_environment_policy.ignore_default_excludes=false")
 PROXY_PORT = 3128
@@ -50,18 +71,24 @@ REPORT_SCHEMA = {
 }
 
 
-def codex_argv(checkout, schema, last_message, guards=()):
-    """guards are the verified isolation overrides of council_primary._codex_isolation (feature disables, MCP off)."""
-    argv = ["codex", *guards, "exec", "--json", "--ephemeral", "--strict-config", "--ignore-rules", "--cd", str(checkout),
-            "--sandbox", "danger-full-access"]
+def codex_guards():
+    """Top-level overrides for agent mode (feature disables and settings); MCP servers are disabled on top of these."""
+    guards = [arg for feature in CODEX_DISABLED_FEATURES for arg in ("--disable", feature)]
     for setting in CODEX_SETTINGS:
-        argv.extend(("-c", setting))
+        guards.extend(("-c", setting))
+    return guards
+
+
+def codex_argv(checkout, schema, last_message, guards=()):
+    """guards are the verified isolation overrides of codex_guards plus the disabled MCP servers."""
+    argv = ["codex", *guards, "exec", *CODEX_EXEC_FLAGS, "--json", "--ephemeral", "--strict-config", "--ignore-rules", "--cd", str(checkout),
+            "--sandbox", "danger-full-access"]
     argv.extend(("--output-schema", str(schema), "--output-last-message", str(last_message), "-"))
     return argv
 
 
 def claude_argv(budget):
-    return ["claude", "--print", "--output-format", "json", "--safe-mode", "--strict-mcp-config",
+    return ["claude", "--print", "--output-format", "stream-json", "--verbose", "--safe-mode", "--strict-mcp-config",
             "--tools", CLAUDE_TOOLS, "--allowedTools", CLAUDE_TOOLS, "--disallowedTools", CLAUDE_DENIED,
             "--permission-mode", "dontAsk", "--permission-prompts", "none", "--no-session-persistence",
             "--disable-slash-commands", "--no-chrome", "--max-budget-usd", f"{budget:g}",

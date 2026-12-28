@@ -4,6 +4,7 @@ This process has /state mounted read-only, reaches only its egress sidecar, hold
 result is untrusted. The trusted importer in the coder job (container C) validates everything it returns.
 """
 
+import collections
 import json
 import os
 from pathlib import Path
@@ -14,6 +15,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unicodedata
 
@@ -142,11 +144,138 @@ def wait_for_proxy(address, seconds=10):
             time.sleep(0.2)
 
 
-def run_agent(argv, env, cwd, prompt_file, stdout_path, stderr_path, timeout, *, now=time.monotonic):
-    """(exit code, timed out, duration ms). The whole process group dies at the deadline and after the leader exits."""
+CAPTURE_HEAD_BYTES, CAPTURE_TAIL_BYTES = 256 * 1024, 768 * 1024
+CAPTURE_HEAD_EVENTS, CAPTURE_TAIL_EVENTS = 2000, 4000
+CAPTURE_STDERR = 200
+CAPTURE_LINE = 4 * 1024 * 1024
+CAPTURE_JSON_BYTES = 8 * 1024
+JOIN_SECONDS = 5
+
+
+def trim(value, depth=0):
+    """A bounded copy of a parsed event: strings 2000 characters, lists 50 items, objects 50 keys, depth 6."""
+    if isinstance(value, str):
+        return value[:2000].encode("utf-8", "replace").decode()  # a lone surrogate from a JSON escape cannot be encoded
+    if depth >= 6 and isinstance(value, (list, dict)):
+        return None
+    if isinstance(value, list):
+        return [trim(item, depth + 1) for item in value[:50]]
+    if isinstance(value, dict):
+        return {trim(str(key)[:200]): trim(item, depth + 1) for key, item in list(value.items())[:50]}
+    return value
+
+
+class Capture:
+    """Bounded record of the agent's output lines with arrival times, for the trusted trace builder in container C.
+
+    Untrusted bytes only: nothing here interprets the events beyond trimming them. The head and the tail ring of the
+    stdout events and the first and last stderr lines are kept; everything between is counted in omitted."""
+
+    def __init__(self, now, started):
+        self.now, self.started = now, started
+        self.lock = threading.Lock()
+        self.head, self.head_bytes = [], 0
+        self.tail, self.tail_bytes = collections.deque(), 0
+        self.errors_head, self.errors_tail = [], collections.deque(maxlen=CAPTURE_STDERR)
+        self.omitted, self.sequence, self.closed = 0, 0, False
+
+    def _entry(self, stream, **fields):
+        self.sequence += 1
+        return (self.sequence, {"t": max(0, int((self.now() - self.started) * 1000)), "s": stream, **fields})
+
+    def stdout(self, line):
+        try:
+            self._stdout(line)
+        except Exception:  # the capture is best effort and must never stop the raw copy of the output
+            self.drop()
+
+    def drop(self):
+        with self.lock:
+            self.omitted += 1
+
+    def _stdout(self, line):
+        try:
+            event = json.loads(line)
+            body = json.dumps(trim(event), ensure_ascii=False, separators=(",", ":")) if isinstance(event, dict) else None
+        except (ValueError, RecursionError):
+            body = None
+        with self.lock:
+            if self.closed:
+                return
+            if body is None or len(body.encode()) > CAPTURE_JSON_BYTES:
+                self.omitted += 1
+                return
+            size = len(body)
+            entry = self._entry("o", j=json.loads(body))
+            if self.head_bytes + size <= CAPTURE_HEAD_BYTES and len(self.head) < CAPTURE_HEAD_EVENTS and not self.tail:
+                self.head.append(entry)
+                self.head_bytes += size
+                return
+            self.tail.append((size, entry))
+            self.tail_bytes += size
+            while self.tail_bytes > CAPTURE_TAIL_BYTES or len(self.tail) > CAPTURE_TAIL_EVENTS:
+                self.tail_bytes -= self.tail.popleft()[0]
+                self.omitted += 1
+
+    def stderr(self, line):
+        try:
+            self._stderr(line)
+        except Exception:
+            self.drop()
+
+    def _stderr(self, line):
+        with self.lock:
+            if self.closed:
+                return
+            entry = self._entry("e", x=line[:1000])
+            if len(self.errors_head) < CAPTURE_STDERR:
+                self.errors_head.append(entry)
+            else:
+                if len(self.errors_tail) == self.errors_tail.maxlen:
+                    self.omitted += 1
+                self.errors_tail.append(entry)
+
+    def snapshot(self, secrets):
+        with self.lock:
+            self.closed = True
+            entries = [*self.head, *(entry for _, entry in self.tail), *self.errors_head, *self.errors_tail]
+            omitted = self.omitted
+        entries.sort(key=lambda item: item[0])
+        return {"version": 1, "entries": redact([entry for _, entry in entries], secrets), "omitted": omitted}
+
+
+def pump(stream, path, handle):
+    """Copy every byte of one pipe to its raw file and hand each line to the capture."""
+    with stream, open(path, "wb") as raw:
+        while True:
+            chunk = stream.readline(CAPTURE_LINE)
+            if not chunk:
+                return
+            raw.write(chunk)
+            raw.flush()
+            try:
+                handle(chunk.decode("utf-8", "replace").rstrip("\r\n"))
+            except Exception:  # keep draining so the agent never sees a closed pipe
+                pass
+
+
+def run_agent(argv, env, cwd, prompt_file, stdout_path, stderr_path, timeout, *, now=time.monotonic, capture=None,
+              join_seconds=JOIN_SECONDS):
+    """(exit code, timed out, duration ms). The whole process group dies at the deadline and after the leader exits.
+
+    Output goes through pipes so each line gets an arrival time; the raw files stay byte-identical. A child that left
+    the process group with setsid can hold a pipe open, so reader threads are joined with a bound and the caller joins
+    again after its sweep (see finish_readers)."""
     started = now()
-    with open(prompt_file, "rb") as stdin, open(stdout_path, "wb") as stdout, open(stderr_path, "wb") as stderr:
-        child = subprocess.Popen(argv, cwd=cwd, env=env, stdin=stdin, stdout=stdout, stderr=stderr, start_new_session=True)
+    capture = capture or Capture(now, started)
+    capture.started = started
+    with open(prompt_file, "rb") as stdin:
+        child = subprocess.Popen(argv, cwd=cwd, env=env, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                 start_new_session=True)
+        readers = [threading.Thread(target=pump, args=(child.stdout, stdout_path, capture.stdout), daemon=True),
+                   threading.Thread(target=pump, args=(child.stderr, stderr_path, capture.stderr), daemon=True)]
+        for reader in readers:
+            reader.start()
         timed_out = False
         try:
             code = child.wait(timeout=timeout)
@@ -159,7 +288,15 @@ def run_agent(argv, env, cwd, prompt_file, stdout_path, stderr_path, timeout, *,
             except ProcessLookupError:
                 pass
             child.wait()
+    capture.readers, capture.join_seconds = readers, join_seconds
+    finish_readers(capture)
     return (None if timed_out else code), timed_out, int((now() - started) * 1000)
+
+
+def finish_readers(capture):
+    deadline = time.monotonic() + capture.join_seconds
+    for reader in capture.readers:
+        reader.join(max(0.0, deadline - time.monotonic()))
 
 
 def clean(text):
@@ -192,6 +329,24 @@ def read_text(path):
         return None
 
 
+def codex_isolation(work):
+    """Same verification as council_primary._codex_isolation (fresh provider-only home, managed policy, MCP inventory)
+    with the agent-mode feature list, which keeps codex's command and edit tools."""
+    from council_primary import ParticipantError, _CODEX_MANUAL, _codex_mcp, _codex_profile, _inventory
+    env = _codex_profile(work)
+    guards = agent_cli.codex_guards()
+    try:
+        policy = _inventory(["codex", *guards, "app-server", "--strict-config", "--print-startup-config"],
+                            work, env, "managed policy")
+        if (not isinstance(policy, dict) or not isinstance(policy.get("configRequirements"), dict)
+                or policy["configRequirements"].get("requirements", True) is not None):
+            raise ParticipantError(_CODEX_MANUAL)
+        _codex_mcp(work, env, guards)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        raise ParticipantError(_CODEX_MANUAL) from None
+    return guards, env
+
+
 def default_launch(ctx):
     """Configure the CLI exactly as prompt mode does (native.setup) and return (argv, environment, device secrets)."""
     import native
@@ -200,11 +355,13 @@ def default_launch(ctx):
         raise JobError(f"The job image has no {cli} executable.")
     account, original, private = native.open_account(cli, conn)
     os.chdir(home)
-    os.environ.update(HOME=str(home), XDG_CONFIG_HOME=str(home / ".config"), XDG_CACHE_HOME=str(home / ".cache"))
+    # TMPDIR matches the agent environment: codex refuses to create its PATH helper aliases (apply_patch) when
+    # CODEX_HOME is under the system temporary directory, and that directory is TMPDIR rather than /tmp.
+    os.environ.update(HOME=str(home), XDG_CONFIG_HOME=str(home / ".config"), XDG_CACHE_HOME=str(home / ".cache"),
+                      TMPDIR=str(home / "tmp"))
     native.setup(cli, conn, ctx.get("model"), home, account)
     if cli == "codex":
-        from council_primary import _codex_isolation
-        guards, extra = _codex_isolation(home)
+        guards, extra = codex_isolation(home)
         os.environ.update(extra)
         argv = agent_cli.codex_argv(ctx["checkout"], ctx["schema"], ctx["last_message"], guards)
     else:
@@ -267,9 +424,12 @@ def session(payload, *, state=STATE, launch=default_launch, now=time.monotonic, 
                "proxy": f"http://{proxy['host']}:{proxy['port']}" if proxy else None}
         argv, env, private = launch(ctx)
         stdout_path, stderr_path = scratch / "stdout", scratch / "stderr"
-        code, timed_out, duration = run_agent(argv, env, checkout, prompt_file, stdout_path, stderr_path, seconds, now=now)
-        sweep()
         secrets = redaction_values([conn] + [{"secret": value} for value in private])
+        capture = Capture(now, now())
+        code, timed_out, duration = run_agent(argv, env, checkout, prompt_file, stdout_path, stderr_path, seconds, now=now,
+                                              capture=capture)
+        sweep()
+        finish_readers(capture)
         raw = read_text(stdout_path) or ""
         if timed_out:
             patch, rejected, size = "", None, 0
@@ -284,7 +444,8 @@ def session(payload, *, state=STATE, launch=default_launch, now=time.monotonic, 
         result = {"version": 1, "base": base, "patch": patch, "report": agent_cli.report_text(text),
                   "exit": {"code": code, "timedOut": timed_out},
                   "usage": {"durationMs": duration, **usage},
-                  "transcriptTail": transcript_tail([stdout_path, stderr_path], secrets)}
+                  "transcriptTail": transcript_tail([stdout_path, stderr_path], secrets),
+                  "capture": capture.snapshot(secrets)}
         if rejected:
             result["patchRejected"] = rejected
             result["patchBytes"] = size
@@ -303,6 +464,10 @@ def render(result):
     rendered = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode() + b"\n"
     if len(rendered) > RESULT_LIMIT:
         agent = result["output"]["agentResult"]
+        if agent.pop("capture", None) is not None:
+            agent["captureOmitted"] = "oversize"
+            rendered = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode() + b"\n"
+    if len(rendered) > RESULT_LIMIT:
         size = len(agent["patch"].encode()) if agent.get("patch") else 0
         agent.update(patch=None, patchRejected="oversize", patchBytes=size)
         rendered = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode() + b"\n"

@@ -164,19 +164,35 @@ class CliConfiguration(unittest.TestCase):
         self.assertEqual([], [key for key in env if any(word in key for word in ("TOKEN", "ASKPASS", "AWS", "SECRET", "PASSWORD"))])
 
     def test_codex_and_claude_are_started_with_the_designed_isolation_flags(self):
-        codex = agent_cli.codex_argv("/work/checkout", "/work/schema.json", "/work/last.txt", guards=["--disable", "x"])
-        self.assertEqual(["codex", "--disable", "x", "exec"], codex[:4])
+        guards = agent_cli.codex_guards()
+        codex = agent_cli.codex_argv("/work/checkout", "/work/schema.json", "/work/last.txt", guards=guards)
+        self.assertEqual(["codex", *guards, "exec", "--web-search", "disabled", "--no-subagents"], codex[:len(guards) + 5])
         for flag in ("--json", "--ephemeral", "--strict-config", "--ignore-rules"):
             self.assertIn(flag, codex)
         self.assertEqual("danger-full-access", codex[codex.index("--sandbox") + 1])
         self.assertEqual("-", codex[-1])
-        self.assertIn('approval_policy="never"', codex)
+        self.assertIn('approval_policy="never"', guards)
+        # The deprecated -c spellings are not used.
+        self.assertFalse([g for g in guards if g.startswith(("web_search", "agents."))])
+        disabled = {guards[i + 1] for i, g in enumerate(guards) if g == "--disable"}
+        # Codex needs these to run commands and edit files; the council's read-only list disables them.
+        self.assertFalse(disabled & {"shell_tool", "unified_exec", "code_mode_host", "code_mode", "code_mode_only"})
+        self.assertTrue(disabled >= {"apps", "plugins", "hooks", "memories", "multi_agent", "multi_agent_v2", "browser_use",
+                                     "computer_use", "image_generation", "goals", "step_model_switching"})
         claude = agent_cli.claude_argv(5)
         self.assertEqual("dontAsk", claude[claude.index("--permission-mode") + 1])
         self.assertEqual("5", claude[claude.index("--max-budget-usd") + 1])
         self.assertEqual("WebFetch,WebSearch,Task", claude[claude.index("--disallowedTools") + 1])
         self.assertTrue(json.loads(claude[claude.index("--settings") + 1])["disableAllHooks"])
         self.assertNotIn("--dangerously-skip-permissions", claude)
+        self.assertEqual(["--output-format", "stream-json", "--verbose"], claude[2:5])
+        stream = (Path(__file__).with_name("fixtures") / "claude_stream_json.jsonl").read_text()
+        text, usage = agent_cli.decode_claude(stream)
+        self.assertEqual((None, 2, 0.42, 8), (text, usage["turns"], usage["costUsd"], usage["inputTokens"]))  # is_error result
+        import native
+        denied = stream + json.dumps({"type": "result", "is_error": True, "api_error_status": 401, "terminal_reason": "api_error"})
+        self.assertTrue(native.rejected_authentication("claude", denied))
+        self.assertFalse(native.rejected_authentication("claude", stream))
 
     def test_usage_is_read_from_each_cli_output(self):
         events = "\n".join(json.dumps(event) for event in (
@@ -188,6 +204,84 @@ class CliConfiguration(unittest.TestCase):
                           "usage": {"input_tokens": 7, "output_tokens": 2}})
         text, usage = agent_cli.decode_claude(raw)
         self.assertEqual(("{\"summary\":\"b\"}", 3, 0.25), (agent_cli.report_text(text), usage["turns"], usage["costUsd"]))
+
+
+class AgentCapture(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (self.root / "prompt").write_text("p")
+        self.clock = [0.0]
+
+    def launch(self, script, join_seconds=5):
+        def now():
+            self.clock[0] += 0.01
+            return self.clock[0]
+        capture = agent_job.Capture(now, now())
+        result = agent_job.run_agent(["/bin/sh", "-c", script], {"PATH": os.environ["PATH"]}, self.root, self.root / "prompt",
+                                     self.root / "out", self.root / "err", 30, now=now, capture=capture, join_seconds=join_seconds)
+        return result, capture.snapshot([SECRET])
+
+    def test_capture_has_increasing_times_trimmed_redacted_json_and_leaves_the_raw_files_byte_identical(self):
+        script = ("printf '{\"type\":\"a\",\"text\":\"%s\"}\\n' " + "x" * 5000 + "; printf 'not json\\n'; "
+                  f"printf '{{\"type\":\"b\",\"k\":\"{SECRET}\"}}\\n'; printf 'warn {SECRET}\\n' >&2; printf 'partial' ")
+        (code, timed_out, _), capture = self.launch(script)
+        self.assertEqual((0, False), (code, timed_out))
+        entries = capture["entries"]
+        self.assertEqual(["e", "o", "o"], sorted(entry["s"] for entry in entries))  # the two pipes race, each is ordered
+        self.assertEqual(sorted(entry["t"] for entry in entries), [entry["t"] for entry in entries])
+        out = [entry for entry in entries if entry["s"] == "o"]
+        self.assertEqual(2000, len(out[0]["j"]["text"]))
+        self.assertEqual("[redacted]", out[1]["j"]["k"])
+        self.assertEqual("warn [redacted]", [entry["x"] for entry in entries if entry["s"] == "e"][0])
+        self.assertGreaterEqual(capture["omitted"], 2)  # the non-JSON line and the unterminated tail
+        raw = (self.root / "out").read_bytes()
+        self.assertTrue(raw.endswith(b"not json\n" + f'{{"type":"b","k":"{SECRET}"}}\n'.encode() + b"partial"))
+        self.assertEqual(f"warn {SECRET}\n".encode(), (self.root / "err").read_bytes())
+
+    def test_head_and_tail_budgets_bound_the_capture_and_count_what_lies_between(self):
+        capture = agent_job.Capture(lambda: 0.0, 0.0)
+        for number in range(20_000):
+            capture.stdout(json.dumps({"type": "e", "n": number, "pad": "p" * 100}))
+            capture.stderr(f"line {number}")
+        snapshot = capture.snapshot([])
+        stdout = [entry["j"]["n"] for entry in snapshot["entries"] if entry["s"] == "o"]
+        self.assertLessEqual(len(stdout), 6000)
+        self.assertEqual((0, 19_999), (stdout[0], stdout[-1]))
+        self.assertEqual(400, len([entry for entry in snapshot["entries"] if entry["s"] == "e"]))
+        self.assertEqual(40_000 - len(snapshot["entries"]), snapshot["omitted"])
+        self.assertLess(len(json.dumps(snapshot)), 2 * 1024 * 1024)
+        capture.stdout("{}")
+        self.assertEqual(snapshot["omitted"], capture.snapshot([])["omitted"])  # closed captures ignore late output
+
+    def test_a_child_that_left_the_group_and_holds_the_pipes_does_not_hang_the_session(self):
+        pids = self.root / "pid"
+        (code, timed_out, _), capture = self.launch(f"setsid sh -c 'echo $$ > {pids}; exec sleep 60' & echo '{{\"type\":\"x\"}}'; while [ ! -s {pids} ]; do :; done", 0.3)
+        self.addCleanup(lambda: os.kill(int(pids.read_text()), 9))
+        self.assertEqual((0, False), (code, timed_out))
+        self.assertEqual(["x"], [entry["j"]["type"] for entry in capture["entries"]])
+
+    def test_a_lone_surrogate_line_cannot_stop_the_drain_and_the_result_still_renders(self):
+        generator = self.root / "gen.py"
+        generator.write_text("import sys\nsys.stdout.write('{\"a\":\"\\\\ud800\"}\\n')\n"
+                             "for number in range(3000):\n    sys.stdout.write('{\"n\":%d}\\n' % number)\n")
+        script = f"/usr/bin/python3 {generator}"
+        (code, timed_out, _), capture = self.launch(script)
+        self.assertEqual((0, False), (code, timed_out))
+        raw = (self.root / "out").read_bytes().splitlines()
+        self.assertEqual(3001, len(raw))
+        self.assertEqual(b'{"n":2999}', raw[-1])
+        self.assertEqual(3001, len(capture["entries"]) + capture["omitted"])
+        agent_job.render({"status": "succeeded", "output": {"agentResult": {"patch": None, "capture": capture}}})
+
+    def test_an_oversize_result_drops_the_capture_before_the_patch(self):
+        agent = {"patch": "diff", "capture": {"version": 1, "entries": [{"t": 1, "s": "e", "x": "y" * 900}] * 3000, "omitted": 0}}
+        with patch("agent_job.RESULT_LIMIT", 1_000_000):
+            small = json.loads(agent_job.render({"status": "succeeded", "output": {"agentResult": dict(agent, capture={"entries": []})}}))
+            agent["capture"]["entries"] = [{"t": 1, "s": "e", "x": "y" * 1000}] * 1500
+            big = json.loads(agent_job.render({"status": "succeeded", "output": {"agentResult": dict(agent)}}))
+        self.assertIn("capture", small["output"]["agentResult"])
+        self.assertEqual(("oversize", "diff"), (big["output"]["agentResult"]["captureOmitted"], big["output"]["agentResult"]["patch"]))
+        self.assertNotIn("capture", big["output"]["agentResult"])
 
 
 class VerificationCli(unittest.TestCase):

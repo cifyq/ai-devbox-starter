@@ -1,0 +1,5 @@
+Warning: -c/--config for web_search is deprecated. Use --web-search <MODE>.
+Warning: -c/--config for agents.enabled is deprecated. Use --subagents or --no-subagents.
+2026-12-28T06:53:20.333370Z ERROR codex_core::tools::router: error=code-mode host is disabled
+2026-12-28T06:53:22.484600Z ERROR codex_core::tools::router: error=code-mode host is disabled
+2026-12-28T06:53:24.778297Z ERROR codex_core::tools::router: error=code-mode host is disabled

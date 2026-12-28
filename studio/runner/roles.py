@@ -9,6 +9,7 @@ import subprocess
 import unicodedata
 
 import base64
+import agent_trace
 import project_context
 import repository
 import verification
@@ -36,6 +37,34 @@ ENVIRONMENT = {
 }
 
 
+MODEL_CALLS = []
+
+
+def record_call(usage):
+    """Remember the usage a native call reported. Display-only: a missing or malformed value is ignored."""
+    try:
+        call = {"durationMs": usage["durationMs"]}
+        for key in ("inputTokens", "outputTokens", "costUsd"):
+            if isinstance(usage.get(key), (int, float)) and not isinstance(usage[key], bool) and 0 <= usage[key] < 10**12:
+                call[key] = usage[key]
+        if isinstance(call["durationMs"], int) and not isinstance(call["durationMs"], bool) and 0 <= call["durationMs"] < 10**12:
+            MODEL_CALLS.append(call)
+    except (KeyError, TypeError, AttributeError):
+        pass
+
+
+def model_usage():
+    """output.modelUsage for the calls this job made, or None. Unknown token and cost fields are omitted."""
+    if not MODEL_CALLS:
+        return None
+    usage = {"calls": len(MODEL_CALLS), "durationMs": sum(call["durationMs"] for call in MODEL_CALLS)}
+    for key in ("inputTokens", "outputTokens", "costUsd"):
+        values = [call[key] for call in MODEL_CALLS if key in call]
+        if values:
+            usage[key] = round(sum(values), 6) if key == "costUsd" else sum(values)
+    return usage
+
+
 def invoke(cli, conn, prompt, http_origins, model=None, *, timeout=None, codex_advisory=False):
     endpoint = endpoint_for(conn, http_origins)
     if model is not None:
@@ -58,6 +87,7 @@ def invoke(cli, conn, prompt, http_origins, model=None, *, timeout=None, codex_a
         raise MissingConnection(response["waiting_connection"])
     if not isinstance(response.get("reply"), str):
         raise JobError(response.get("error", f"{cli} did not return a completed native response."))
+    record_call(response.get("usage"))
     return response["reply"]
 
 
@@ -329,7 +359,10 @@ def staff(payload):
     name = string_value(profile.get("name"), "Staff agent name", 120)
     task = string_value(config.get("prompt"), "Staff task")
     input_data = bounded_text(json.dumps(payload.get("input"), ensure_ascii=False), 16_384)
-    previous = {key: result.get("output") for key, result in payload["previous"].items()
+    display_only = ("agentTrace", "modelUsage")
+    previous = {key: ({name: value for name, value in result["output"].items() if name not in display_only}
+                      if isinstance(result.get("output"), dict) else result.get("output"))
+                for key, result in payload["previous"].items()
                 if isinstance(result, dict) and result.get("status") == "succeeded"}
     evidence = bounded_text(json.dumps(previous, ensure_ascii=False), 24_000)
     block = project_context.assemble(payload, None, "staff")["block"]
@@ -1315,6 +1348,9 @@ def import_agent_result(payload, work):
     patch, report_text, code, timed_out, usage, transcript = fields
     usage = clean_usage(usage)
     extra = mode | {"agentUsage": usage}
+    trace = agent_trace.build(cli, result.get("capture"), usage, secrets, needles, config.get("model"))
+    if trace is not None:
+        extra["agentTrace"] = trace
     notes = [bounded_reply_artifact("agent-transcript.txt", transcript, secrets)]
     if result["base"] != current:
         return agent_failure("The agent worked on a different snapshot than the one this step expects.",
