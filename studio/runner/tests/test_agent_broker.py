@@ -37,7 +37,7 @@ class Docker:
 class AgentCoder(unittest.TestCase):
     def setUp(self):
         self.docker = Docker()
-        with patch.dict(os.environ, {"STUDIO_RUNNER_TOKEN": "x" * 32, "STUDIO_JOB_IMAGE": "fixture",
+        with patch.dict(os.environ, {"STUDIO_RUNNER_TOKEN": "x" * 32, "STUDIO_JOB_IMAGE": "fixture", "STUDIO_SERVICES": "",
                                      "STUDIO_HTTP_TARGETS": "https://gateway.example"}, clear=True):
             with patch("broker.docker", self.docker):
                 self.broker = Broker()
@@ -218,7 +218,7 @@ class AgentCoder(unittest.TestCase):
 
 class PackageRestore(unittest.TestCase):
     def broker(self, registries=None):
-        env = {"STUDIO_RUNNER_TOKEN": "x" * 32, "STUDIO_JOB_IMAGE": "fixture"}
+        env = {"STUDIO_RUNNER_TOKEN": "x" * 32, "STUDIO_JOB_IMAGE": "fixture", "STUDIO_SERVICES": ""}
         if registries is not None:
             env["STUDIO_PACKAGE_REGISTRIES"] = registries
         with patch.dict(os.environ, env, clear=True), patch("broker.docker", Docker()):

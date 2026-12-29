@@ -15,13 +15,14 @@ from xml.etree import ElementTree
 sys.path.insert(0, "/opt/studio")
 
 from common import (
-    REQUEST_LIMIT, RESULT_LIMIT, JobError, MissingConnection, artifact, json_line, outcome,
+    REQUEST_LIMIT, RESULT_LIMIT, SNAPSHOT_ID, JobError, MissingConnection, artifact, json_line, outcome,
     redact, redaction_values, relative_parts, repair_context, string_value, verification_mode,
 )
 from connectors import api_chat, deliver, http_node, http_response, query
 from plans import propose
 import packages
 import repository
+import services
 from roles import ENVIRONMENT, coder, council, mcp_discover, model_usage, profile_test, reviewer, staff
 from staging import verify_staging
 import verification
@@ -221,6 +222,44 @@ def verification_outcome(checks, work, revision, deadline, env=None):
     return outcome("failed" if failed else "succeeded", summary, [log], **data)
 
 
+def service_environment(payload, directory, env):
+    """The test environment plus the validated variables of the started services; the declaration must match them."""
+    kinds = payload.get("serviceKinds") or []
+    if not isinstance(kinds, list) or any(kind not in services.CATALOG for kind in kinds):
+        raise JobError("The service kinds of this step are invalid.")
+    declared = verification.declared_services(directory, kinds)
+    provided = payload.get("serviceEnvironment")
+    if provided is None:
+        if declared:
+            raise JobError("The declared services were not started for this step.")
+        return env
+    provided = services.validate_environment(provided)
+    if services.environment_names(provided) != [item["name"] for item in declared]:
+        raise JobError("The started services do not match the declaration.")
+    return dict(ENVIRONMENT if env is None else env, **provided)
+
+
+def service_plan(payload, work):
+    """Read the manifest of the run snapshot and return the services to start, or the declaration error."""
+    repository.ensure_source(payload["source"])
+    revision = repository.snapshot()
+    directory = repository.checkout(work / "checkout")
+    expected = payload.get("expectedSnapshot")
+    if expected is not None:
+        if not isinstance(expected, str) or not SNAPSHOT_ID.fullmatch(expected):
+            raise JobError("The expected snapshot is invalid.")
+        repository.git("checkout", "--quiet", "--detach", expected, cwd=directory)
+        revision = expected
+    kinds = payload.get("serviceKinds")
+    if not isinstance(kinds, list) or any(kind not in services.CATALOG for kind in kinds):
+        raise JobError("The service kinds of this step are invalid.")
+    try:
+        declared = verification.declared_services(directory, kinds)
+    except verification.InvalidVerification as exc:
+        return outcome("failed", str(exc), snapshot=revision, exitCode=1, errorCode="invalid_verification")
+    return outcome("succeeded", f"{len(declared)} service(s) declared.", snapshot=revision, services=declared)
+
+
 def test_node(payload, work):
     config = payload["node"]["config"]
     revision = repository.snapshot()
@@ -232,11 +271,22 @@ def test_node(payload, work):
     with tempfile.TemporaryFile() as log:
         try:
             recipe = config.get("recipe")
+            if recipe != "project":
+                try:
+                    declared = verification.declared_services(directory, tuple(services.CATALOG))
+                except verification.InvalidVerification as exc:
+                    return outcome("failed", str(exc), snapshot=revision, exitCode=1, errorCode="invalid_verification")
+                if declared:
+                    return outcome("failed", (f"{verification.MANIFEST} declares services, which start only in a test step with the "
+                                              "project recipe. Remove the services entry or use the project recipe."),
+                                   snapshot=revision, exitCode=1, errorCode="invalid_verification")
             if recipe == "project" or payload.get("operation") == "supplement_weatherforecast":
                 deadline = time.monotonic() + 540
                 checks = verification.definitions(directory, allow_legacy=recipe == "weatherforecast")
                 # A restored package cache (read-only /packages) is consumed offline through NuGet fallback folders.
                 env = dict(ENVIRONMENT, **packages.offline_environment()) if payload.get("packageCache") else None
+                if recipe == "project":
+                    env = service_environment(payload, directory, env)
                 return verification_outcome(checks, work, revision, deadline, env)
             if recipe == "weatherforecast":
                 try:
@@ -296,6 +346,8 @@ def dispatch(payload, transfer, work):
         repository.ensure_source(payload["source"])
         repository.record_test(payload["nodeId"], payload["snapshot"], payload["status"])
         return outcome("succeeded", "Recorded the test outcome for the pinned snapshot.")
+    if payload.get("operation") == "service_plan":
+        return service_plan(payload, work)
     if payload.get("operation") == "restore_packages":
         return packages.restore(payload, work, ENVIRONMENT)
     node_type = payload["node"]["type"]

@@ -14,6 +14,7 @@ import time
 
 sys.path[:0] = ["/opt/studio"]
 
+import services
 import verification
 from common import JobError
 
@@ -24,14 +25,27 @@ CHECK_SECONDS = 300
 TOTAL_SECONDS = 900
 
 
+def enabled_kinds():
+    """The service kinds the runner enables; the session environment carries them (absent: the feature is off)."""
+    return tuple(kind for kind in os.environ.get("STUDIO_SERVICE_KINDS", "").split(",") if kind in services.CATALOG)
+
+
 def validate(directory):
-    return verification.definitions(directory)
+    checks = verification.definitions(directory)
+    verification.declared_services(directory, enabled_kinds())
+    return checks
+
+
+def service_variables():
+    return {name: value for name, value in os.environ.items()
+            if services.ENVIRONMENT_KEY.match(name) or name == "STUDIO_SERVICE_KINDS"}
 
 
 def run_checks(directory, checks, deadline=None):
     from job import run_command, tail
     from roles import ENVIRONMENT
-    env = dict(ENVIRONMENT, **{name: os.environ[name] for name in SESSION_VARIABLES if name in os.environ})
+    env = dict(ENVIRONMENT, **{name: os.environ[name] for name in SESSION_VARIABLES if name in os.environ},
+               **service_variables())
     deadline = deadline or time.monotonic() + TOTAL_SECONDS
     results = []
     for check in checks:
@@ -68,6 +82,12 @@ def check(directory, run=False):
     except verification.InvalidVerification as exc:
         return {"valid": False, "error": str(exc)}, 1
     report = {"valid": True, "checks": [{key: item[key] for key in ("id", "kind", "path", "criterion")} for item in checks]}
+    started = services.environment_names(os.environ)
+    missing = [item["name"] for item in verification.declared_services(directory, enabled_kinds())
+               if item["name"] not in started]
+    if missing:
+        report["servicesMissing"] = missing
+        report["note"] = f"Declared services {', '.join(missing)} are not running in this session; the test step starts them."
     if not run:
         return report, 0
     try:

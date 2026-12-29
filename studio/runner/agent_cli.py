@@ -3,6 +3,8 @@
 import json
 import re
 
+import services as service_catalog
+
 # Every flag below was checked against codex-cli 0.180.0 and Claude Code 2.1.358 --help. The -c keys and the
 # --settings keys are values rather than flags, so only a live provider session proves they are honoured.
 CLAUDE_TOOLS = "Bash,Read,Edit,Write,Glob,Grep,TodoWrite"
@@ -106,16 +108,26 @@ def claude_argv(budget):
             "--settings", json.dumps(CLAUDE_SETTINGS, separators=(",", ":"))]
 
 
-def environment(inherited, home, proxy=PROXY_URL):
-    """The agent's complete environment: fixed values, proxy, and only the credential variables the CLI setup set."""
+def environment(inherited, home, proxy=PROXY_URL, services=None, service_kinds=()):
+    """The agent's complete environment: fixed values, proxy, and only the credential variables the CLI setup set.
+
+    services is the validated connection environment of the started services; service_kinds the enabled kinds."""
     env = dict(BASE_ENVIRONMENT, **DOTNET_ENVIRONMENT, HOME=str(home), TMPDIR=str(home / "tmp"),
                XDG_CONFIG_HOME=str(home / ".config"), XDG_CACHE_HOME=str(home / ".cache"),
                DOTNET_CLI_HOME=str(home), CARGO_HOME=str(home / ".cargo"), NUGET_PACKAGES=str(home / ".nuget" / "packages"))
     for name in CREDENTIAL_VARIABLES:
         if inherited.get(name):
             env[name] = inherited[name]
+    names = []
+    if services:
+        env.update(service_catalog.validate_environment(services))
+        names = service_catalog.environment_names(services)
+    if service_kinds:
+        env["STUDIO_SERVICE_KINDS"] = ",".join(service_kinds)
     if proxy:
-        env.update(HTTPS_PROXY=proxy, https_proxy=proxy, NO_PROXY="localhost,127.0.0.1", no_proxy="localhost,127.0.0.1")
+        # Clients that honour the proxy reach the services directly.
+        direct = ",".join(["localhost", "127.0.0.1", *names])
+        env.update(HTTPS_PROXY=proxy, https_proxy=proxy, NO_PROXY=direct, no_proxy=direct)
     return env
 
 

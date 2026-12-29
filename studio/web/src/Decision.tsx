@@ -122,6 +122,10 @@ export function ApprovalDecision({ node, graph, steps, prompt, correctionCycle, 
   const passed = sources.reduce((sum, source) => sum + source.passed, 0)
   const failed = sources.reduce((sum, source) => sum + source.failed, 0)
   const verdict = sources.find(source => source.node.type === 'reviewer')?.verdict
+  const blockedCount = sources.filter(source => source.node.type === 'reviewer').reduce((sum, source) => {
+    const items = (steps[source.node.id]?.output as { environmentBlocked?: unknown } | null | undefined)?.environmentBlocked
+    return sum + (Array.isArray(items) ? items.filter(item => typeof item === 'string' && item.trim()).length : 0)
+  }, 0)
   const evidence = [
     files.size > 0 && `${files.size} dosya değişti`,
     passed + failed > 0 && (failed ? `${passed} test geçti, ${failed} test başarısız` : `${passed} test geçti`),
@@ -141,6 +145,7 @@ export function ApprovalDecision({ node, graph, steps, prompt, correctionCycle, 
         {links.map(link => <li key={link.id}><a className="text-button" href={`#run-step-${encodeURIComponent(link.id)}`}>
           <FileDiff size={15} aria-hidden="true" />{link.text}</a></li>)}
       </ul>}
+      {blockedCount > 0 && <p className="muted" data-testid="decision-environment-blocked">İnceleyici {blockedCount} maddeyi ortam kısıtı olarak işaretledi.</p>}
       {(correctionCycle || sha) && <p className="decision-meta wrap-anywhere">{correctionCycle ? `Düzeltme turu ${correctionCycle}` : ''}{correctionCycle && sha ? ' · ' : ''}{sha && <>Git sürümü <code>{sha}</code></>}</p>}
     </>}
     note={!canDecide && 'Bu çalıştırmayı başlatan kullanıcı veya proje sahibi karar verebilir.'}

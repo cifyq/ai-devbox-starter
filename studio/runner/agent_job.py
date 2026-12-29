@@ -354,7 +354,8 @@ def default_launch(ctx):
         argv = agent_cli.codex_argv(ctx["checkout"], ctx["schema"], ctx["last_message"], guards)
     else:
         argv = agent_cli.claude_argv(ctx["budget"])
-    return argv, agent_cli.environment(os.environ, home, ctx.get("proxy")), private
+    return argv, agent_cli.environment(os.environ, home, ctx.get("proxy"), ctx.get("services"),
+                                       ctx.get("serviceKinds", ())), private
 
 
 def validate(payload):
@@ -409,7 +410,9 @@ def session(payload, *, state=STATE, launch=default_launch, now=time.monotonic, 
             wait_for_proxy((proxy["host"], proxy["port"]))
         ctx = {"cli": cli, "connection": conn, "model": payload.get("model"), "home": home, "checkout": checkout,
                "schema": schema, "last_message": last_message, "budget": budget, "scratch": scratch,
-               "proxy": f"http://{proxy['host']}:{proxy['port']}" if proxy else None}
+               "proxy": f"http://{proxy['host']}:{proxy['port']}" if proxy else None,
+               "services": payload["task"].get("serviceEnvironment"),
+               "serviceKinds": (payload["task"].get("environment") or {}).get("serviceKinds", ())}
         argv, env, private = launch(ctx)
         stdout_path, stderr_path = scratch / "stdout", scratch / "stderr"
         secrets = redaction_values([conn] + [{"secret": value} for value in private])

@@ -1,6 +1,7 @@
 """Private Studio API that starts fixed, isolated Docker jobs."""
 
 import argparse
+from collections import namedtuple
 from contextlib import ExitStack, contextmanager
 import hashlib
 import hmac
@@ -22,15 +23,17 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import packages
+import services
 from accounts import Accounts
 from common import (
     CODEX_ONLY_COUNCIL, JOB_NODES, MCP_DEFAULT_TARGETS, MCP_PROVIDERS, NATIVE, PROFILE_NODES, REQUEST_LIMIT, RESULT_LIMIT,
     SNAPSHOT_ID,
     PLAN_BRIEF_BYTES, PLAN_BRIEF_LIMIT, PLAN_SECONDS, SOURCE_LIMIT, SOURCE_NODES, JobError, MissingConnection,
-    allowed_origins, codex_council_wait, connection, council_mode, device_grant, device_id, git_remote,
+    allowed_origins, artifact, codex_council_wait, connection, council_mode, device_grant, device_id, git_remote,
     github_issue_reference, identifier, json_line, oauth_repository, object_value, origin, outcome, profile_servers, redact,
     redaction_values, relative_parts, repair_context, string_value, verification_mode,
 )
+
 from contracts import (tracker_task_key, validate_clarification, validate_project_context,
                        validate_repair_clarification, validate_review_override)
 
@@ -43,6 +46,28 @@ UUID_TEXT = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f
 
 class JobCancelled(Exception):
     pass
+
+
+class ServiceFailure(Exception):
+    """A service step that could not start. error_code is the step's errorCode; evidence is the output.services value."""
+
+    def __init__(self, error_code, summary, evidence, log_text=""):
+        super().__init__(summary)
+        self.error_code, self.summary, self.evidence, self.log_text = error_code, summary, evidence, log_text
+
+
+ServiceSet = namedtuple("ServiceSet", "network env evidence")
+SERVICE_IMAGE = '{"id":{{json .Id}},"volumes":{{json .Config.Volumes}},"digests":{{json .RepoDigests}}}'
+SERVICE_LOG_LINES = "200"
+SERVICE_LOG_BYTES = 64 * 1024
+IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}\Z")
+MISSING_TAG = re.compile(r"manifest unknown|manifest for \S+ not found", re.I)
+
+
+def missing_tag(text, reference):
+    """The daemon says the requested tag does not exist (classic or containerd wording), not that a mirror or host failed."""
+    ref = re.escape(reference)
+    return bool(MISSING_TAG.search(text) or re.search(rf'failed to resolve reference "{ref}": {ref}: not found', text))
 
 
 class PlanRequestError(JobError):
@@ -297,6 +322,9 @@ class Broker:
         self.git_origins = allowed_origins(os.environ.get("STUDIO_GIT_TARGETS", "https://github.com,https://dev.azure.com"))
         self.http_origins = allowed_origins(os.environ.get("STUDIO_HTTP_TARGETS", ""))
         self.registries = packages.parse_registries(os.environ.get("STUDIO_PACKAGE_REGISTRIES", packages.DEFAULT_REGISTRIES))
+        self.service_kinds = services.parse_kinds(os.environ.get("STUDIO_SERVICES", services.DEFAULT_KINDS))
+        self.clock, self.sleep = time.monotonic, time.sleep
+        self.pull_locks, self.service_users = {}, {}
         self.mcp_origins = self.http_origins | allowed_origins(os.environ.get("STUDIO_MCP_TARGETS", MCP_DEFAULT_TARGETS))
         self.timeout = int(os.environ.get("STUDIO_JOB_TIMEOUT_SECONDS", "1200"))
         if not 10 <= self.timeout <= 3600:
@@ -375,6 +403,7 @@ class Broker:
         cancelled = lambda: self.stopping.is_set() or disconnected()
         for storage_run in (run, self.staging_storage_run(run, 1), self.staging_storage_run(run, 2)):
             with acquired(self.volume_lock(project, storage_run), cancelled):
+                self.remove_service_leftovers(self.storage_key(project, storage_run)[:48])
                 for volume, exists in ((self.volume_name(project, storage_run), self.run_volume_exists),
                                        (self.package_volume_name(project, storage_run), self.package_volume_exists)):
                     if not exists(volume):
@@ -382,6 +411,16 @@ class Broker:
                     check_active(cancelled)
                     # Docker refuses to remove a volume referenced by a container, including one from another broker process.
                     docker("volume", "rm", volume, timeout=10)
+
+    def remove_service_leftovers(self, run_key):
+        """Service containers and networks of one storage run in this deployment (normally none are left)."""
+        scope = ["--filter", f"label={services.LABEL_RUN}={run_key}", "--filter", f"label=devbox.studio.deployment={self.namespace}"]
+        for container in docker("container", "ls", "--all", "--quiet", *scope).stdout.decode().split():
+            if re.fullmatch(r"[0-9a-f]{12,64}", container):
+                docker("container", "rm", "--force", "--volumes", container, check=False)
+        for network in docker("network", "ls", "--quiet", *scope).stdout.decode().split():
+            if re.fullmatch(r"[0-9a-f]{12,64}", network):
+                docker("network", "rm", network, check=False)
 
     def authorize(self, header):
         return hmac.compare_digest(header.encode(), b"Bearer " + self.token.encode())
@@ -535,6 +574,8 @@ class Broker:
         payload |= forwarded_context(request, node_type)
         if node_type == "coder" and self.registries:
             payload["packageRegistries"] = list(self.registries)
+        if node_type in ("coder", "reviewer"):
+            payload["environment"] = {"packageRegistries": list(self.registries), "serviceKinds": list(self.service_kinds)}
         if repair is not None:
             payload["repair"] = repair
         if expected_local_revision is not None:
@@ -610,7 +651,9 @@ class Broker:
                     if isinstance(result["output"].get("packageRestore"), dict):
                         result["output"]["packageRestore"]["testsOffline"] = False
                 elif agent_mode:
-                    result = self.agent_coder(request, payload, config, grants, volume, mount, repair, cancelled)
+                    result = self.agent_coder(request, payload, config, grants, volume, mount, repair, cancelled, storage_run)
+                elif offline_test and self.service_kinds:
+                    result = self.test_with_services(payload, source, volume, storage_run, project, mount, cancelled, package_volume)
                 else:
                     result = self.job(payload, volume=volume, writable=merge_delivery and not recheck_merge or node_type in {"council", "coder", "reviewer"},
                                       account_mount=mount, network="none" if offline_test else "bridge", cancelled=cancelled,
@@ -633,7 +676,40 @@ class Broker:
                     return outcome("failed", "The runner could not record the test outcome for this snapshot.")
             return result
 
-    def agent_coder(self, request, payload, config, grants, volume, mount, repair, cancelled):
+    def service_run_key(self, project, storage_run):
+        return self.storage_key(project, storage_run)[:48]
+
+    def plan_services(self, source, volume, cancelled, expected_snapshot=None):
+        """Job result naming the services the manifest of the run snapshot declares (offline, read-only state)."""
+        request = {"operation": "service_plan", "source": source, "serviceKinds": list(self.service_kinds), "connections": []}
+        if expected_snapshot is not None:
+            request["expectedSnapshot"] = expected_snapshot
+        return self.job(request, volume=volume, writable=False, network="none", cancelled=cancelled)
+
+    def test_with_services(self, payload, source, volume, storage_run, project, mount, cancelled, package_volume):
+        """The project test step. Declared services run on a private internal network that replaces `none`."""
+        payload["serviceKinds"] = list(self.service_kinds)
+        plan = self.plan_services(source, volume, cancelled)
+        declared = plan["output"].get("services") if plan["status"] == "succeeded" else None
+        if not declared:
+            if plan["status"] != "succeeded":
+                plan["output"].setdefault("errorCode", "verification_unavailable")
+                return plan
+            return self.job(payload, volume=volume, writable=False, account_mount=mount, network="none",
+                            cancelled=cancelled, package_volume=package_volume)
+        try:
+            with self.service_network(declared, self.service_run_key(project, storage_run), cancelled) as running:
+                payload["serviceEnvironment"] = running.env
+                result = self.job(payload, volume=volume, writable=False, account_mount=mount, network=running.network,
+                                  cancelled=cancelled, package_volume=package_volume)
+                result["output"]["services"] = running.evidence
+        except ServiceFailure as failure:
+            data = {"exitCode": 1} if failure.error_code == "invalid_verification" else {}
+            result = outcome("failed", failure.summary, [artifact("logs", "services.log", failure.log_text)],
+                             errorCode=failure.error_code, snapshot=plan["output"]["snapshot"], services=failure.evidence, **data)
+        return result
+
+    def agent_coder(self, request, payload, config, grants, volume, mount, repair, cancelled, storage_run=None):
         """Run the CLI agent in container B behind an egress sidecar, then import its diff in the coder job C."""
         self.require_agent_support()
         if len(grants) != 1 or grants[0].get("provider") != config["agent"]:
@@ -659,10 +735,17 @@ class Broker:
                 connected, identity = self.accounts.inspect(account_key, cli)
             if not connected or identity is None:
                 raise MissingConnection(f"Reconnect the personal {cli} device account.")
+        evidence = None
         try:
-            with self.egress_network(hosts, cancelled) as network:
-                session_result = self.job(session, volume=volume, writable=False, network=network, account_mount=mount,
-                                          cancelled=cancelled, agent_seconds=limits["timeoutSeconds"])
+            with ExitStack() as running:
+                svc = None
+                if self.service_kinds:
+                    svc, evidence = self.start_agent_services(payload, volume, repair, request["projectId"],
+                                                              storage_run or request["runId"], cancelled, session, running)
+                with self.egress_network(hosts, cancelled) as network:
+                    session_result = self.job(session, volume=volume, writable=False, network=network, account_mount=mount,
+                                              cancelled=cancelled, agent_seconds=limits["timeoutSeconds"],
+                                              extra_networks=(svc.network,) if svc else ())
         finally:
             if account_key is not None:
                 tampered = self.check_account_after_session(account_key, cli, identity)
@@ -670,10 +753,38 @@ class Broker:
             return outcome("failed", tampered, errorCode="agent_failed")
         output = session_result["output"]
         if session_result["status"] != "succeeded" or not isinstance(output.get("agentResult"), dict):
+            if evidence is not None:
+                output["services"] = evidence
             return redact(session_result, secrets)
-        # The trusted importer reads the same account read-only so it can withhold the real device tokens.
-        return self.job(dict(payload, agentResult=output["agentResult"]), volume=volume, writable=True, network="none",
-                        account_mount=f"{mount},readonly" if mount else None, cancelled=cancelled)
+        # The services are gone here. The trusted importer reads the same account read-only so it can withhold the real
+        # device tokens.
+        imported = self.job(dict(payload, agentResult=output["agentResult"]), volume=volume, writable=True, network="none",
+                            account_mount=f"{mount},readonly" if mount else None, cancelled=cancelled)
+        if evidence is not None and isinstance(imported.get("output"), dict):
+            imported["output"]["services"] = evidence
+        return imported
+
+    def start_agent_services(self, payload, volume, repair, project, storage_run, cancelled, session, stack):
+        """(service set or None, evidence or None). A failure never fails the coder: it becomes a notice in the prompt."""
+        try:
+            plan = self.plan_services(payload["source"], volume, cancelled, repair["expectedSnapshot"] if repair else None)
+            if plan["status"] != "succeeded":
+                raise ServiceFailure(plan["output"].get("errorCode") or "verification_unavailable", plan["output"]["summary"], None)
+            declared = plan["output"].get("services")
+            if not declared:
+                return None, None
+            running = stack.enter_context(self.service_network(declared, self.service_run_key(project, storage_run), cancelled))
+        except ServiceFailure as failure:
+            reason = failure.summary
+            evidence = failure.evidence or {"status": "failed", "reason": reason, "items": []}
+        except JobError as error:
+            reason = str(error)
+            evidence = {"status": "failed", "reason": reason, "items": []}
+        else:
+            session["task"]["serviceEnvironment"] = running.env
+            return running, running.evidence
+        session["task"]["serviceNotice"] = f"Declared services were not started: {reason}"
+        return None, evidence
 
     @contextmanager
     def egress_network(self, hosts, cancelled):
@@ -691,6 +802,157 @@ class Broker:
             yield network
         finally:
             docker("container", "rm", "--force", sidecar, check=False)
+            docker("network", "rm", network, check=False)
+
+    def pull_lock(self, reference):
+        with self.agent_check:
+            return self.pull_locks.setdefault(reference, threading.Lock())
+
+    @staticmethod
+    def inspect_service_image(reference):
+        """{id, volumes, digest} of a local image, or None when it is not present."""
+        found = docker("image", "inspect", "--format", SERVICE_IMAGE, reference, check=False, timeout=30)
+        if found.returncode:
+            return None
+        info = json.loads(found.stdout)
+        if not isinstance(info, dict) or not IMAGE_ID.match(str(info.get("id"))):
+            raise JobError("The service image could not be inspected.")
+        volumes = sorted(info.get("volumes") or {})
+        if any(not re.fullmatch(r"/[A-Za-z0-9_./-]*", path) for path in volumes):
+            raise JobError("The service image declares an unsupported volume path.")
+        digests = [item for item in info.get("digests") or [] if isinstance(item, str)]
+        return {"id": info["id"], "volumes": volumes, "digest": digests[0] if digests else None}
+
+    def pull_image(self, reference, cancelled, timeout=600):
+        """docker pull that a cancelled run stops: the process is polled once a second and killed on cancel or timeout."""
+        process = subprocess.Popen([*DOCKER, "pull", reference], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE)
+        deadline = self.clock() + timeout
+        try:
+            while True:
+                try:
+                    out, err = process.communicate(timeout=1)
+                    return subprocess.CompletedProcess(process.args, process.returncode, out, err)
+                except subprocess.TimeoutExpired:
+                    check_active(cancelled)
+                    if self.clock() >= deadline:
+                        raise
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+
+    def service_image(self, kind, version, cancelled):
+        """(inspected image, pulled). The broker pulls a missing image; jobs never do."""
+        reference = services.image_reference(kind, version)
+        info, pulled = self.inspect_service_image(reference), False
+        if info is None:
+            with acquired(self.pull_lock(reference), cancelled):
+                info = self.inspect_service_image(reference)
+                if info is None:
+                    short = reference.removeprefix("docker.io/library/")
+                    try:
+                        pull = self.pull_image(reference, cancelled)
+                    except subprocess.TimeoutExpired:
+                        raise ServiceFailure("verification_unavailable", f"Pulling {short} timed out.", None, "pull timed out") from None
+                    text = (pull.stderr + pull.stdout)[-SERVICE_LOG_BYTES:].decode(errors="replace")
+                    if pull.returncode and missing_tag(text, reference):
+                        raise ServiceFailure("invalid_verification", f"Image {short} does not exist. Use a published version.", None, text)
+                    if pull.returncode:
+                        raise ServiceFailure("verification_unavailable", f"Image {short} could not be pulled.", None, text)
+                    pulled = True
+                    info = self.inspect_service_image(reference)
+                    if info is None:
+                        raise ServiceFailure("verification_unavailable", f"Image {short} is unavailable after the pull.", None, text)
+        return info, pulled
+
+    def service_user(self, image_id, user):
+        """(uid, gid) of the image's service user. Nothing numeric is hardcoded; the answer is cached per image ID."""
+        key = (image_id, user)
+        if key not in self.service_users:
+            ids = []
+            for flag in ("-u", "-g"):
+                probe = docker("run", "--rm", "--network", "none", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+                               "--read-only", "--entrypoint", "id", image_id, flag, user, check=False, timeout=60)
+                text = probe.stdout.decode().strip()
+                if probe.returncode or not text.isdigit():
+                    raise JobError(f"The service user {user} could not be resolved.")
+                ids.append(int(text))
+            self.service_users[key] = tuple(ids)
+        return self.service_users[key]
+
+    def wait_for_service(self, container, deadline_seconds, cancelled):
+        deadline = self.clock() + deadline_seconds
+        while True:
+            check_active(cancelled)
+            state = docker("inspect", "--format", "{{.State.Status}} {{.State.Health.Status}}", container, timeout=15)
+            status, _, health = state.stdout.decode().strip().partition(" ")
+            if health == "healthy":
+                return "healthy"
+            if status in ("exited", "dead"):
+                return "exited"
+            if self.clock() >= deadline:
+                return "unhealthy"
+            self.sleep(1)
+
+    def start_service(self, declared, item, network, container, run_key, cancelled, created):
+        entry = services.CATALOG[declared["kind"]]
+        started = self.clock()
+        try:
+            image, item["pulled"] = self.service_image(declared["kind"], declared["version"], cancelled)
+        except ServiceFailure:
+            item["status"] = "pull_failed"
+            raise
+        item["imageId"], item["digest"] = image["id"], image["digest"]
+        uid, gid = self.service_user(image["id"], entry["user"])
+        check_active(cancelled)
+        created.append(container)
+        docker(*services.create_arguments(declared["name"], container, declared["kind"], network, image["id"], image["volumes"],
+                                          uid, gid, self.namespace, run_key))
+        docker("start", container)
+        state = self.wait_for_service(container, entry["deadline"], cancelled)
+        item["status"] = state
+        if state != "healthy":
+            raise ServiceFailure("verification_unavailable", f"Service {declared['name']} ({declared['kind']}) is {state}.", None)
+        item["startMs"] = int((self.clock() - started) * 1000)
+        version = docker("exec", container, *entry["version"], check=False, timeout=30)
+        line = version.stdout.decode(errors="replace").strip().splitlines()
+        item["serverVersion"] = line[0][:120] if version.returncode == 0 and line else None
+
+    @contextmanager
+    def service_network(self, declared, run_key, cancelled):
+        """An internal network with the declared service containers on it, healthy before the step starts. All are removed
+        on exit, also when the step or the start fails."""
+        key = uuid.uuid4().hex
+        network = f"studio-svc-{key}"
+        items = [{"name": entry["name"], "kind": entry["kind"], "version": entry["version"],
+                  "image": services.image_reference(entry["kind"], entry["version"]), "imageId": None, "digest": None,
+                  "pulled": False, "serverVersion": None, "status": "not_started", "startMs": None} for entry in declared]
+        created = []
+        try:
+            try:
+                check_active(cancelled)
+                self.require_internal_networks("Service containers")
+                if sum(services.memory_bytes(services.CATALOG[entry["kind"]]["memory"]) for entry in declared) > services.TOTAL_MEMORY_BYTES:
+                    raise JobError("The declared services exceed the memory limit.")
+                docker("network", "create", "--internal", "--driver", "bridge", *services.labels(self.namespace, run_key), network)
+                for entry, item in zip(declared, items):
+                    container = f"studio-svc-{key[:12]}-{entry['name']}"
+                    self.start_service(entry, item, network, container, run_key, cancelled, created)
+            except ServiceFailure as failure:
+                failure.evidence = {"status": "failed", "reason": failure.summary, "items": items}
+                if created and any(item["status"] in ("exited", "unhealthy") for item in items):
+                    logs = docker("logs", "--tail", SERVICE_LOG_LINES, created[-1], check=False, timeout=30)
+                    failure.log_text = (logs.stdout + logs.stderr)[-SERVICE_LOG_BYTES:].decode(errors="replace")
+                raise
+            except (JobError, subprocess.SubprocessError, OSError) as error:
+                reason = str(error) if isinstance(error, JobError) else "Docker could not start the declared services."
+                raise ServiceFailure("verification_unavailable", reason,
+                                     {"status": "failed", "reason": reason, "items": items}, reason) from None
+            yield ServiceSet(network, services.connection_environment(declared), {"status": "ready", "items": items})
+        finally:
+            for container in created:
+                docker("container", "rm", "--force", "--volumes", container, check=False)
             docker("network", "rm", network, check=False)
 
     def restore_packages(self, source, volume, project, storage_run, cancelled):
@@ -728,10 +990,11 @@ class Broker:
             raise JobError(f"{purpose} requires Docker Engine 26.0.0, 25.0.4 or 23.0.11 or later (CVE-2024-29018).")
         self.networks_ready = True
 
-    def require_internal_networks(self):
-        """Once per broker start: a Docker engine whose internal networks are safe (package restore needs no importer)."""
+    def require_internal_networks(self, purpose="Package restore"):
+        """Once per broker start: a Docker engine whose internal networks are safe (no importer needed). The purpose
+        names the feature in the error: package restore or service containers."""
         with self.agent_check:
-            self.check_internal_networks("Package restore")
+            self.check_internal_networks(purpose)
 
     def require_agent_support(self):
         """Once per broker start: a Docker engine whose internal networks are safe, and a job image with the importer."""
@@ -849,7 +1112,7 @@ class Broker:
 
     def job(self, payload, *, volume=None, writable=False, transfer=None, network="bridge",
             account_mount=None, cancelled=lambda: False, deadline=None, agent_seconds=None,
-            package_volume=None, package_writable=False):
+            package_volume=None, package_writable=False, extra_networks=()):
         """agent_seconds marks an agent session container: its own entrypoint, limits and time budget, raw result."""
         if transfer is None:
             with tempfile.TemporaryFile() as source:
@@ -858,7 +1121,7 @@ class Broker:
                 result = self.job(payload, volume=volume, writable=writable, transfer=source, network=network,
                                   account_mount=account_mount, cancelled=cancelled, deadline=deadline,
                                   agent_seconds=agent_seconds, package_volume=package_volume,
-                                  package_writable=package_writable)
+                                  package_writable=package_writable, extra_networks=extra_networks)
             if agent_seconds is not None:
                 # The patch is compared with credentials by the trusted importer; redacting here would rewrite it.
                 return result
@@ -875,6 +1138,8 @@ class Broker:
                 docker(*args, self.image, *command)
             else:
                 docker(*args, self.image, *command, timeout=min(30, max(0.01, deadline - time.monotonic())))
+            for extra in extra_networks:
+                docker("network", "connect", extra, name)
             check_active(cancelled)
             raw = self.collect(name, transfer, cancelled, agent_seconds)
             if not raw:

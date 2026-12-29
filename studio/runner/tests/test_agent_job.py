@@ -68,6 +68,19 @@ class AgentSession(unittest.TestCase):
             return ["/bin/sh", "-c", script], {"PATH": os.environ["PATH"]}, []
         return agent_job.session(dict(self.payload, **overrides), state=self.state, launch=launch)["output"]["agentResult"]
 
+    def test_the_service_environment_and_kinds_of_the_task_reach_the_launcher_context(self):
+        seen = []
+
+        def launch(ctx):
+            seen.append(ctx)
+            return ["/bin/true"], {"PATH": os.environ["PATH"]}, []
+        task = {"node": {"config": {"prompt": "do it"}}, "serviceEnvironment": {"STUDIO_SERVICE_NAMES": "db"},
+                "environment": {"serviceKinds": ["postgres"]}}
+        agent_job.session(dict(self.payload, task=task), state=self.state, launch=launch)
+        agent_job.session(self.payload, state=self.state, launch=launch)
+        self.assertEqual(({"STUDIO_SERVICE_NAMES": "db"}, ["postgres"]), (seen[0]["services"], seen[0]["serviceKinds"]))
+        self.assertEqual((None, ()), (seen[1]["services"], seen[1]["serviceKinds"]))
+
     def test_the_patch_carries_a_large_new_file_and_a_change_to_a_base_snapshot_file(self):
         before = tree_digest(self.state)
         result = self.session("head -c 100000 /dev/zero | tr '\\0' 'x' > big.txt; echo changed > base.txt; "

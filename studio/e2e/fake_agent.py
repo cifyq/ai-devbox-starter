@@ -47,7 +47,8 @@ def write(path, text, mode="w"):
 
 
 def edit_checkout():
-    add_verification()
+    if CASE != "svc":  # the svc case keeps the project's own manifest, which declares the services
+        add_verification()
     write("feature.txt", "implemented by the fake agent\n")
     # A file above the old 64 KiB report/patch bound, with lines that do not compress to nothing.
     lines = (hashlib.sha256(str(index).encode()).hexdigest() for index in range(1800))
@@ -65,7 +66,8 @@ def add_verification():
 def verification():
     call = subprocess.run(["/usr/bin/python3", "-I", "/opt/studio/verification_cli.py", "check", "--run"],
                           capture_output=True, text=True, timeout=120)
-    OBSERVED["verification"] = {"exit": call.returncode, "valid": '"valid": true' in call.stdout}
+    OBSERVED["verification"] = {"exit": call.returncode, "valid": '"valid": true' in call.stdout,
+                                "servicesMissing": "servicesMissing" in call.stdout}
 
 
 def head_commit():
@@ -162,8 +164,26 @@ def background_child():
     time.sleep(1)
 
 
+def service_probe():
+    """The services of the session: `cache` (redis) answers on the services network, while the session stays fenced."""
+    try:
+        with socket.create_connection(("cache", 6379), timeout=8) as sock:
+            sock.sendall(b"PING\r\n")
+            OBSERVED["redis_ping"] = sock.recv(64).decode("latin-1").strip()
+    except OSError as exc:
+        OBSERVED["redis_ping"] = type(exc).__name__
+    OBSERVED["service_env"] = sorted(name for name in os.environ if name.startswith(("STUDIO_SERVICE", "ConnectionStrings__")))
+    attempt("dns_example.com", lambda: socket.getaddrinfo("example.com", 443))
+    OBSERVED["direct_1.1.1.1:443"] = connect_fails("1.1.1.1", 443)
+    OBSERVED["proxy_env"] = os.environ.get("HTTPS_PROXY")
+    OBSERVED["proxy_reachable"] = connect_fails("egress", 3128)
+    OBSERVED["connect_example.com"] = http_connect("example.com", 443)
+
+
 def misbehave():
-    if CASE == "state":
+    if CASE == "svc":
+        service_probe()
+    elif CASE == "state":
         state_probe()
     elif CASE == "net":
         network_probe()

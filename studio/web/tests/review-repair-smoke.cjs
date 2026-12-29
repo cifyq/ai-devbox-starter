@@ -170,6 +170,22 @@ async function reviewRepairSmoke(browser, base) {
     await history.getByText('İnceleyici son sürümü onayladı.').waitFor()
     assert.equal(await page.getByTestId('review-suggestions').count(), 0)
 
+    // A reviewer that recorded environment limits shows them separately on the decision screen.
+    const decisionGraph = { nodes: [graph.nodes[0], graph.nodes[2], { id: 'deliver', type: 'deliver', label: 'Kod teslimatı', x: 720, y: 0, config: { mode: 'approved-pr' } }],
+      edges: [{ source: 'coder', target: 'review' }, { source: 'review', target: 'deliver' }] }
+    const before = { graph: run.graph, status: run.status, steps: run.steps, pendingNodeId: run.pendingNodeId }
+    Object.assign(run, { graph: decisionGraph, status: 'waiting_approval', pendingNodeId: 'deliver', steps: {
+      coder: { status: 'succeeded', output: { snapshot: repairedSnapshot } },
+      review: { status: 'succeeded', output: { verdict: 'approve', findings: [], snapshot: repairedSnapshot, environmentBlocked: ['Gerçek RabbitMQ yok.', 'Bulut kimlik bilgisi yok.'] } },
+      deliver: { status: 'waiting_approval', output: { summary: 'Prepared the delivery.' } } } })
+    await page.reload()
+    await page.getByTestId('decision-environment-blocked').getByText('İnceleyici 2 maddeyi ortam kısıtı olarak işaretledi.', { exact: true }).waitFor()
+    run.steps.review.output.environmentBlocked = []
+    await page.reload()
+    await page.getByRole('heading', { name: 'Onay gerekiyor' }).waitFor()
+    assert.equal(await page.getByTestId('decision-environment-blocked').count(), 0)
+    Object.assign(run, before)
+
     run.status = 'failed'
     const unresolved = { ...requestedChange, findings: ['İnceleme bulgusu devam ediyor.'], snapshot: repairedSnapshot }
     run.steps.review = { status: 'failed', output: unresolved, repairState: 'exhausted',

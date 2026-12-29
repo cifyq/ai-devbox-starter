@@ -39,7 +39,7 @@ class ReviewScope(unittest.TestCase):
     def test_prompts_scope_findings_and_correction_rounds(self):
         _, invoke = self.review({"verdict": "approve", "summary": "ok", "findings": []})
         first = invoke.call_args.args[1]
-        self.assertIn("findings (list of strings) and optional suggestions (list of strings). Findings block delivery",
+        self.assertIn("optional suggestions (list of strings) and optional environmentBlocked (list of strings). Findings block delivery",
                       first)
         self.assertIn("Approve only if findings is empty.", first)
         self.assertIn("Unsupported operation:", first)
@@ -50,7 +50,7 @@ class ReviewScope(unittest.TestCase):
         second = invoke.call_args.args[1]
         self.assertIn("This is review correction round 2. A finding may only be (1) a prior finding above", second)
         self.assertIn("(2) a defect or regression the correction introduces, (3) a failing or missing verification "
-                      "result for the task, or (4) a defect against the task or its acceptance criteria", second)
+                      "result that this environment can produce, or (4) a defect against the task or its acceptance criteria", second)
         self.assertIn("as a suggestion.", second)
         self.assertNotIn("Check that each prior finding is resolved", second)
 

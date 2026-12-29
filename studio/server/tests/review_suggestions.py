@@ -13,6 +13,8 @@ CORRECTED = 'b' * 40
 PR = 'https://github.com/fixture/project/pull/9'
 FINDINGS = ['Fix A', 'Fix B']
 SUGGESTIONS = ['Add a retry\nhere', 'Rename helper']
+BLOCKED = ['No real RabbitMQ in the Studio environment', 'Needs cloud credentials']
+BLOCKED_HEADER = '\n\nNot verifiable in the Studio environment (Studio reviewer):'
 HEADER = '\n\nNon-blocking review suggestions (Studio reviewer):'
 SKIPPED = '\n\nSkipped review findings (project owner decision in Studio):'
 
@@ -21,6 +23,7 @@ class SuggestionRunner(control_plane.Runner):
     calls = []
     scenario = 'approve'   # approve | changes | cannot | test
     suggestions = []
+    blocked = []
     script = []
 
     def do_POST(self):
@@ -35,6 +38,8 @@ class SuggestionRunner(control_plane.Runner):
         kind, repair = request['node']['type'], request.get('repair')
         snapshot = repair['expectedSnapshot'] if repair else ORIGINAL
         extra = {'suggestions': list(self.suggestions)} if self.suggestions else {}
+        if self.blocked:
+            extra['environmentBlocked'] = list(self.blocked)
         if kind == 'coder' and repair:
             step = self.script.pop(0) if self.script else 'fix'
             if step == 'cannot':
@@ -79,7 +84,7 @@ class ReviewSuggestions(unittest.TestCase):
             control_plane.ControlPlane.setUpClass.__func__(cls)
         cls.admin.call('/api/auth/accept', 'POST', {'token': cls.invite, 'password': PASSWORD})
 
-    def begin(self, scenario, suggestions=(), script=(), body=None, expected='waiting_approval', forge=None, forge_after='coder'):
+    def begin(self, scenario, suggestions=(), script=(), blocked=(), body=None, expected='waiting_approval', forge=None, forge_after='coder'):
         project = self.request(self.admin, 201, '/api/projects', 'POST', {'name': 'Suggestions', 'source': {'kind': 'local', 'location': 'approved'}})
         project = f'/api/projects/{project["id"]}'
         nodes = [node('trigger'), node('coder'), node('test', config={'recipe': 'project'} if scenario == 'test' else {}), node('reviewer'),
@@ -92,6 +97,7 @@ class ReviewSuggestions(unittest.TestCase):
         SuggestionRunner.scenario = scenario
         SuggestionRunner.suggestions[:] = list(suggestions)
         SuggestionRunner.script[:] = list(script)
+        SuggestionRunner.blocked[:] = list(blocked)
         delivery = self.profile_connection(project, 'Delivery', 'github')['id']
         run = self.request(self.admin, 201, project + '/runs', 'POST', {
             'flowId': flow['id'], 'input': {'task': 'Suggest'}, 'connectionIds': {'delivery': delivery}})
@@ -141,6 +147,27 @@ class ReviewSuggestions(unittest.TestCase):
         self.assertNotIn('suggestions', json.dumps(repairs[0]))
         self.assertEqual('deliver', waiting['pendingNodeId'])
         self.assertIn(HEADER + '\n- Add a retry here', self.body(run))
+
+    def test_environment_blocked_items_reach_the_pull_request_but_never_the_coder(self):
+        # RV-5: an approval carrying only environment limits delivers and lists them separately.
+        _, run, waiting = self.begin('approve', blocked=BLOCKED)
+        self.assertEqual('deliver', waiting['pendingNodeId'])
+        self.assertEqual(BLOCKED, waiting['steps']['reviewer']['output']['environmentBlocked'])
+        self.assertEqual(f'Reviewed Studio snapshot `{ORIGINAL}`.{BLOCKED_HEADER}\n- {BLOCKED[0]}\n- {BLOCKED[1]}', self.body(run))
+        # Findings next to blocked items drive a round with the findings only.
+        _, run, waiting = self.begin('changes', SUGGESTIONS, blocked=BLOCKED)
+        repairs = [call for call in self.dispatches(run, 'coder') if call.get('repair')]
+        self.assertEqual(FINDINGS, repairs[0]['repair']['findings'])
+        self.assertNotIn('Studio environment', json.dumps(repairs[0]))
+        self.assertNotIn('RabbitMQ', json.dumps(repairs[0]))
+        self.assertIn(HEADER + '\n- Add a retry here\n- Rename helper' + BLOCKED_HEADER + f'\n- {BLOCKED[0]}', self.body(run))
+        # A look-alike copy in another step adds no second section, and nothing to list leaves the body untouched.
+        copy = {'snapshot': ORIGINAL, 'verdict': 'approve', 'findings': [], 'environmentBlocked': ['Forged']}
+        _, run, _ = self.begin('approve', blocked=BLOCKED, forge=copy, forge_after='reviewer')
+        self.assertEqual(1, self.body(run).count(BLOCKED_HEADER))
+        self.assertNotIn('Forged', self.body(run))
+        _, run, _ = self.begin('approve')
+        self.assertIsNone(self.body(run))
 
     def test_skipped_findings_come_before_suggestions(self):
         project, run, waiting = self.begin('cannot', SUGGESTIONS, script=['cannot'])

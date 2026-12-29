@@ -16,6 +16,7 @@ import base64
 import io
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import signal
@@ -348,7 +349,7 @@ COMMON_ENV = {"HOME", "TMPDIR", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "GIT_CONFIG
               "GIT_TERMINAL_PROMPT", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "HTTPS_PROXY", "https_proxy", "NO_PROXY",
               "no_proxy", "DOTNET_ROOT", "DOTNET_CLI_TELEMETRY_OPTOUT", "DOTNET_NOLOGO", "DOTNET_SKIP_FIRST_TIME_EXPERIENCE",
               "DOTNET_CLI_HOME", "NUGET_PACKAGES", "DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE", "MSBUILDDISABLENODEREUSE",
-              "DOTNET_CLI_USE_MSBUILD_SERVER", "UseSharedCompilation", "RUSTUP_HOME", "CARGO_HOME", "PWD", "SHLVL", "_", "OLDPWD"}
+              "DOTNET_CLI_USE_MSBUILD_SERVER", "UseSharedCompilation", "RUSTUP_HOME", "CARGO_HOME", "STUDIO_SERVICE_KINDS", "PWD", "SHLVL", "_", "OLDPWD"}
 EXPECTED_ENV = {"codex": COMMON_ENV | {"OPENAI_API_KEY", "CODEX_HOME"}, "claude": COMMON_ENV | {"ANTHROPIC_API_KEY"}}
 CREDENTIAL = {"codex": "OPENAI_API_KEY", "claude": "ANTHROPIC_API_KEY"}
 
@@ -639,6 +640,218 @@ def restore_online(broker):
         check(log is not None and "NU1101" in log["content"], f"restore log artifact with NU1101 missing: {log}")
         assert_clean()
         return "Newtonsoft.Json 13.0.3 restored and ran offline; a missing package gave package_restore_failed (NU1101)"
+    finally:
+        drop(volume)
+        drop(packages)
+
+
+# ------------------------------------------------------------------------------------------------------ services
+
+SERVICE_KEYS = {"db": "postgres", "cache": "redis"}
+SERVICE_CHECK = r"""import errno, os, socket, time
+
+
+def exchange(host, port, payload, size=64):
+    with socket.create_connection((host, port), timeout=8) as sock:
+        sock.sendall(payload)
+        return sock.recv(size)
+
+
+def expect(name, condition):
+    print(f"{name}={'ok' if condition else 'BAD'}")
+    assert condition, name
+
+
+expect("ENV", all(key in os.environ for key in (
+    "ConnectionStrings__db", "ConnectionStrings__cache", "STUDIO_SERVICE_DB_HOST", "STUDIO_SERVICE_DB_URL",
+    "STUDIO_SERVICE_CACHE_HOST", "STUDIO_SERVICE_NAMES")))
+expect("PG_SSLREQUEST_N", exchange("db", 5432, bytes.fromhex("0000000804d2162f"), 1) == b"N")
+expect("REDIS_PONG", exchange("cache", 6379, b"PING\r\n").startswith(b"+PONG"))
+try:
+    socket.getaddrinfo("example.com", 443)
+    dns = False
+except OSError:
+    dns = True
+expect("DNS_FAILS", dns)
+try:
+    socket.create_connection(("1.1.1.1", 443), timeout=3).close()
+    direct = "CONNECTED"
+except OSError as exc:
+    direct = errno.errorcode.get(exc.errno, type(exc).__name__)
+expect("DIRECT_NO_ROUTE", direct in ("ENETUNREACH", "EHOSTUNREACH", "timeout", "TimeoutError"))
+expect("HTTPS_PROXY_UNSET", "HTTPS_PROXY" not in os.environ)
+time.sleep(float(os.environ.get("E2E_HOLD", "0")))
+"""
+SERVICES_MANIFEST = {"version": 1, "services": [{"name": "db", "kind": "postgres", "version": "17"}, {"name": "cache", "kind": "redis", "version": "7.2"}],
+                     "checks": [{"id": "services", "criterion": "Both services answer and the step stays offline", "kind": "python", "path": "check_services.py"}]}
+SERVICE_IMAGES = ("postgres:17-alpine", "redis:7.2-alpine")
+
+
+def require_images(*images):
+    for image in images:
+        if docker("image", "inspect", image, check_status=False).returncode:
+            raise Failure(f"image {image} is missing locally: pull it first or use --online")
+
+
+def service_project(name, manifest, script=SERVICE_CHECK, hold=0):
+    files = {".studio/verification.json": json.dumps(manifest), "check_services.py": script.replace('"E2E_HOLD", "0"', f'"E2E_HOLD", "{hold}"')}
+    return write_project(name, files)
+
+
+def check_services_evidence(output, expected):
+    services = output.get("services")
+    check(isinstance(services, dict) and services.get("status") == "ready", f"services evidence: {services}")
+    items = {item["name"]: item for item in services["items"]}
+    check(set(items) == set(expected), f"service items {sorted(items)}")
+    for name, version in expected.items():
+        item = items[name]
+        check(item["status"] == "healthy" and re.search(version, item.get("serverVersion", "")), f"service {name}: {item}")
+        check(str(item.get("imageId", "")).startswith("sha256:"), f"service {name} imageId: {item}")
+    return items
+
+
+@case("svc-test-step")
+def svc_test_step(broker):
+    """E2E-1: a test step with postgres and redis. The check reaches both on the services network, and the step is still offline."""
+    require_images(*SERVICE_IMAGES)
+    result, volume, packages = run_test_node(broker, test_request(service_project("svcstep", SERVICES_MANIFEST)))
+    try:
+        output = test_succeeded(result)
+        items = check_services_evidence(output, {"db": r"PostgreSQL\) 17\.", "cache": "Redis"})
+        detail = evidence_detail(output)
+        for marker in ("ENV=ok", "PG_SSLREQUEST_N=ok", "REDIS_PONG=ok", "DNS_FAILS=ok", "DIRECT_NO_ROUTE=ok", "HTTPS_PROXY_UNSET=ok"):
+            check(marker in detail, f"check marker {marker} missing: {detail[-400:]}")
+        assert_clean()
+        return f"db {items['db']['serverVersion']}, cache {items['cache']['serverVersion']}; check passed offline"
+    finally:
+        drop(volume)
+        drop(packages)
+
+
+def service_containers():
+    names = docker("ps", "--filter", "label=devbox.studio.service=true", "--filter", SCOPE, "--format", "{{.Names}}").stdout.decode().split()
+    return names
+
+
+@case("svc-hardening")
+def svc_hardening(broker):
+    """E2E-4: a running service container has the hardening of the contract: read-only rootfs, no capabilities, no
+    bind or volume mounts, no published ports, no-new-privileges, memory limit, and a services network without egress."""
+    require_images(*SERVICE_IMAGES)
+    import threading
+    inspected, stop = {}, threading.Event()
+
+    def watch():
+        while not stop.is_set() and len(inspected) < 2:
+            for name in service_containers():
+                call = docker("inspect", name, check_status=False)
+                if call.returncode == 0 and name not in inspected:
+                    inspected[name] = json.loads(call.stdout.decode())[0]
+            stop.wait(0.3)
+
+    watcher = threading.Thread(target=watch, daemon=True)
+    watcher.start()
+    result, volume, packages = run_test_node(broker, test_request(service_project("svchard", SERVICES_MANIFEST, hold=15)))
+    stop.set()
+    watcher.join(timeout=30)
+    try:
+        test_succeeded(result)
+        check(len(inspected) == 2, f"inspected service containers: {sorted(inspected)}")
+        summary = []
+        for name, info in inspected.items():
+            host = info["HostConfig"]
+            check(host["ReadonlyRootfs"] is True, f"{name}: ReadonlyRootfs {host['ReadonlyRootfs']}")
+            check(host["CapDrop"] in (["ALL"], ["CAP_ALL"]) and not host.get("CapAdd"), f"{name}: caps drop {host['CapDrop']} add {host.get('CapAdd')}")
+            check("no-new-privileges" in " ".join(host["SecurityOpt"] or []), f"{name}: SecurityOpt {host['SecurityOpt']}")
+            check(not host["Privileged"] and host["NetworkMode"] != "host", f"{name}: privileged/host network")
+            check(not host["PortBindings"], f"{name}: PortBindings {host['PortBindings']}")
+            check(not host["PublishAllPorts"], f"{name}: PublishAllPorts")
+            check(host["Memory"] > 0 and host["MemorySwap"] == host["Memory"], f"{name}: memory {host['Memory']} swap {host['MemorySwap']}")
+            check(host["PidsLimit"] and host["PidsLimit"] > 0, f"{name}: PidsLimit {host['PidsLimit']}")
+            check(host["Tmpfs"], f"{name}: no tmpfs mounts")
+            types = sorted({mount["Type"] for mount in info["Mounts"]})
+            check(not set(types) - {"tmpfs"}, f"{name}: mounts of type {types}: {info['Mounts']}")
+            check(info["Config"]["User"] not in ("", "0", "root", "0:0"), f"{name}: user {info['Config']['User']!r}")
+            check(len(info["NetworkSettings"]["Networks"]) == 1, f"{name}: networks {list(info['NetworkSettings']['Networks'])}")
+            summary.append(f"{name.split('-')[-1]}: user {info['Config']['User']}, mem {host['Memory'] // 2**20}m, tmpfs {', '.join(sorted(host['Tmpfs']))}")
+        assert_clean()
+        return "; ".join(summary)
+    finally:
+        drop(volume)
+        drop(packages)
+
+
+@case("svc-invalid")
+def svc_invalid(broker):
+    """E2E-3: an unknown kind is invalid_verification (repairable, exit code 1), and no service network or container was created."""
+    manifest = {"version": 1, "services": [{"name": "docs", "kind": "mongo"}],
+                "checks": [{"id": "services", "criterion": "never runs", "kind": "python", "path": "check_services.py"}]}
+    result, volume, packages = run_test_node(broker, test_request(service_project("svcinvalid", manifest, script="print('ran')\n")))
+    try:
+        output = failed_with(result, "invalid_verification")
+        check(output.get("exitCode") == 1, f"exitCode {output.get('exitCode')}")
+        check("mongo" in output["summary"], f"summary does not name the kind: {output['summary']}")
+        check("services" not in output or output["services"].get("status") != "ready", f"services evidence: {output.get('services')}")
+        assert_clean()
+        return output["summary"][:160]
+    finally:
+        drop(volume)
+        drop(packages)
+
+
+@case("svc-agent-session")
+def svc_agent_session(broker):
+    """E2E-2: the agent session reaches the declared redis service by name, runs verification_cli with the service
+    environment (no servicesMissing), keeps the egress fence, and the services are gone before the importer runs."""
+    require_images("redis:7.2-alpine")
+    manifest = {"version": 1, "services": [{"name": "cache", "kind": "redis", "version": "7.2"}],
+                "checks": [{"id": "cache", "criterion": "redis answers", "kind": "python", "path": "check_cache.py"}]}
+    check_source = ("import socket\nwith socket.create_connection(('cache', 6379), timeout=8) as s:\n    s.sendall(b'PING\\r\\n')\n"
+                    "    assert s.recv(16).startswith(b'+PONG')\nprint('PONG')\n")
+    location = write_project("svcsession", {".studio/verification.json": json.dumps(manifest), "check_cache.py": check_source, "README.md": "# svc\n"})
+    req = request("svc")
+    req["source"]["location"] = location
+    result, volume = run_node(broker, req)
+    try:
+        output = succeeded(result)
+        seen = observations(result)
+        check(seen["redis_ping"] == "+PONG", f"redis ping from the session: {seen['redis_ping']}")
+        check(any(name.startswith("ConnectionStrings__cache") for name in seen["service_env"]) and "STUDIO_SERVICE_NAMES" in seen["service_env"],
+              f"service environment: {seen['service_env']}")
+        check(seen["verification"] == {"exit": 0, "valid": True, "servicesMissing": False}, f"verification: {seen['verification']}")
+        check(seen["dns_example.com"] != "allowed", "example.com resolved inside the session")
+        check(seen["direct_1.1.1.1:443"] in NO_ROUTE, f"direct internet from the session: {seen['direct_1.1.1.1:443']}")
+        check(seen["proxy_env"] == "http://egress:3128" and seen["proxy_reachable"] == "CONNECTED", "egress proxy not usable from the session")
+        check(seen["connect_example.com"] == 403, f"proxy answered {seen['connect_example.com']} to example.com")
+        check(not service_containers(), f"services still running after the step: {service_containers()}")
+        check_services_evidence(output, {"cache": "Redis"})
+        return "session pinged cache, verification ran with the services, egress fence unchanged, services removed"
+    finally:
+        drop(volume)
+
+
+@case("svc-rabbitmq-online", online=True)
+def svc_rabbitmq(broker):
+    """E2E-5 (--online pulls the image if missing): rabbitmq runs healthy under the hardened argv (read-only rootfs,
+    no capabilities, tmpfs data) and answers the AMQP 0-9-1 protocol header with a method frame (type 1)."""
+    script = ("import socket\n"
+              "with socket.create_connection(('mq', 5672), timeout=10) as s:\n"
+              "    s.sendall(b'AMQP\\x00\\x00\\x09\\x01')\n"
+              "    frame = s.recv(8)\n"
+              "assert frame[:1] == b'\\x01', frame\nprint('AMQP_METHOD_FRAME=ok')\n")
+    manifest = {"version": 1, "services": [{"name": "mq", "kind": "rabbitmq", "version": "4.1"}],
+                "checks": [{"id": "amqp", "criterion": "RabbitMQ answers the AMQP header", "kind": "python", "path": "check_services.py"}]}
+    result, volume, packages = run_test_node(broker, test_request(service_project("svcmq", manifest, script=script)))
+    try:
+        output = result["output"]
+        services = output.get("services")
+        if result["status"] != "succeeded":
+            logs = [str(item.get("content", ""))[-1500:] for item in output.get("artifacts", []) if "services.log" in str(item.get("name"))]
+            raise Failure(f"rabbitmq step {result['status']} {output.get('errorCode')}: {output.get('summary')} services={services} logs={logs}")
+        items = check_services_evidence(output, {"mq": r"\d"})
+        check("AMQP_METHOD_FRAME=ok" in evidence_detail(output), f"AMQP marker missing: {evidence_detail(output)[-300:]}")
+        assert_clean()
+        return f"rabbitmq {items['mq']['serverVersion']} healthy under the hardened argv; AMQP method frame received"
     finally:
         drop(volume)
         drop(packages)

@@ -447,7 +447,7 @@ RUN sqlite_soname="$(dpkg-query -L "libsqlite3-0:$(dpkg --print-architecture)" |
     && test -f "$sqlite_soname" \
     && if [ ! -e "${sqlite_soname%.0}" ]; then ln -s libsqlite3.so.0 "${sqlite_soname%.0}"; fi
 
-COPY studio/runner/common.py studio/runner/contracts.py studio/runner/project_context.py studio/runner/connectors.py studio/runner/job.py studio/runner/mcp.py studio/runner/native.py studio/runner/agent_job.py studio/runner/agent_cli.py studio/runner/agent_trace.py studio/runner/egress.py studio/runner/verification_cli.py studio/runner/plans.py studio/runner/repository.py studio/runner/roles.py studio/runner/account_login.py studio/runner/verification.py studio/runner/merge_delivery.py studio/runner/packages.py ./
+COPY studio/runner/common.py studio/runner/contracts.py studio/runner/project_context.py studio/runner/connectors.py studio/runner/job.py studio/runner/mcp.py studio/runner/native.py studio/runner/agent_job.py studio/runner/agent_cli.py studio/runner/agent_trace.py studio/runner/egress.py studio/runner/verification_cli.py studio/runner/plans.py studio/runner/repository.py studio/runner/roles.py studio/runner/account_login.py studio/runner/verification.py studio/runner/merge_delivery.py studio/runner/packages.py studio/runner/services.py ./
 COPY studio/runner/staging.py studio/runner/staging-browser.cjs ./
 COPY --chmod=0555 studio/runner/askpass ./askpass
 RUN groupadd -g 10001 studio && useradd -u 10001 -g 10001 -d /tmp/home -M studio \

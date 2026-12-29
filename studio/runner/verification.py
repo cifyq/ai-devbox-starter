@@ -5,7 +5,9 @@ import re
 import stat
 from xml.parsers import expat
 
+import services
 from common import JobError, identifier, relative_parts, string_value, unique_fields
+from services import InvalidVerification
 
 
 MANIFEST = ".studio/verification.json"
@@ -19,10 +21,6 @@ SUFFIXES = {
     "python": {".py"},
     "shell": {".sh"},
 }
-
-
-class InvalidVerification(JobError):
-    """A project check definition that can be fixed by the coder."""
 
 
 def regular_file(directory, name, *, optional=False):
@@ -60,10 +58,11 @@ def definitions(directory, *, allow_legacy=False):
         if len(raw) > MANIFEST_BYTES:
             raise InvalidVerification(f"{MANIFEST} exceeds {MANIFEST_BYTES} bytes.")
         value = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=unique_fields)
-        if (not isinstance(value, dict) or value.keys() != {"version", "checks"}
+        if (not isinstance(value, dict) or value.keys() - {"services"} != {"version", "checks"}
                 or type(value["version"]) is not int or value["version"] != 1
                 or not isinstance(value["checks"], list) or not 1 <= len(value["checks"]) <= CHECK_LIMIT):
             raise InvalidVerification(f"{MANIFEST} requires version 1 and one to {CHECK_LIMIT} checks.")
+        services.parse(value.get("services"), tuple(services.CATALOG))
         seen = set()
         for item in value["checks"]:
             if not isinstance(item, dict) or item.keys() != DEFINITION_FIELDS:
@@ -93,6 +92,26 @@ def definitions(directory, *, allow_legacy=False):
         raise InvalidVerification(str(exc)) from None
     except (ValueError, RecursionError):
         raise InvalidVerification(f"{MANIFEST} must contain valid UTF-8 JSON.") from None
+
+
+def declared_services(directory, enabled_kinds):
+    """The normalized services of the manifest: [] when it is absent, unreadable or declares none.
+
+    Only service problems raise (InvalidVerification); the checks themselves are validated by definitions()."""
+    try:
+        path = regular_file(directory, MANIFEST, optional=True)
+        if path is None:
+            return []
+        with path.open("rb") as manifest:
+            raw = manifest.read(MANIFEST_BYTES + 1)
+        if len(raw) > MANIFEST_BYTES:
+            return []
+        value = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=unique_fields)
+    except (JobError, ValueError, RecursionError, OSError):
+        return []
+    if not isinstance(value, dict):
+        return []
+    return services.parse(value.get("services"), tuple(enabled_kinds))
 
 
 def arguments(check, target, results_dir, dotnet_help=""):

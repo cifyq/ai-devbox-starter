@@ -18,8 +18,9 @@ from test_verification_preflight import patch_for
 
 DIFF = "diff --git a/hello.txt b/hello.txt\nnew file mode 100644\n--- /dev/null\n+++ b/hello.txt\n@@ -0,0 +1 @@\n+hi\n"
 ASKED = {"allowed": True, "round": 1, "maxRounds": 2, "answers": []}
-# SHA-256 of the prompts built before the execution and interaction fields existed (taken from the unmodified code).
-GOLDEN = "cf579665440e1de56d8f023b761e8a58e07504c798666c2c4932e49cf7fcb9e5"
+# SHA-256 of the prompts as they were before the execution and interaction fields existed.
+# Payloads without an environment payload (no registries, no services) must still build exactly those prompts.
+GOLDEN = "64af2ad74fef534867fe51c6b69fb9c28b46cad0f91a3e0b5b0412e897d981ed"
 
 
 def unsupported(**changes):

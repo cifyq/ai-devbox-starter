@@ -586,7 +586,7 @@ function RunStep({ id, node, step, runStatus, spans, pending, clarifications, so
       {step?.repairHistory?.length
         ? <RepairHistory awaitingAnswer={pending === 'awaiting_answer'} entries={step.repairHistory} spans={spans} state={state} mode={step.repairMode} kind={step.repairKind} runStatus={runStatus}
           correctionRoundLimit={correctionRoundLimit} manualCorrectionFailed={manualCorrectionFailed} hardCorrectionLimitReached={hardCorrectionLimitReached} source={source} />
-        : step?.output !== undefined && step.output !== null && <Evidence output={step.output} delivery={node?.type === 'deliver'} source={source} />}
+        : step?.output !== undefined && step.output !== null && <Evidence output={step.output} delivery={node?.type === 'deliver'} coder={node?.type === 'coder'} source={source} />}
       {skipped.length > 0 && <section className="skipped-findings" aria-label="Atlanan bulgular" data-testid="skipped-findings">
         <h4>Atlanan bulgular</h4>
         {decision && <p className="wrap-anywhere" style={{ whiteSpace: 'pre-wrap' }}>Proje sahibi {textValue(decision.actor) || textValue(decision.actorId)} bu bulguları düzeltmeden teslime devam etmeyi seçti.</p>}
@@ -656,14 +656,45 @@ function RepairHistory({ awaitingAnswer, entries, spans, state, kind, mode, runS
       <ol>
         {results.map(({ nodeId, type, status, output }, index) => <li className="repair-result" key={`${nodeId}-${index}`}>
           <header><h5>{nodeCatalog[type].title}</h5><StepDuration spans={spans} nodeId={nodeId} runActive={active.has(runStatus)} round={round} /><Status status={status} /></header>
-          {output !== undefined && output !== null ? <Evidence output={output} delivery={type === 'deliver'} source={source} /> : null}
+          {output !== undefined && output !== null ? <Evidence output={output} delivery={type === 'deliver'} coder={type === 'coder'} source={source} /> : null}
         </li>)}
       </ol>
     </section>)}
   </section>
 }
 
-function Evidence({ output, delivery, source }: { output: unknown; delivery?: boolean; source?: Source }) {
+type ServiceItem = { name: string; kind: string; version: string; serverVersion: string; status: string; image: string; imageId: string }
+
+function readServices(value: unknown) {
+  const record = outputRecord(value)
+  if (!record || !['ready', 'failed', 'skipped'].includes(String(record.status))) return undefined
+  const items: ServiceItem[] = (Array.isArray(record.items) ? record.items : []).map(outputRecord).filter((item): item is Record<string, unknown> => Boolean(item))
+    .map(item => ({ name: textValue(item.name), kind: textValue(item.kind), version: textValue(item.version), serverVersion: textValue(item.serverVersion),
+      status: textValue(item.status), image: textValue(item.image), imageId: textValue(item.imageId) })).filter(item => item.name)
+  return { status: String(record.status), items }
+}
+
+const serviceKinds: Record<string, string> = { postgres: 'PostgreSQL', redis: 'Redis', rabbitmq: 'RabbitMQ' }
+
+function serviceLabel(item: ServiceItem) {
+  const detail = item.serverVersion.replace(/^\S+\s+\(PostgreSQL\)\s+/, 'PostgreSQL ').slice(0, 120) || `${serviceKinds[item.kind] ?? item.kind}${item.version ? ` ${item.version}` : ''}`
+  return `${item.name} (${detail})`
+}
+
+function ServicesEvidence({ services, coderSession }: { services: NonNullable<ReturnType<typeof readServices>>; coderSession: boolean }) {
+  const broken = services.items.filter(item => item.status !== 'healthy')
+  return <section aria-label="Servisler" data-testid="services-evidence">
+    {services.status === 'ready' ? <p className="muted">Servisler başlatıldı ve sağlıklı: {services.items.map(serviceLabel).join(', ')}; {coderSession
+      ? 'ajan oturumu bu servislere ve filtrelenmiş çıkış ağına erişebildi.'
+      : 'testler yalnızca bu servislere erişebilen iç ağda çalıştı.'}</p>
+      : coderSession ? <p className="muted">Ajan oturumunda servisler başlatılamadı; servisler test adımında başlatılır.</p>
+      : <p>Servisler başlatılamadı: {broken.length > 0 ? broken.map(item => `${item.name} (${item.status})`).join(', ') : 'bilinmiyor'}. Ayrıntı için services.log dosyasına bakın.</p>}
+    {services.items.map(item => (item.image || item.imageId) && <details key={item.name}><summary>{item.name}</summary>
+      <p className="muted wrap-anywhere"><code>{item.image}</code>{item.imageId ? <> · <code>{item.imageId.replace(/^sha256:/, '').slice(0, 12)}</code></> : null}</p></details>)}
+  </section>
+}
+
+function Evidence({ output, delivery, coder, source }: { output: unknown; delivery?: boolean; coder?: boolean; source?: Source }) {
   const record = outputRecord(output)
   const artifacts = Array.isArray(record?.artifacts) ? record.artifacts as Artifact[] : []
   const failure = coderFailure(record?.errorCode)
@@ -676,6 +707,8 @@ function Evidence({ output, delivery, source }: { output: unknown; delivery?: bo
   const summary = failure ?? correctionFormatError(record?.errorCode, record?.summary) ?? textValue(record?.summary)
   const findings = Array.isArray(record?.findings) ? record.findings.filter((item): item is string => typeof item === 'string' && Boolean(item.trim())) : []
   const suggestions = Array.isArray(record?.suggestions) ? record.suggestions.filter((item): item is string => typeof item === 'string' && Boolean(item.trim())) : []
+  const blocked = Array.isArray(record?.environmentBlocked) ? record.environmentBlocked.filter((item): item is string => typeof item === 'string' && Boolean(item.trim())) : []
+  const services = readServices(record?.services)
   const retry = outputRecord(record?.verificationRetry)
   const retryError = retry && typeof retry.fixed === 'boolean' ? textValue(retry.error) : ''
   const snapshot = textValue(record?.snapshot)
@@ -733,6 +766,12 @@ function Evidence({ output, delivery, source }: { output: unknown; delivery?: bo
       <p className="muted">İnceleyici bunları onayı engellemeyen iyileştirme önerileri olarak kaydetti; kodlayıcıya gönderilmez.</p>
       <ul className="stack-compact">{[...new Set(suggestions)].map(item => <li key={item} className="wrap-anywhere" style={{ whiteSpace: 'pre-wrap' }}>{item}</li>)}</ul>
     </section> : null}
+    {blocked.length > 0 ? <section aria-label="Ortamda doğrulanamayanlar" data-testid="review-environment-blocked">
+      <h4>Ortamda doğrulanamayanlar (engellemez)</h4>
+      <p className="muted">İnceleyici bu maddeleri Studio test ortamının sağlayamadığı bir yetenek gerektirdiği için ayrı kaydetti; düzeltme turunu başlatmaz ve kodlayıcıya gönderilmez.</p>
+      <ul className="stack-compact">{[...new Set(blocked)].map(item => <li key={item} className="wrap-anywhere" style={{ whiteSpace: 'pre-wrap' }}>{item}</li>)}</ul>
+    </section> : null}
+    {services ? <ServicesEvidence services={services} coderSession={coder === true} /> : null}
     {retry && typeof retry.fixed === 'boolean' ? <p className="wrap-anywhere" style={{ whiteSpace: 'pre-wrap' }} data-testid="verification-retry">{retry.fixed
       ? `Kodlayıcının test tanımı test öncesinde reddedildi ve aynı adımda bir kez düzeltildi (düzeltme turu sayılmaz): ${retryError}`
       : `Kodlayıcının test tanımı reddedildi; tek düzeltme denemesi de kullanılamadı. Ayrıntı test adımında: ${retryError}`}</p> : null}

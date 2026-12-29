@@ -442,12 +442,14 @@ internal sealed class RunWorker(RunQueue queue, ActionOperations actions, Subflo
             var unsupported = NotImplementedSection(claim.Run.Steps, claim.Graph, MaxPullRequestBody - original.Length - (skipped?.Length ?? 0));
             var suggestions = SuggestionsSection(claim.Run.Steps, claim.Graph, suggested,
                 Math.Min(MaxPullRequestBody - original.Length - (skipped?.Length ?? 0) - (unsupported?.Length ?? 0), MaxSuggestionsSection));
-            if (reviewed is not null && (skipped is not null || suggestions is not null) || unsupported is not null)
+            var blocked = EnvironmentBlockedSection(claim.Run.Steps, claim.Graph, suggested,
+                Math.Min(MaxPullRequestBody - original.Length - (skipped?.Length ?? 0) - (unsupported?.Length ?? 0) - (suggestions?.Length ?? 0), MaxSuggestionsSection));
+            if (reviewed is not null && (skipped is not null || suggestions is not null || blocked is not null) || unsupported is not null)
             {
                 node = node.DeepClone().AsObject();
                 config = node["config"] as JsonObject ?? new JsonObject();
                 node["config"] = config;
-                config["body"] = original + (reviewed is not null ? skipped : null) + unsupported + (reviewed is not null ? suggestions : null);
+                config["body"] = original + (reviewed is not null ? skipped : null) + unsupported + (reviewed is not null ? suggestions : null) + (reviewed is not null ? blocked : null);
             }
         }
         var result = await ExecuteRemote(claim, node, config, completed, ct, recheckMerge: recheck || stagingRecheck,
@@ -594,7 +596,7 @@ internal sealed class RunWorker(RunQueue queue, ActionOperations actions, Subflo
     {
         var coders = graph["nodes"]!.AsArray().OfType<JsonObject>().Where(item => item["type"]?.GetValue<string>() == "coder")
             .Select(item => ReviewRepair.Snapshot(steps[item["id"]!.GetValue<string>()]?["output"] as JsonObject)).Where(item => item is not null).ToHashSet();
-        return ReviewerOutputs(graph, steps).Where(output => output["suggestions"] is JsonArray)
+        return ReviewerOutputs(graph, steps).Where(output => output["suggestions"] is JsonArray || output["environmentBlocked"] is JsonArray)
             .Select(output => ReviewRepair.Snapshot(output)).Where(item => item is not null && coders.Contains(item)).Select(item => item!).Distinct().ToList();
     }
 
@@ -608,6 +610,27 @@ internal sealed class RunWorker(RunQueue queue, ActionOperations actions, Subflo
         if (items.Length == 0)
             return null;
         var section = new StringBuilder("\n\nNon-blocking review suggestions (Studio reviewer):");
+        var header = section.Length;
+        foreach (var item in items)
+        {
+            var line = "\n- " + item;
+            if (section.Length + line.Length > Math.Min(limit, MaxSuggestionsSection))
+                break;
+            section.Append(line);
+        }
+        return section.Length > header ? section.ToString() : null;
+    }
+
+    /// <summary>The pull request body section for what the reviewer could not verify in the Studio environment, on the delivered snapshot, or null when there is none or no room.</summary>
+    internal static string? EnvironmentBlockedSection(JsonObject steps, JsonObject graph, IReadOnlyCollection<string> snapshots, int limit)
+    {
+        var items = ReviewerOutputs(graph, steps)
+            .Where(output => output["environmentBlocked"] is JsonArray && ReviewRepair.Snapshot(output) is { } snapshot && snapshots.Contains(snapshot))
+            .SelectMany(output => ((JsonArray)output["environmentBlocked"]!).Select(item => item is JsonValue value && value.TryGetValue<string>(out var text) ? text : null))
+            .Where(item => item is not null).Select(item => Clarifications.Collapse(item!, 300)).Where(item => item.Length > 0).Take(5).ToArray();
+        if (items.Length == 0)
+            return null;
+        var section = new StringBuilder("\n\nNot verifiable in the Studio environment (Studio reviewer):");
         var header = section.Length;
         foreach (var item in items)
         {

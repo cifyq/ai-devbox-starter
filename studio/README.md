@@ -129,6 +129,28 @@ Ajan oturumu ve proje test adımı `STUDIO_PACKAGE_REGISTRIES` ile yönetilen pa
 
 Test adımı iki aşamada çalışır. Önce yalnızca bu kayıt adreslerine çıkabilen, kimlik bilgisi içermeyen ve `/state` alanını salt okunur gören bir geri yükleme konteyneri `.studio/verification.json` içindeki `dotnet-run` ve `dotnet-test` projeleri için paketleri çalıştırmaya özel bir `/packages` birimine indirir (en çok 2 GiB ve 200.000 dosya). Ardından testler `network none` ile ve bu birim salt okunur bağlanarak çalışır. Paket birimi çalıştırmayla birlikte silinir. Paket bulunamazsa adım `package_restore_failed` ile başarısız olur ve kodlayıcı günlüğü görür; kayıt erişim sorunları `verification_unavailable` olarak raporlanır.
 
+### Servis konteynerleri
+
+Proje test adımı ve ajan oturumu, `.studio/verification.json` içindeki isteğe bağlı `services` listesinde bildirilen servis konteynerlerine erişebilir. Liste en çok 4 öğe içerir; her öğe yalnızca `name`, `kind` ve isteğe bağlı `version` alanlarını taşır ve her tür en çok bir kez kullanılabilir. `image`, `env`, `command`, `ports` ve `volumes` kabul edilmez. Manifest sürümü 1 olarak kalır.
+
+```json
+{"version": 1,
+ "services": [{"name": "db", "kind": "postgres", "version": "17"},
+              {"name": "cache", "kind": "redis"},
+              {"name": "mq", "kind": "rabbitmq", "version": "4.1"}],
+ "checks": [{"id": "api", "criterion": "API veritabanını kullanır", "kind": "python", "path": "checks/api.py"}]}
+```
+
+Katalog sabittir ve yalnızca resmi Docker Hub imajlarını kullanır: `postgres` (varsayılan `17`, `-alpine`), `redis` (varsayılan `7.2`) ve `rabbitmq` (varsayılan `4.1`). `STUDIO_SERVICES` etkin türleri virgülle belirler; değişken tanımlı değilse `postgres,redis,rabbitmq` kullanılır, `STUDIO_SERVICES=` ile özellik kapatılır ve önceki davranış korunur. Bilinmeyen tür başlangıçta reddedilir. Kapalıyken `services` bildiren bir manifest `invalid_verification` ile reddedilir. Servisler yalnızca `project` tarifli test adımında başlatılır; `weatherforecast` ve `command` tarifleri `services` bildiren bir manifesti `invalid_verification` ile reddeder. Kabul edilen sürümler: postgres 13-18 (isteğe bağlı küçük sürüm), redis 6.2, 7.0-7.4 ve 8.x, rabbitmq 3.13 ve 4.0-4.2; geçersiz sürüm hatası bu listeyi içerir.
+
+Servisler her adım için ayrı başlar: runner (ana makinedeki Docker) eksik imajı çeker, servisleri `--internal` bir ağda başlatır, sağlıklı olmalarını bekler ve adım bitince siler. Test adımı `network none` yerine yalnızca bu ağda çalışır; ajan oturumu egress ağına ek olarak bu ağa katılır. Servislerin internet çıkışı yoktur ve egress yan aracıyla aynı ağı paylaşmazlar. Konteynerler `--cap-drop ALL`, `no-new-privileges`, salt okunur kök dosya sistemi, imajın root olmayan kullanıcısı, bellek/CPU/PID sınırları ve tmpfs veri dizinleriyle çalışır; port yayımlanmaz, bağlama (bind) veya Docker soketi verilmez. Servis verisi kalıcı değildir.
+
+Bağlantı bilgisi ortam değişkenleriyle verilir; sunucu adı servis adıdır. `ConnectionStrings__<ad>` ve `STUDIO_SERVICE_<AD>_HOST`, `_PORT`, `_URL` (postgres ve rabbitmq için ayrıca `_USER`, `_PASSWORD`) ile başlatılan adların listesi olan `STUDIO_SERVICE_NAMES` tanımlanır. Kimlik bilgileri sabittir ve gizli değildir (`studio`/`studio`). Örneğin postgres için `Host=db;Port=5432;Database=studio;Username=studio;Password=studio`. Ajan oturumunda servisler yalnızca oturum başında manifestte bildirilmiş olanlardır; `verification_cli.py check --run` bunları kullanır, eksik olanları `servicesMissing` ile bildirir ve test adımı tüm servisleri başlatır.
+
+Hata sınıfları: geçersiz bildirim veya var olmayan etiket (`postgres:13.99`) `invalid_verification`, çekme, başlatma, sağlık ve Docker hataları `verification_unavailable` olarak raporlanır ve `services.log` eklenir. Ajan oturumunda servis hatası kodlayıcıyı başarısız kılmaz; istemde bir bildirim olarak görünür. Kanıt, her servis için imaj kimliğini ve servisin kendi bildirdiği sürümü içerir.
+
+Gereksinimler: `STUDIO_PACKAGE_REGISTRIES` ile aynı Docker Engine sürümü (26.0.0, 25.0.4 veya 23.0.11 ve üzeri). İmajlar runner konteynerinin Docker daemon'u tarafından, yani ana makineden çekilir (Docker Hub trafiği ana makinede oluşur); job konteynerleri hiçbir şey çekmez. Job imajı ile runner birlikte yeniden oluşturulmalıdır: `docker compose up -d --wait studio-runner studio`. `RabbitMQ` imajı ilk kullanımda çekilir; çevrimdışı ortamlarda üç imajı önceden çekin.
+
 ## .NET WeatherForecast akışı
 
 1. GitHub’da taslak çekme isteği almak için en az bir commit içeren bir [GitHub deposu seçin](#github-deposunu-bağlama). Taslak oluştururken proje varsayılanını kullanabilir veya **Akış deposu → Değiştir** ile bu akışın deposunu belirleyebilirsiniz. Yerelde denemek için `mkdir -p workspace/weatherforecast` çalıştırıp **Proje oluştur → Yerel çalışma alanı** üzerinden `weatherforecast` klasörünü kaydedin.

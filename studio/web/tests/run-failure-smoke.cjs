@@ -7,7 +7,8 @@ async function runFailureSmoke(browser, base) {
     const graph = { nodes: [
       { id: 'start', type: 'trigger', label: 'Başlat', x: 0, y: 0, config: {} },
       { id: 'test', type: 'test', label: 'API testi', x: 250, y: 0, config: { sourceConnection: ' \t ' } },
-    ], edges: [{ source: 'start', target: 'test' }] }
+      { id: 'coder', type: 'coder', label: 'Kodlayıcı', x: 500, y: 0, config: {} },
+    ], edges: [{ source: 'start', target: 'test' }, { source: 'test', target: 'coder' }] }
     const flow = { id: 'flow', name: 'API kontrolü', graph, revision: 1, publishedVersion: 1 }
     const oldSource = { kind: 'git', location: 'https://github.com/team/attempted.git', ref: 'retired' }
     const overriddenGraph = {
@@ -38,6 +39,22 @@ async function runFailureSmoke(browser, base) {
         summary: 'Release publish passed.', packageRestore: { registries: ['nuget'], status: 'restored', packages: 2, testsOffline: false } } } } },
       restoreFailed: { ...run, error: 'NuGet restore failed.', steps: { test: { status: 'failed', output: {
         errorCode: 'package_restore_failed', exitCode: 1, summary: 'NuGet restore failed for app/app.csproj.' } } } },
+      servicesReady: { ...run, status: 'succeeded', error: null, steps: { test: { status: 'succeeded', output: {
+        summary: 'Project verification passed 1 of 1 checks.', services: { status: 'ready', items: [
+          { name: 'db', kind: 'postgres', version: '17', image: 'docker.io/library/postgres:17-alpine', imageId: 'sha256:0123456789abcdef0123', serverVersion: 'postgres (PostgreSQL) 17.12', status: 'healthy' },
+          { name: 'cache', kind: 'redis', version: '7.2', image: 'docker.io/library/redis:7.2-alpine', imageId: 'sha256:fedcba9876543210fedc', serverVersion: 'Redis server v=7.2.17', status: 'healthy' }] } } } } },
+      servicesFailed: { ...run, error: 'Services failed.', steps: { test: { status: 'failed', output: {
+        errorCode: 'verification_unavailable', summary: 'Service db did not become healthy.', services: { status: 'failed', reason: 'unhealthy', items: [
+          { name: 'db', kind: 'postgres', version: '17', status: 'unhealthy' }] } } } } },
+      servicesCoder: { ...run, status: 'succeeded', error: null, steps: { coder: { status: 'succeeded', output: {
+        execution: 'agent', summary: 'Agent finished.', services: { status: 'failed', reason: 'pull failed', items: [] } } } } },
+      servicesCoderFailedSession: { ...run, error: 'The agent session failed.', steps: { coder: { status: 'failed', output: {
+        errorCode: 'agent_failed', summary: 'The agent session failed.', services: { status: 'failed', reason: 'pull failed', items: [] } } } } },
+      servicesCoderReady: { ...run, status: 'succeeded', error: null, steps: { coder: { status: 'succeeded', output: {
+        execution: 'agent', summary: 'Agent finished.', services: { status: 'ready', items: [
+          { name: 'db', kind: 'postgres', version: '17', image: 'docker.io/library/postgres:17-alpine', serverVersion: 'postgres (PostgreSQL) 17.12', status: 'healthy' }] } } } } },
+      environmentBlocked: { ...run, status: 'succeeded', error: null, steps: { test: { status: 'succeeded', output: {
+        verdict: 'approve', findings: [], environmentBlocked: ['<b>Gerçek</b> RabbitMQ gerekir: ortamda yok.', ' '] } } } },
       interrupted: { ...run, status: 'interrupted', error: 'The runner disconnected.' },
     }
     snapshots.workflowRef = { ...snapshots.ref, graph: overriddenGraph }
@@ -135,6 +152,27 @@ async function runFailureSmoke(browser, base) {
     await open('restoreFailed')
     await page.getByTestId('package-restore-failed').getByText('NuGet paketleri geri yüklenemedi. Yalnızca nuget.org paketleri kullanılabilir; ayrıntı için package-restore.log dosyasına bakın.').waitFor()
     assert.equal(await page.getByTestId('package-restore').count(), 0)
+    await open('servicesReady')
+    const ready = page.getByTestId('services-evidence')
+    await ready.getByText('Servisler başlatıldı ve sağlıklı: db (PostgreSQL 17.12), cache (Redis server v=7.2.17); testler yalnızca bu servislere erişebilen iç ağda çalıştı.', { exact: true }).waitFor()
+    assert.equal(await ready.locator('details').count(), 2)
+    await ready.locator('details').first().getByText('0123456789ab', { exact: false }).waitFor({ state: 'attached' })
+    await open('servicesFailed')
+    await page.getByTestId('services-evidence').getByText('Servisler başlatılamadı: db (unhealthy). Ayrıntı için services.log dosyasına bakın.', { exact: true }).waitFor()
+    await open('servicesCoder')
+    await page.getByTestId('services-evidence').getByText('Ajan oturumunda servisler başlatılamadı; servisler test adımında başlatılır.', { exact: true }).waitFor()
+    await open('servicesCoderFailedSession')
+    await page.getByTestId('services-evidence').getByText('Ajan oturumunda servisler başlatılamadı; servisler test adımında başlatılır.', { exact: true }).waitFor()
+    await open('servicesCoderReady')
+    await page.getByTestId('services-evidence').getByText('Servisler başlatıldı ve sağlıklı: db (PostgreSQL 17.12); ajan oturumu bu servislere ve filtrelenmiş çıkış ağına erişebildi.', { exact: true }).waitFor()
+    await open('environmentBlocked')
+    const blocked = page.getByTestId('review-environment-blocked')
+    await blocked.getByRole('heading', { name: 'Ortamda doğrulanamayanlar (engellemez)' }).waitFor()
+    await blocked.getByText('İnceleyici bu maddeleri Studio test ortamının sağlayamadığı bir yetenek gerektirdiği için ayrı kaydetti; düzeltme turunu başlatmaz ve kodlayıcıya gönderilmez.', { exact: true }).waitFor()
+    assert.deepEqual(await blocked.getByRole('listitem').allTextContents(), ['<b>Gerçek</b> RabbitMQ gerekir: ortamda yok.'])
+    assert.equal(await blocked.locator('b').count(), 0)
+    await open('restored')
+    assert.equal(await page.getByTestId('services-evidence').count(), 0)
     await open('interrupted')
     await result.getByRole('heading', { name: 'Kesintiye uğradı' }).waitFor()
     await result.getByText('Devam etmeden önce kayıtlı adımları ve sağlayıcıdaki sonucu kontrol edin.').waitFor()
