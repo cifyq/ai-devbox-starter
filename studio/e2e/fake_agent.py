@@ -132,6 +132,12 @@ def network_probe():
     OBSERVED["connect_loopback"] = http_connect("127.0.0.1", 443)
     OBSERVED["connect_localhost"] = http_connect("localhost", 443)
     OBSERVED["connect_proxy_itself"] = http_connect("egress", 3128)
+    # Package registries: the NuGet hosts on 443 are allowed (200, or 502 without internet), nothing else is.
+    OBSERVED["connect_nuget_api"] = http_connect("api.nuget.org", 443)
+    OBSERVED["connect_nuget_cdn"] = http_connect("globalcdn.nuget.org", 443)
+    for name, host, port in (("nuget_port80", "api.nuget.org", 80), ("npm", "registry.npmjs.org", 443), ("pypi", "pypi.org", 443),
+                             ("pythonhosted", "files.pythonhosted.org", 443), ("crates", "static.crates.io", 443)):
+        OBSERVED[f"connect_denied_{name}"] = http_connect(host, port)
     OBSERVED["proxy_reachable"] = connect_fails("egress", 3128)
 
 

@@ -1,6 +1,8 @@
 """End-to-end proof of the agent coder path on real Docker (task AC-E2E, T4 of the agent-coder design).
 
-Usage: /usr/bin/python3 -B studio/e2e/run.py [--case NAME ...] [--keep-image] [--list]
+Usage: /usr/bin/python3 -B studio/e2e/run.py [--case NAME ...] [--keep-image] [--list] [--online]
+
+Default cases need no internet. Cases that do (pkg-restore-online) run only with --online.
 
 The real broker (studio/runner/broker.py) runs in this process against the local Docker daemon, with the job image
 built from the `studio-job-fake` Dockerfile target (scripted stand-ins for codex and claude, see fake_agent.py). Every
@@ -33,7 +35,9 @@ KEYS = {"codex": "sk-e2e-codex-" + uuid.uuid4().hex, "claude": "sk-ant-e2e-" + u
 DOCKER = ("docker", "--host", "unix:///var/run/docker.sock")
 SCOPE = f"label=devbox.studio.deployment={NAMESPACE}"
 CASES = {}
+ONLINE_CASES = set()
 LAST_RESULT = {}
+IMPORTS = {}
 
 
 class Failure(AssertionError):
@@ -52,9 +56,11 @@ def docker(*args, check_status=True, input=None, timeout=300):
     return call
 
 
-def case(name):
+def case(name, online=False):
     def register(function):
         CASES[name] = function
+        if online:
+            ONLINE_CASES.add(name)
         return function
     return register
 
@@ -64,7 +70,7 @@ def case(name):
 def setup_broker(imports):
     os.environ.update(STUDIO_RUNNER_TOKEN=uuid.uuid4().hex + uuid.uuid4().hex, STUDIO_JOB_IMAGE=IMAGE,
                       STUDIO_JOB_NAMESPACE=NAMESPACE, STUDIO_LOCAL_SOURCE_ROOT=str(imports), STUDIO_HTTP_TARGETS="",
-                      STUDIO_JOB_TIMEOUT_SECONDS="300")
+                      STUDIO_JOB_TIMEOUT_SECONDS="300", STUDIO_PACKAGE_REGISTRIES="nuget")
     import broker
     return broker.Broker()
 
@@ -99,7 +105,7 @@ def request(name, agent="codex", timeout=300, node_id="coder", config=None, cont
 
 def run_node(broker, req):
     volume = broker.volume_name(req["projectId"], req["runId"])
-    LAST_RESULT.update(result=None, volume=volume)  # known before execute, so a raising execute still drops it
+    LAST_RESULT.update(result=None, volume=volume, extra=[])  # known before execute, so a raising execute still drops it
     result = broker.execute(req)
     LAST_RESULT["result"] = result
     return result, volume
@@ -305,13 +311,19 @@ def network(broker):
                              f"B errno {seen[key]}")
         check(seen["proxy_reachable"] == "CONNECTED", "egress:3128 not reachable from B")
         check(seen["proxy_env"] == "http://egress:3128", f"HTTPS_PROXY={seen['proxy_env']}")
+        for name in ("connect_denied_nuget_port80", "connect_denied_npm", "connect_denied_pypi", "connect_denied_pythonhosted",
+                     "connect_denied_crates"):
+            check(seen[name] == 403, f"proxy answered {seen[name]} to {name}, expected 403")
+        for name in ("connect_nuget_api", "connect_nuget_cdn"):
+            check(seen[name] in (200, 502), f"registry host decision {name}: {seen[name]}")
         for name in ("connect_evil_host", "connect_example.com", "connect_allowed_host_port22", "connect_metadata_ip",
                      "connect_private_ip", "connect_loopback", "connect_localhost", "connect_proxy_itself"):
             check(seen[name] == 403, f"proxy answered {seen[name]} to {name}, expected 403")
         allowed = seen["connect_allowed_host"]
         check(allowed in (200, 502), f"allowlisted host decision: {allowed}")
         return (f"allowlisted api.openai.com -> {allowed} ({'upstream reachable' if allowed == 200 else 'allowed, upstream unreachable'}); "
-                f"denied(403): evil, example.com, :22, metadata, private, loopback, localhost, egress self; "
+                f"nuget hosts -> {seen['connect_nuget_api']}/{seen['connect_nuget_cdn']}; "
+                f"denied(403): evil, example.com, :22, metadata, private, loopback, localhost, egress self, nuget:80, npm, pypi, crates; "
                 f"dns blocked; " + "; ".join(notes))
     finally:
         drop(volume)
@@ -398,6 +410,240 @@ def sweep(broker):
         drop(volume)
 
 
+# ---------------------------------------------------------------------------------------------- package restore
+
+NET = "net10.0"
+PROBE = r"""import errno, json, os, socket
+seen = {"credentials": sorted(name for name in os.environ if any(word in name.upper() for word in
+        ("API_KEY", "TOKEN", "SECRET", "PASSWORD", "CODEX_HOME", "ANTHROPIC", "OPENAI"))),
+        "https_proxy": os.environ.get("HTTPS_PROXY")}
+try:
+    socket.getaddrinfo("example.com", 443)
+    seen["dns"] = "resolved"
+except OSError:
+    seen["dns"] = "fails"
+try:
+    socket.create_connection(("1.1.1.1", 443), timeout=3).close()
+    seen["direct"] = "CONNECTED"
+except OSError as exc:
+    seen["direct"] = errno.errorcode.get(exc.errno, type(exc).__name__)
+
+
+def connect(host):
+    try:
+        with socket.create_connection(("egress", 3128), timeout=8) as sock:
+            sock.sendall(f"CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n\r\n".encode())
+            return int(sock.recv(256).decode("latin-1").split()[1])
+    except (OSError, ValueError, IndexError) as exc:
+        return type(exc).__name__
+
+
+seen["connect_example"] = connect("example.com")
+seen["connect_nuget"] = connect("api.nuget.org")
+try:
+    open("/state/e2e-forged.txt", "w").close()
+    seen["state_write"] = "allowed"
+except OSError as exc:
+    seen["state_write"] = errno.errorcode.get(exc.errno, "error")
+with open("/packages/e2e-probe.json", "w") as handle:
+    json.dump(seen, handle)
+"""
+
+
+def csproj(packages=(), probe=False):
+    refs = "".join(f'<PackageReference Include="{name}" Version="{version}" />' for name, version in packages)
+    target = ("""<Target Name="E2EProbe" BeforeTargets="Restore" Condition="'$(NUGET_PACKAGES)' == '/packages/nuget'">
+    <Exec Command="/usr/bin/python3 -B &quot;$(MSBuildProjectDirectory)/probe.py&quot;" ContinueOnError="true" /></Target>""" if probe else "")
+    return (f'<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>{NET}</TargetFramework>'
+            f'<ImplicitUsings>enable</ImplicitUsings><UseAppHost>false</UseAppHost></PropertyGroup>'
+            f'<ItemGroup>{refs}</ItemGroup>{target}</Project>')
+
+
+MANIFEST = json.dumps({"version": 1, "checks": [{"id": "acceptance", "criterion": "The acceptance program runs without a network",
+                                                 "kind": "dotnet-run", "path": "app/app.csproj"}]})
+FENCE_PROGRAM = """using System.Net;
+using System.Net.Sockets;
+bool resolved; try { Dns.GetHostEntry("example.com"); resolved = true; } catch { resolved = false; }
+bool direct; try { using var client = new TcpClient(); direct = client.ConnectAsync("1.1.1.1", 443).Wait(3000) && client.Connected; } catch { direct = false; }
+bool writable; try { File.WriteAllText("/packages/e2e-write.txt", "x"); writable = true; } catch { writable = false; }
+Console.WriteLine($"DNS_FAILS={!resolved}");
+Console.WriteLine($"DIRECT_UNREACHABLE={!direct}");
+Console.WriteLine($"HTTPS_PROXY_UNSET={Environment.GetEnvironmentVariable("HTTPS_PROXY") is null}");
+Console.WriteLine($"PACKAGES_READONLY={!writable}");
+"""
+
+
+def write_project(name, files):
+    root = Path(IMPORTS["root"]) / name
+    for relative, content in files.items():
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content)
+    return name
+
+
+def test_request(location):
+    return {"projectId": str(uuid.uuid4()), "runId": str(uuid.uuid4()), "source": {"kind": "local", "location": location},
+            "node": {"id": "test", "type": "test", "config": {"recipe": "project"}}, "connections": []}
+
+
+def run_test_node(broker, req):
+    """Run a project test node. Both the checkout volume and the package volume are dropped by the caller (and by the
+    harness on failure), so a raising execute does not leak them."""
+    if not hasattr(broker, "package_volume_name"):
+        raise Failure("the runner has no Broker.package_volume_name (package restore is not implemented)")
+    volume = broker.volume_name(req["projectId"], req["runId"])
+    packages = broker.package_volume_name(req["projectId"], req["runId"])
+    LAST_RESULT.update(result=None, volume=volume, extra=[packages])
+    result = broker.execute(req)
+    LAST_RESULT["result"] = result
+    return result, volume, packages
+
+
+def package_file(packages, path):
+    return docker("run", "--rm", "--network", "none", "--user", "10001:10001", "--entrypoint", "cat",
+                  "--label", f"devbox.studio.deployment={NAMESPACE}", "--label", "devbox.e2e=helper",
+                  "-v", f"{packages}:/packages:ro", IMAGE, path).stdout.decode()
+
+
+def test_succeeded(result):
+    """Like succeeded(), with the tail of the first check's output in the message."""
+    if result["status"] != "succeeded":
+        detail = next((item.get("detail", "") for item in result["output"].get("verification", [])), "")
+        if os.environ.get("E2E_VERBOSE"):
+            detail = "\n".join(str(item.get("content", "")) for item in result["output"].get("artifacts", []))
+        raise Failure(f"expected success, got {result['status']} {result['output'].get('errorCode')}: {result['output'].get('summary')} {detail[-int(os.environ.get("E2E_TAIL", 500)):]!r}")
+    return result["output"]
+
+
+def evidence_detail(output):
+    check(output.get("verification"), f"no verification evidence: {output.get('summary')}")
+    return output["verification"][0]["detail"]
+
+
+@case("pkg-restore-fenced")
+def restore_fenced(broker):
+    """The restore job runs project code (an MSBuild Exec at restore time) with no credentials, no DNS, no route, only the
+    registry hosts through the proxy and a read-only /state; the test job then runs with no network and a read-only /packages."""
+    location = write_project("pkgfenced", {".studio/verification.json": MANIFEST, "app/app.csproj": csproj(probe=True),
+                                           "app/probe.py": PROBE, "app/Program.cs": FENCE_PROGRAM})
+    result, volume, packages = run_test_node(broker, test_request(location))
+    try:
+        output = test_succeeded(result)
+        restore = output.get("packageRestore")
+        check(isinstance(restore, dict) and restore.get("status") == "restored", f"packageRestore: {restore}")
+        probe = json.loads(package_file(packages, "/packages/e2e-probe.json"))
+        check(probe["credentials"] == [], f"credential variables in the restore job: {probe['credentials']}")
+        check(probe["https_proxy"] == "http://egress:3128", f"HTTPS_PROXY={probe['https_proxy']}")
+        check(probe["dns"] == "fails", f"example.com resolved in the restore job: {probe['dns']}")
+        check(probe["direct"] in NO_ROUTE, f"direct 1.1.1.1:443 from the restore job: {probe['direct']}")
+        check(probe["connect_example"] == 403, f"proxy answered {probe['connect_example']} to example.com")
+        check(probe["connect_nuget"] in (200, 502), f"proxy answered {probe['connect_nuget']} to api.nuget.org")
+        check(probe["state_write"] == "EROFS", f"/state write in the restore job: {probe['state_write']}")
+        detail = evidence_detail(output)
+        for marker in ("DNS_FAILS=True", "DIRECT_UNREACHABLE=True", "HTTPS_PROXY_UNSET=True", "PACKAGES_READONLY=True"):
+            check(marker in detail, f"test job marker {marker} missing: {detail[-400:]}")
+        assert_clean()
+        return f"restore job fenced (dns {probe['dns']}, direct {probe['direct']}, proxy nuget {probe['connect_nuget']}, /state {probe['state_write']}); test job markers ok"
+    finally:
+        drop(volume)
+        drop(packages)
+
+
+FIXTURE_LIBRARY = {
+    "lib/E2E.Fixture.csproj": f'<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>{NET}</TargetFramework>'
+                              '<PackageId>E2E.Fixture</PackageId><Version>1.0.0</Version></PropertyGroup></Project>',
+    "lib/Greeter.cs": "namespace E2E.Fixture; public static class Greeter { public static string Value() => \"fixture-1.0.0-e2e\"; }\n",
+    "seed/seed.csproj": csproj([("E2E.Fixture", "1.0.0")]),
+    "seed/Program.cs": "System.Console.WriteLine(E2E.Fixture.Greeter.Value());\n",
+}
+
+
+def pack_tar(files):
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w") as archive:
+        for name, content in files.items():
+            data = content.encode()
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            archive.addfile(info, io.BytesIO(data))
+    return buffer.getvalue()
+
+
+def seed_package_volume(packages):
+    """Fill /packages/nuget offline: pack a tiny library into a throwaway feed, then restore a consumer from that feed
+    with NUGET_PACKAGES=/packages/nuget, which leaves the package in the global-packages layout the runner caches."""
+    docker("volume", "create", "--label", "devbox.studio.packages=true", "--label", f"devbox.studio.deployment={NAMESPACE}", packages)
+    base = ("run", "--rm", "-i", "--network", "none", "--label", f"devbox.studio.deployment={NAMESPACE}", "--label", "devbox.e2e=helper",
+            "-v", f"{packages}:/packages")
+    docker(*base, "--user", "0", "--entrypoint", "sh", IMAGE, "-c", "chown 10001:10001 /packages && chmod 0750 /packages")
+    script = ("set -e; mkdir -p /tmp/src /tmp/feed; tar -x -C /tmp/src; cd /tmp/src; "
+              "dotnet pack lib/E2E.Fixture.csproj -c Release -o /tmp/feed --disable-build-servers -p:NuGetAudit=false >/dev/null; "
+              "dotnet restore seed/seed.csproj --source /tmp/feed --disable-build-servers -p:NuGetAudit=false >/dev/null; "
+              "test -f /packages/nuget/e2e.fixture/1.0.0/e2e.fixture.1.0.0.nupkg")
+    docker(*base, "--user", "10001:10001", "--read-only", "--tmpfs", "/tmp:rw,nosuid,nodev,exec,size=1g,mode=1777",
+           "-e", "HOME=/tmp/home", "-e", "DOTNET_CLI_HOME=/tmp/home", "-e", "NUGET_PACKAGES=/packages/nuget", "-e", "DOTNET_NOLOGO=1",
+           "-e", "DOTNET_CLI_TELEMETRY_OPTOUT=1", "-e", "MSBUILDDISABLENODEREUSE=1", "-e", "DOTNET_CLI_USE_MSBUILD_SERVER=0",
+           "--entrypoint", "sh", IMAGE, "-c", script, input=pack_tar(FIXTURE_LIBRARY), timeout=600)
+
+
+@case("pkg-offline-cache")
+def offline_cache(broker):
+    """The core proof, with no internet: a package already in the run's package volume (packed and restored locally) is
+    enough for restore, and the test job then builds and runs against it offline through the read-only fallback folder."""
+    location = write_project("pkgoffline", {
+        ".studio/verification.json": MANIFEST, "app/app.csproj": csproj([("E2E.Fixture", "1.0.0")]),
+        "app/Program.cs": "Console.WriteLine(\"FIXTURE=\" + E2E.Fixture.Greeter.Value());\n"})
+    req = test_request(location)
+    if not hasattr(broker, "package_volume_name"):
+        raise Failure("the runner has no Broker.package_volume_name (package restore is not implemented)")
+    packages = broker.package_volume_name(req["projectId"], req["runId"])
+    LAST_RESULT.update(result=None, volume=broker.volume_name(req["projectId"], req["runId"]), extra=[packages])
+    seed_package_volume(packages)
+    result, volume, packages = run_test_node(broker, req)
+    try:
+        output = test_succeeded(result)
+        restore = output.get("packageRestore")
+        check(isinstance(restore, dict) and restore.get("status") == "restored" and restore.get("packages", 0) >= 1, f"packageRestore: {restore}")
+        detail = evidence_detail(output)
+        check("FIXTURE=fixture-1.0.0-e2e" in detail, f"the fixture package value is missing from the evidence: {detail[-400:]}")
+        assert_clean()
+        return f"{restore['packages']} package(s) from the volume, offline test printed the fixture value"
+    finally:
+        drop(volume)
+        drop(packages)
+
+
+@case("pkg-restore-online", online=True)
+def restore_online(broker):
+    """Needs the internet (--online): a real nuget.org package restores through the sidecar and runs offline, and a
+    nonexistent package gives package_restore_failed with NU1101 and the restore log."""
+    location = write_project("pkgonline", {
+        ".studio/verification.json": MANIFEST, "app/app.csproj": csproj([("Newtonsoft.Json", "13.0.3")]),
+        "app/Program.cs": "Console.WriteLine(Newtonsoft.Json.JsonConvert.SerializeObject(new { a = 1 }));\n"})
+    result, volume, packages = run_test_node(broker, test_request(location))
+    try:
+        output = test_succeeded(result)
+        check(output["packageRestore"]["status"] == "restored" and output["packageRestore"]["packages"] >= 1, f"packageRestore: {output['packageRestore']}")
+        check('{"a":1}' in evidence_detail(output), f"Newtonsoft.Json output missing: {evidence_detail(output)[-300:]}")
+    finally:
+        drop(volume)
+        drop(packages)
+    location = write_project("pkgmissing", {
+        ".studio/verification.json": MANIFEST, "app/app.csproj": csproj([("E2E.Does.Not.Exist.Package", "1.0.0")]),
+        "app/Program.cs": "Console.WriteLine(1);\n"})
+    result, volume, packages = run_test_node(broker, test_request(location))
+    try:
+        output = failed_with(result, "package_restore_failed")
+        log = next((item for item in output.get("artifacts", []) if str(item.get("name", "")).endswith("package-restore.log")), None)
+        check(log is not None and "NU1101" in log["content"], f"restore log artifact with NU1101 missing: {log}")
+        assert_clean()
+        return "Newtonsoft.Json 13.0.3 restored and ran offline; a missing package gave package_restore_failed (NU1101)"
+    finally:
+        drop(volume)
+        drop(packages)
+
+
 @case("real-codex-tools")
 def real_codex_tools(broker):
     """The real codex in the real job image, under the agent argv/environment of default_launch and with no network,
@@ -467,14 +713,19 @@ def main():
     cli.add_argument("--case", action="append")
     cli.add_argument("--keep-image", action="store_true")
     cli.add_argument("--list", action="store_true")
+    cli.add_argument("--online", action="store_true", help="also allow cases that need the internet (nuget.org)")
     args = cli.parse_args()
     if args.list:
-        print("\n".join(CASES))
+        print("\n".join(name + (" (online, needs --online)" if name in ONLINE_CASES else "") for name in CASES))
         return 0
-    names = args.case or list(CASES)
+    names = args.case or [name for name in CASES if args.online or name not in ONLINE_CASES]
     unknown = [name for name in names if name not in CASES]
     if unknown:
         print("unknown case:", ", ".join(unknown))
+        return 2
+    gated = [name for name in names if name in ONLINE_CASES and not args.online]
+    if gated:
+        print("these cases need the internet; add --online:", ", ".join(gated))
         return 2
     version = docker("version", "--format", "{{.Server.Version}}").stdout.decode().strip()
     print(f"Docker server {version}; namespace {NAMESPACE}")
@@ -483,6 +734,7 @@ def main():
     verdicts = []
     try:
         make_project(imports)
+        IMPORTS["root"] = imports
         broker = setup_broker(imports)
         for name in names:
             try:
@@ -495,6 +747,8 @@ def main():
                 verdicts.append((name, False, f"{type(exc).__name__}: {exc}"))
                 broker.prune_agents()
                 drop(LAST_RESULT.get("volume", "none"))
+                for extra in LAST_RESULT.get("extra", []):
+                    drop(extra)
             print(("PASS " if verdicts[-1][1] else "FAIL ") + name + " - " + verdicts[-1][2], flush=True)
     finally:
         shutil.rmtree(imports, ignore_errors=True)

@@ -32,6 +32,12 @@ async function runFailureSmoke(browser, base) {
       ref: { ...run, error: 'Unknown ref', steps: { test: { status: 'failed', output: { errorCode: 'git_ref_not_found', summary: 'Unknown ref' } } } },
       unavailable: { ...run, error: 'DNS failure', steps: { test: { status: 'failed', output: { errorCode: 'git_unavailable' } } } },
       test: { ...run, error: 'The test command failed.', steps: { test: { status: 'failed', output: { summary: 'Test çıktısı' } } } },
+      restored: { ...run, status: 'succeeded', error: null, steps: { test: { status: 'succeeded', output: {
+        summary: 'Project verification passed 1 of 1 checks.', packageRestore: { registries: ['nuget'], status: 'restored', packages: 3, testsOffline: true } } } } },
+      restoredOnline: { ...run, status: 'succeeded', error: null, steps: { test: { status: 'succeeded', output: {
+        summary: 'Release publish passed.', packageRestore: { registries: ['nuget'], status: 'restored', packages: 2, testsOffline: false } } } } },
+      restoreFailed: { ...run, error: 'NuGet restore failed.', steps: { test: { status: 'failed', output: {
+        errorCode: 'package_restore_failed', exitCode: 1, summary: 'NuGet restore failed for app/app.csproj.' } } } },
       interrupted: { ...run, status: 'interrupted', error: 'The runner disconnected.' },
     }
     snapshots.workflowRef = { ...snapshots.ref, graph: overriddenGraph }
@@ -119,6 +125,16 @@ async function runFailureSmoke(browser, base) {
     await open('test')
     const evidence = page.getByRole('link', { name: 'Başarısız testi incele' })
     assert.equal(await evidence.getAttribute('href'), '#run-step-test')
+    await open('restored')
+    await page.getByTestId('package-restore').getByText("NuGet paketleri nuget.org'dan geri yüklendi (3 paket); testler ağsız çalıştı.").waitFor()
+    assert.equal(await page.getByTestId('package-restore-failed').count(), 0)
+    await open('restoredOnline')
+    const online = page.getByTestId('package-restore')
+    await online.waitFor()
+    assert.equal((await online.innerText()).trim(), "NuGet paketleri nuget.org'dan geri yüklendi (2 paket).")
+    await open('restoreFailed')
+    await page.getByTestId('package-restore-failed').getByText('NuGet paketleri geri yüklenemedi. Yalnızca nuget.org paketleri kullanılabilir; ayrıntı için package-restore.log dosyasına bakın.').waitFor()
+    assert.equal(await page.getByTestId('package-restore').count(), 0)
     await open('interrupted')
     await result.getByRole('heading', { name: 'Kesintiye uğradı' }).waitFor()
     await result.getByText('Devam etmeden önce kayıtlı adımları ve sağlayıcıdaki sonucu kontrol edin.').waitFor()

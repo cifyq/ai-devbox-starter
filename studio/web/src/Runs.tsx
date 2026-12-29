@@ -691,6 +691,9 @@ function Evidence({ output, delivery, source }: { output: unknown; delivery?: bo
     : record?.mergeState === 'pending' ? 'Sağlayıcı denetimleri bekleniyor'
     : record?.mergeState === 'blocked' ? 'Birleştirme engellendi' : undefined
   const pullRequest = delivery ? deliveryPullRequest(output, source) : undefined
+  const restore = outputRecord(record?.packageRestore)
+  const restoredPackages = restore?.status === 'restored' ? Number(restore.packages) : NaN
+  const restoreFailed = record?.errorCode === 'package_restore_failed'
   return <div className="evidence">
     {review ? <strong className="review-verdict">{review}</strong> : null}
     {mergeState && <strong className="review-verdict">{mergeState}</strong>}
@@ -734,6 +737,8 @@ function Evidence({ output, delivery, source }: { output: unknown; delivery?: bo
       ? `Kodlayıcının test tanımı test öncesinde reddedildi ve aynı adımda bir kez düzeltildi (düzeltme turu sayılmaz): ${retryError}`
       : `Kodlayıcının test tanımı reddedildi; tek düzeltme denemesi de kullanılamadı. Ayrıntı test adımında: ${retryError}`}</p> : null}
     {Array.isArray(record?.checks) ? <><HttpChecks checks={record.checks} /><ExternalChecks checks={record.checks} /></> : null}
+    {Number.isFinite(restoredPackages) && <p className="muted" data-testid="package-restore">NuGet paketleri nuget.org'dan geri yüklendi ({restoredPackages} paket){restore?.testsOffline === true ? '; testler ağsız çalıştı' : ''}.</p>}
+    {restoreFailed && <p data-testid="package-restore-failed">NuGet paketleri geri yüklenemedi. Yalnızca nuget.org paketleri kullanılabilir; ayrıntı için package-restore.log dosyasına bakın.</p>}
     {record?.errorCode === 'invalid_verification' ? <p>Proje testleri çalıştırılamadı. Kodlayıcının hazırladığı test tanımını ve dosyalarını kontrol edin.</p> : null}
     {Array.isArray(record?.verification) ? <ProjectVerification checks={record.verification} /> : null}
     {artifacts.filter(artifact => artifact && (!pullRequest || artifact.type !== 'link' || artifact.content !== pullRequest))
