@@ -36,11 +36,33 @@ async function launchRunOverviewSmoke(browser, base) {
   const blockedDelivery = (id, pullRequestUrl) => ({
     ...delivery('merge-pr', { mergeState: 'blocked', pullRequestUrl, artifacts: [patch] }, 'failed'), id, status: 'failed',
   })
+  const node = (id, type, label, config = {}) => ({ id, type, label, x: 0, y: 0, config })
+  const coderStep = { status: 'succeeded', output: { snapshot: 'c'.repeat(40), agentSummary: 'Giriş formuna parola doğrulaması eklendi. '.repeat(14),
+    agentTests: [{ command: 'npm test', exitCode: 0 }],
+    artifacts: [{ type: 'diff', name: 'coder.patch', content: 'diff --git a/src/login.ts b/src/login.ts\n+x\ndiff --git a/tests/login.test.ts b/tests/login.test.ts\n+y' }] } }
+  const reviewStep = { status: 'succeeded', output: { verdict: 'approve', findings: [] } }
+  const upstream = [node('coder', 'coder', 'Görevi uygula'), node('review', 'reviewer', 'Bağımsız inceleme')]
+  const chain = [{ source: 'coder', target: 'review' }, { source: 'review', target: 'gate' }]
+  const decisionRuns = {
+    'prompt-coder-approval': { pendingNodeId: 'gate', graph: { nodes: [node('coder', 'coder', 'Görevi uygula'), node('gate', 'approval', 'Ekip onayı')], edges: [{ source: 'coder', target: 'gate' }] },
+      steps: { coder: { status: 'succeeded', output: { execution: 'prompt', summary: 'codex implemented and committed the proposed patch.', artifacts: [] } }, gate: { status: 'waiting_approval' } } },
+    'plain-approval': { pendingNodeId: 'gate', graph: { nodes: [...upstream, node('gate', 'approval', 'Ekip onayı', { prompt: 'Yayın için onaylıyor musunuz?' })], edges: chain },
+      steps: { coder: coderStep, review: reviewStep, gate: { status: 'waiting_approval' } } },
+    'branching-approval': { pendingNodeId: 'gate', graph: { nodes: [...upstream, node('gate', 'approval', 'Ekip onayı', { prompt: 'Yayın için onaylıyor musunuz?' }), node('fallback', 'transform', 'Ret yolu')],
+      edges: [...chain, { source: 'gate', target: 'fallback', when: 'false' }] }, steps: { coder: coderStep, review: reviewStep, gate: { status: 'waiting_approval' } } },
+    'delivery-approval': { pendingNodeId: 'deliver', graph: { nodes: [...upstream, node('deliver', 'deliver', 'Kod teslimatı', { mode: 'approved-pr' })],
+      edges: [{ source: 'coder', target: 'review' }, { source: 'review', target: 'deliver' }] },
+      steps: { coder: coderStep, review: reviewStep, deliver: { status: 'waiting_approval', output: { summary: 'Prepared the delivery for pull request creation.' } } } },
+    'correction-approval': { pendingNodeId: 'gate', graph: { nodes: [node('gate', 'approval', 'Ortam onayı'), node('fallback', 'transform', 'Ret yolu')], edges: [{ source: 'gate', target: 'fallback', when: 'false' }] },
+      steps: { gate: { status: 'waiting_approval', output: { stagingCorrectionCycle: 2, gateToken: 'gate-token', snapshot: 'd'.repeat(40) } } } },
+  }
   const details = {
     'pr-run': { ...delivery('draft-pr', { draft: true, artifacts: [{ type: 'link', name: 'pull-request', content: 'https://github.com/acme/demo/pull/42' }] }),
       id: 'pr-run', status: 'succeeded', taskTitle: rows[0].taskTitle },
     'diff-run': { ...delivery('diff', { artifacts: [patch] }), id: 'diff-run', status: 'succeeded' },
     'approval-run': { ...delivery('approved-pr', { artifacts: [patch] }, 'waiting_approval'), id: 'approval-run', status: 'waiting_approval', pendingNodeId: 'deliver' },
+    ...Object.fromEntries(Object.entries(decisionRuns).map(([key, value]) => [key, { ...summary, id: key, status: 'waiting_approval', requestedBy: user.id, source: project.source,
+      capabilities: { canRestart: false, retryableNodeIds: [] }, ...value }])),
     'azure-run': { ...delivery('merge-pr', { pullRequestUrl: azureLink, mergeState: 'merged' }, 'succeeded', azureSource), id: 'azure-run', status: 'succeeded' },
     'provider-run': { ...delivery('merge-pr', { pullRequestUrl: azureLink, mergeState: 'pending', mergePolls: 1 }, 'waiting_external', azureSource),
       id: 'provider-run', status: 'waiting_external', pendingNodeId: 'deliver' },
@@ -185,6 +207,53 @@ async function launchRunOverviewSmoke(browser, base) {
     await result.getByText('Kod teslimatı', { exact: true }).waitFor()
     await result.getByText('Teslimat onay bekliyor').waitFor()
     assert.ok(await button('Onayla').isEnabled())
+    const shot = async (name) => {
+      for (const [width, height, suffix] of [[390, 844, '390'], [1260, 900, 'wide']]) {
+        await page.setViewportSize({ width, height })
+        assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth), `${name} fits ${width}px`)
+        if (process.env.DECISION_SHOTS) await page.getByRole('region', { name: 'Onay gerekiyor', exact: true }).screenshot({ path: `${process.env.DECISION_SHOTS}/decision2-${name}-${suffix}.png` })
+      }
+    }
+    const cases = [
+      ['plain-approval', 'Akış sonraki adıma geçer.', 'Çalıştırma iptal edilir.'],
+      ['branching-approval', 'Akış onay yolundan devam eder.', 'Akış ret yolundan devam eder.'],
+      ['delivery-approval', 'Çekme isteği açılır.', 'Çalıştırma iptal edilir.'],
+      ['correction-approval', 'Düzeltilen sürüm kabul edilir ve akış devam eder.', 'Çalıştırma iptal edilir.'],
+    ]
+    for (const [id, approve, reject] of cases) {
+      await open(`view=runs&run=${id}`)
+      const decision = page.getByRole('region', { name: 'Onay gerekiyor', exact: true })
+      await decision.getByText('Karar bekleyen adım:').waitFor()
+      assert.equal(await decision.locator('.decision-consequence').allTextContents().then(items => items.join('|')), `${approve}|${reject}`, id)
+      assert.equal(await decision.getByRole('button', { name: 'Onayla', exact: true }).getAttribute('aria-describedby') !== null, true)
+      if (id === 'correction-approval') {
+        await decision.getByText('Düzeltme turu 2 · Git sürümü', { exact: false }).waitFor()
+        assert.equal(await decision.getByRole('list', { name: 'Kanıt özeti' }).count(), 0, 'No evidence, no link to the empty step')
+      } else {
+        const evidence = decision.getByRole('list', { name: 'Kanıt özeti' })
+        await evidence.getByText('2 dosya değişti', { exact: true }).waitFor()
+        await evidence.getByText('1 test geçti', { exact: true }).waitFor()
+        assert.equal(await evidence.getByRole('link', { name: 'Görevi uygula kanıtlarını incele' }).getAttribute('href'), '#run-step-coder')
+        assert.equal(await evidence.getByRole('link', { name: 'Bağımsız inceleme kanıtlarını incele' }).getAttribute('href'), '#run-step-review')
+        await evidence.getByText('İnceleme: onaylandı', { exact: true }).waitFor()
+        await decision.getByText('Giriş formuna parola doğrulaması eklendi.', { exact: false }).waitFor()
+        assert.equal(await decision.getByText('Prepared the delivery', { exact: false }).count(), 0, 'Engine summary is not the agent proposal')
+      }
+      await shot(id)
+      await page.setViewportSize({ width: 1260, height: 900 })
+    }
+    await open('view=runs&run=plain-approval')
+    const decision = page.getByRole('region', { name: 'Onay gerekiyor', exact: true })
+    await decision.getByText('Yayın için onaylıyor musunuz?', { exact: true }).waitFor()
+    await decision.getByRole('button', { name: 'Tamamını göster', exact: true }).click()
+    assert.equal(await decision.getByRole('button', { name: 'Daha az göster', exact: true }).getAttribute('aria-expanded'), 'true')
+    await open('view=runs&run=prompt-coder-approval')
+    const promptCard = page.getByRole('region', { name: 'Onay gerekiyor', exact: true })
+    await promptCard.getByText('Karar bekleyen adım:').waitFor()
+    assert.equal(await promptCard.getByText('codex implemented', { exact: false }).count(), 0, 'Runner summary is not the agent proposal')
+    assert.equal(await promptCard.getByText('Ajanın önerisi', { exact: false }).count(), 0)
+    await open('view=runs&run=approval-run')
+    await page.getByRole('region', { name: 'Onay gerekiyor', exact: true }).getByText('Çekme isteği açılır.', { exact: true }).waitFor()
     await open('view=runs&run=azure-run')
     await result.getByText('Çekme isteği birleştirildi').waitFor()
     assert.equal(await result.getByRole('link', { name: 'Çekme isteğini aç · #73' }).getAttribute('href'), azureLink)

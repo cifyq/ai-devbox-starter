@@ -68,9 +68,6 @@
 .run-summary-status { display: flex; flex-wrap: wrap; align-items: center; gap: 2px var(--space-3); }
 
 .run-summary-progress .button { margin-top: 3px; }
-.correction-actions { display: grid; gap: 8px; width: 100%; min-width: 0; }
-.correction-actions label { max-width: 28rem; min-width: 0; }
-.correction-actions > a { justify-self: start; }
 .run-summary-delivery { border-inline-start: 1px solid var(--line); background: var(--secondary); border-start-end-radius: inherit; border-end-end-radius: inherit; }
 .run-summary-delivery > h2 { font-size: var(--text-meta); font-weight: 600; color: var(--muted); }
 .run-summary-delivery > p { font-size: var(--text-body); font-weight: 600; line-height: 1.4; }

@@ -187,8 +187,10 @@ async function clarificationSmoke(browser, base) {
     await page.getByText('Seçilen seçenek geçerli değil.', { exact: true }).waitFor()
     answerFailure = [409, 'The question changed.']
     const readsBefore = reads.length
+    const reloaded = page.waitForResponse(response => response.request().method() === 'GET' && /\/runs\/[^/]+$/.test(new URL(response.url()).pathname))
     await submit.click()
     await page.getByText('Soru değişti. Çalıştırmayı yenileyip güncel soruyu inceleyin.', { exact: true }).waitFor()
+    await reloaded
     assert.ok(reads.length > readsBefore)
 
     // The same answer keeps one request id across retries and posts the contract body.

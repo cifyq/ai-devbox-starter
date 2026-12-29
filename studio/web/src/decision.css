@@ -1,0 +1,34 @@
+/* One card for every decision the run asks of its owner: approval, agent question, correction choice. */
+.decision-card { display: grid; gap: var(--space-3); min-width: 0; margin-block: var(--space-3) var(--space-4); padding: var(--space-4) var(--space-5);
+  border: 1px solid var(--warning-border); border-inline-start: 4px solid var(--warning-ink); border-radius: var(--radius); background: var(--white); box-shadow: 0 1px 6px rgb(0 0 0 / .06); }
+.decision-card p { margin: 0; }
+.decision-header { display: flex; align-items: center; gap: var(--space-3); min-width: 0; }
+.decision-icon { display: grid; place-items: center; flex: none; width: 36px; height: 36px; border-radius: 50%; background: var(--warning-surface); color: var(--warning-ink); }
+.decision-heading { min-width: 0; }
+.decision-heading h2 { font-size: 1.0625rem; font-weight: 600; }
+.decision-asker { color: var(--muted); font-size: .875rem; overflow-wrap: anywhere; }
+.decision-context { display: grid; gap: var(--space-2); min-width: 0; padding: var(--space-3); border-radius: var(--radius); background: var(--secondary); }
+.decision-context h3 { font-size: .8125rem; font-weight: 600; color: var(--muted); margin-bottom: 2px; }
+.decision-summary { display: grid; justify-items: start; gap: 2px; }
+.decision-summary p[data-clamped] { display: -webkit-box; -webkit-line-clamp: 5; -webkit-box-orient: vertical; overflow: hidden; }
+.decision-evidence { display: flex; flex-wrap: wrap; align-items: center; gap: 4px var(--space-3); margin: 0; padding: 0; list-style: none; font-size: .875rem; }
+.decision-evidence li[data-failed] { color: var(--red-dot); font-weight: 600; }
+.decision-meta { color: var(--muted); font-size: .75rem; }
+.decision-body { display: grid; gap: var(--space-3); min-width: 0; }
+.decision-body label { display: grid; gap: 4px; max-width: 32rem; min-width: 0; }
+.decision-body textarea, .decision-body select { max-width: 100%; }
+.decision-actions { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr)); gap: var(--space-3); }
+.decision-choice { display: grid; align-content: start; justify-items: start; gap: 4px; min-width: 0; }
+.decision-choice > .button { max-width: 100%; white-space: normal; }
+.decision-consequence { color: var(--muted); font-size: .8125rem; line-height: 1.4; }
+.decision-note { color: var(--muted); font-size: .875rem; }
+.decision-options { display: grid; gap: var(--space-2); margin: 0; padding: 0; border: 0; min-width: 0; }
+@media (max-width: 580px) {
+  .decision-card { padding: var(--space-3); }
+  .decision-actions { grid-template-columns: minmax(0, 1fr); }
+  .decision-choice > .button { width: 100%; justify-content: center; }
+}
+.run-summary-progress .decision-card { width: 100%; margin: 0; }
+.decision-context > a { justify-self: start; }
+.decision-evidence li { display: inline-flex; align-items: center; padding: 2px var(--space-2); border: 1px solid var(--line); border-radius: 999px; background: var(--white); }
+.decision-evidence li a { min-height: 0; }

@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from 'react'
-import { Activity, ArrowDownToLine, ArrowLeft, ArrowRight, Check, CircleAlert, CircleCheck, CircleDot, CircleX, ExternalLink, LoaderCircle, History, Play, RotateCcw, Search, Square, X } from 'lucide-react'
+import { Activity, ArrowDownToLine, ArrowLeft, ArrowRight, CircleAlert, CircleCheck, CircleDot, CircleX, ExternalLink, LoaderCircle, History, Play, RotateCcw, Search, Square, Wrench } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { usesGitHubIssueTask, workflowRepository } from '@/lib/workflow-source'
 import type { Artifact, Bindings, ClarificationAnswer, ClarificationRecord, JiraIssuePreview, JiraPullRequest, Connection, CorrectionRecovery, Flow, GraphNode, Operation, Project, RepairEntry, Run, RunStatus, RunSummary, Source, Step, User } from './api'
+import { ApprovalDecision, DecisionCard, DecisionChoice } from './Decision'
 import { ClarificationHistory, ClarificationPanel, staleQuestionMessage } from './Clarification'
 import { clearAnswerDraft } from './form-drafts'
 import { DraftPullRequestNote } from './Continuity'
@@ -461,12 +462,9 @@ export function RunDetail({ project, user, runId, flows, connections, onConnecti
       {clarification && run.pendingNodeId && <ClarificationPanel key={`${run.id}:${run.pendingNodeId}:${clarification.round}:${clarification.gateToken}`}
         userId={user.id} runId={run.id} nodeId={run.pendingNodeId} gate={clarification} canAnswer={project.role === 'owner'} busy={action.busy}
         onCancel={() => setCancelDialog(true)} onAnswer={body => void action.act(() => answer(body))} />}
-      {run.status === 'waiting_approval' && !clarification && <section className="panel pending-panel"><h2>Onay gerekiyor</h2>
-        {textValue(pending?.config.prompt) && <p>{textValue(pending?.config.prompt)}</p>}
-        {correctionCycle && <p className="wrap-anywhere">Düzeltme turu {correctionCycle} · Git sürümü <code>{textValue(gate?.snapshot)}</code></p>}
-        {canAct && <ApprovalControls note={approvalNote} onNote={setApprovalNote} onDecide={approve}
-          disabled={action.busy || !run.pendingNodeId || Boolean(correctionCycle && !gateToken)} />}
-      </section>}
+      {run.status === 'waiting_approval' && !clarification && <ApprovalDecision node={pending} graph={graph} steps={steps} prompt={textValue(pending?.config.prompt)}
+        correctionCycle={correctionCycle} snapshot={textValue(gate?.snapshot)} runStep={run.pendingNodeId ?? ''} note={approvalNote} onNote={setApprovalNote}
+        onDecide={approve} canDecide={canAct} disabled={action.busy || !run.pendingNodeId || Boolean(correctionCycle && !gateToken)} />}
       {run.status === 'waiting_connection' && pinnedGrantProblem && <section className="panel pending-panel">
         <h2>Depo izni gerekiyor</h2>
         <p>{missingGrantMessage(gate?.purpose)}</p>
@@ -524,12 +522,24 @@ function CorrectionActions({ recovery, failedType, failedLabel, failureMessage, 
   const remainingAutomatic = recovery.canContinueAutomatically && recovery.nextRound !== undefined
     ? Math.max(0, correctionRoundLimit - recovery.nextRound + 1) : 0
 
-  return <div className="correction-actions">
-    {failedRole && <p className="run-summary-next">{awaitingCorrection ? 'Düzeltme gereken adım' : 'Başarısız adım'} · <strong>{failedRole}{failedLabel && failedLabel !== failedRole ? ` · ${failedLabel}` : ''}</strong></p>}
-    {failureMessage && <p className="run-summary-next">{failureMessage}</p>}
-    {recovery.canContinue && <p className="run-summary-next">Düzeltmeye devam et seçeneği saklanan kodla {recovery.nextRound === 1 ? 'ilk düzeltme turunu' : 'tek bir yeni turu'} başlatır. Kodlayıcı çalışır. Testler geçerse inceleyici sonucu değerlendirir.</p>}
-    {remainingAutomatic > 0 && <p className="run-summary-next">Otomatik devam ederseniz yayımlanmış sınır ({correctionRoundLimit} tur) içinde en fazla {remainingAutomatic} düzeltme turu daha çalışır.</p>}
-    {recovery.canRetryStep && <p className="run-summary-next">Başarısız adım aynı turda yeniden çağrılır. Adım başarılı olursa akış ilerler.</p>}
+  const failedStep = failedRole && <>{awaitingCorrection ? 'Düzeltme gereken adım' : 'Başarısız adım'}: <strong>{failedRole}{failedLabel && failedLabel !== failedRole ? ` · ${failedLabel}` : ''}</strong></>
+  const retryTone = recovery.canContinue ? 'secondary' : 'primary'
+  return <DecisionCard labelId="correction-title" icon={<Wrench size={20} />} title={awaitingCorrection ? 'Düzeltme için kararınız gerekiyor' : 'Nasıl devam edilsin?'}
+    asker={failedStep}
+    context={<>
+      {failureMessage && <p className="wrap-anywhere" style={{ whiteSpace: 'pre-wrap' }}>{failureMessage}</p>}
+      <a className="text-button" href={`#run-step-${encodeURIComponent(recovery.ownerId)}`}>Düzeltme geçmişini incele</a>
+    </>}
+    actions={<>
+      {recovery.canContinue && <DecisionChoice tone="primary" label="Düzeltmeye devam et" disabled={busy} onClick={() => onRecover('continue-correction', selected)}
+        consequence={`Saklanan kodla ${recovery.nextRound === 1 ? 'ilk düzeltme turunu' : 'tek bir yeni turu'} başlatır. Kodlayıcı çalışır; testler geçerse inceleyici sonucu değerlendirir.`} />}
+      {remainingAutomatic > 0 && <DecisionChoice tone="secondary" label="Otomatik devam et" disabled={busy} onClick={() => onRecover('continue-correction-automatic', selected)}
+        consequence={`Yayımlanmış sınır (${correctionRoundLimit} tur) içinde en fazla ${remainingAutomatic} düzeltme turu daha çalışır.`} />}
+      {recovery.canRetryStep && <DecisionChoice tone={retryTone} label="Başarısız adımı yeniden dene" disabled={busy}
+        onClick={() => onRecover('retry-correction-step', canSwitchForRetry ? selected : undefined)}
+        consequence="Başarısız adım aynı turda yeniden çağrılır. Başarılı olursa akış ilerler." />}
+    </>}
+    note="Ek çağrılar sağlayıcı kullanımını artırabilir. Teslimat için testlerin ve incelemenin başarılı olması gerekir.">
     {connections.length > 0 && (recovery.canContinue || canSwitchForRetry) && <label>Kodlayıcı bağlantısı (isteğe bağlı)
       <select value={selected ?? ''} disabled={busy} onChange={event => setConnectionId(event.target.value)}>
         <option value="">Mevcut kodlayıcıyı kullan</option>
@@ -537,29 +547,7 @@ function CorrectionActions({ recovery, failedType, failedLabel, failureMessage, 
       </select>
       {recovery.canRetryStep && !canSwitchForRetry && <span className="muted text-sm">Bu seçim yeni düzeltme turunun kodlayıcısına uygulanır.</span>}
     </label>}
-    <div className="button-row">
-      {recovery.canContinue && <button type="button" className="button primary" disabled={busy}
-        onClick={() => onRecover('continue-correction', selected)}>Düzeltmeye devam et</button>}
-      {remainingAutomatic > 0 && <button type="button" className="button secondary" disabled={busy}
-        onClick={() => onRecover('continue-correction-automatic', selected)}>Otomatik devam et</button>}
-      {recovery.canRetryStep && <button type="button" className={`button ${recovery.canContinue ? 'secondary' : 'primary'}`} disabled={busy}
-        onClick={() => onRecover('retry-correction-step', canSwitchForRetry ? selected : undefined)}>Başarısız adımı yeniden dene</button>}
-    </div>
-    <p className="run-summary-next">Ek çağrılar sağlayıcı kullanımını artırabilir. Teslimat için testlerin ve incelemenin başarılı olması gerekir.</p>
-    <a className="text-button" href={`#run-step-${encodeURIComponent(recovery.ownerId)}`}>Düzeltme geçmişini incele</a>
-  </div>
-}
-
-function ApprovalControls({ note, onNote, onDecide, disabled }: {
-  note: string; onNote: (value: string) => void; onDecide: (approved: boolean) => void; disabled: boolean
-}) {
-  return <div className="stack-compact">
-    <label>Karar notu (isteğe bağlı)<textarea rows={2} value={note} onChange={event => onNote(event.target.value)} /></label>
-    <div className="button-row">
-      <button type="button" className="button primary" disabled={disabled} onClick={() => onDecide(true)}><Check size={17} /> Onayla</button>
-      <button type="button" className="button secondary" disabled={disabled} onClick={() => onDecide(false)}><X size={17} /> Reddet</button>
-    </div>
-  </div>
+  </DecisionCard>
 }
 
 function formatOutput(value: unknown) { return typeof value === 'string' ? value : JSON.stringify(value, null, 2) ?? '—' }
@@ -698,7 +686,7 @@ function Evidence({ output, delivery, source }: { output: unknown; delivery?: bo
   const deployed = textValue(record?.mergeSnapshot) || textValue(record?.revision)
   const url = URL.canParse(textValue(record?.url)) ? new URL(textValue(record?.url)) : undefined
   const providerLink = !delivery && url?.protocol === 'https:' && !url.username && !url.password ? url.href : undefined
-  const review = record?.verdict === 'request_changes' ? 'Değişiklik istendi' : record?.verdict === 'approve' ? 'Onay kararı' : undefined
+  const review = record?.verdict === 'request_changes' ? 'İnceleme: değişiklik istendi' : record?.verdict === 'approve' ? 'İnceleme: onaylandı' : undefined
   const mergeState = record?.mergeState === 'merged' ? 'Birleştirildi'
     : record?.mergeState === 'pending' ? 'Sağlayıcı denetimleri bekleniyor'
     : record?.mergeState === 'blocked' ? 'Birleştirme engellendi' : undefined

@@ -1,5 +1,6 @@
 import { useState } from 'react'
-import { Check, X } from 'lucide-react'
+import { Check, MessageSquareText, X } from 'lucide-react'
+import { DecisionCard, DecisionChoice } from './Decision'
 import { displayDate, newRequestId } from './api'
 import type { ClarificationAnswer, ClarificationRecord } from './api'
 import { readAnswerDraft, saveAnswerDraft } from './form-drafts'
@@ -34,32 +35,40 @@ export function ClarificationPanel({ userId, runId, nodeId, gate, canAnswer, bus
   // The request id is created once per answer form and survives a reload, so a repeated submit is the same answer.
   const [requestId] = useState(() => stored?.requestId && stored.gateToken === gate.gateToken ? stored.requestId : newRequestId())
 
+  const consequence = repair && chosen === 'skip-finding' ? 'Bulgular düzeltilmeden kaydedilir ve akış teslime doğru devam eder.'
+    : repair && chosen === 'explain' ? 'Kodlayıcı açıklamanızla düzeltmeyi yeniden dener.'
+    : ready ? 'Kodlayıcı yanıtınızla kaldığı yerden devam eder.'
+    : gate.options.length ? 'Bir seçenek seçin; kodlayıcı buna göre devam eder.' : 'Yanıtınızı yazın; kodlayıcı buna göre devam eder.'
+
   function remember(next: { optionId?: string; text: string }) {
     saveAnswerDraft(userId, runId, nodeId, gate.round, { ...next, requestId, gateToken: gate.gateToken })
   }
 
-  return <section className="panel pending-panel" aria-labelledby="clarification-title">
-    <h2 id="clarification-title">Ajanın sorusu</h2>
-    <p className="muted">Kodlayıcı devam etmeden önce bir karar bekliyor (Tur {gate.round}/{gate.maxRounds}).</p>
-    {gate.questionSource === 'cannot_implement' && <p className="muted" data-testid="clarification-cannot-implement">Kodlayıcı görevi bu haliyle uygulayamadı; seçiminize göre devam edecek.</p>}
-    {repair && <p className="muted" data-testid="clarification-repair-note">Kodlayıcı inceleme düzeltmesini yapamadı (düzeltme turu {gate.correctionRound ?? '?'}). Bulguları atlayıp teslime devam edebilir ya da nasıl düzeltileceğini açıklayabilirsiniz.</p>}
-    {unsupported && <p className="muted" data-testid="clarification-unsupported">Rapor yalnızca öneridir ve bu çalıştırmada uygulanmaz. İşlemi raporu inceleyerek kendiniz yapabilir, ardından çalıştırmayı iptal edebilirsiniz.</p>}
-    <p className="wrap-anywhere clarification-question" style={plain} data-testid="clarification-question">{gate.question}</p>
-    {unsupported && gate.report && <section aria-label="Kodlayıcının raporu" className="clarification-report" data-testid="clarification-report">
-      <h3>Kodlayıcının raporu</h3>
-      <p className="wrap-anywhere" style={plain}>{gate.report}</p>
-    </section>}
-    {repair && gate.findings.length > 0 && <section aria-label="İnceleme bulguları" className="clarification-report" data-testid="clarification-findings">
-      <h3>İnceleme bulguları</h3>
-      <ul className="stack-compact">{gate.findings.map((finding, index) => <li key={index} className="wrap-anywhere" style={plain}>{finding}</li>)}</ul>
-    </section>}
-    {canAnswer ? <form className="stack-compact" onSubmit={event => {
+  const unsupportedReport = unsupported && gate.report
+  return <DecisionCard labelId="clarification-title" icon={<MessageSquareText size={20} />} title="Ajanın sorusu"
+    asker={`Kodlayıcı devam etmeden önce bir karar bekliyor (Tur ${gate.round}/${gate.maxRounds}).`}
+    context={<>
+      {gate.questionSource === 'cannot_implement' && <p className="muted" data-testid="clarification-cannot-implement">Kodlayıcı görevi bu haliyle uygulayamadı; seçiminize göre devam edecek.</p>}
+      {repair && <p className="muted" data-testid="clarification-repair-note">Kodlayıcı inceleme düzeltmesini yapamadı (düzeltme turu {gate.correctionRound ?? '?'}). Bulguları atlayıp teslime devam edebilir ya da nasıl düzeltileceğini açıklayabilirsiniz.</p>}
+      {unsupported && <p className="muted" data-testid="clarification-unsupported">Rapor yalnızca öneridir ve bu çalıştırmada uygulanmaz. İşlemi raporu inceleyerek kendiniz yapabilir, ardından çalıştırmayı iptal edebilirsiniz.</p>}
+      <p className="wrap-anywhere clarification-question" style={plain} data-testid="clarification-question">{gate.question}</p>
+      {unsupportedReport && <section aria-label="Kodlayıcının raporu" className="clarification-report" data-testid="clarification-report">
+        <h3>Kodlayıcının raporu</h3>
+        <p className="wrap-anywhere" style={plain}>{gate.report}</p>
+      </section>}
+      {repair && gate.findings.length > 0 && <section aria-label="İnceleme bulguları" className="clarification-report" data-testid="clarification-findings">
+        <h3>İnceleme bulguları</h3>
+        <ul className="stack-compact">{gate.findings.map((finding, index) => <li key={index} className="wrap-anywhere" style={plain}>{finding}</li>)}</ul>
+      </section>}
+    </>}
+    note={!canAnswer && 'Yalnızca proje sahipleri yanıt verebilir.'}>
+    {canAnswer && <form className="decision-body" onSubmit={event => {
       event.preventDefault()
       if (!ready || busy) return
       onAnswer({ requestId, nodeId, gateToken: gate.gateToken, round: gate.round,
         ...(chosen ? { optionId: chosen } : {}), ...(gate.allowFreeText && trimmed ? { text: trimmed } : {}) })
     }}>
-      {gate.options.length > 0 && <fieldset className="stack-compact clarification-options" disabled={busy}>
+      {gate.options.length > 0 && <fieldset className="decision-options clarification-options" disabled={busy}>
         <legend className="sr-only">Seçenekler</legend>
         {gate.options.map(option => <label key={option.id} className="delivery-card" data-selected={optionId === option.id ? 'true' : undefined}>
           <input type="radio" name="clarification-option" checked={optionId === option.id}
@@ -73,12 +82,14 @@ export function ClarificationPanel({ userId, runId, nodeId, gate, canAnswer, bus
           placeholder={repair ? 'Kodlayıcı bu düzeltmeyi nasıl yapmalı?' : 'Seçeneklerde olmayan bir yanıtı yazın'} value={text}
           onChange={event => { setText(event.target.value); remember({ optionId, text: event.target.value }) }} /></label>}
       {repair && optionId === 'skip-finding' && <p className="muted" data-testid="clarification-skip-hint">Atlanan bulgular çalıştırma kaydında ve çekme isteği açıklamasında gösterilir.</p>}
-      <div className="button-row">
-        <button type="submit" className="button primary" disabled={busy || !ready}><Check size={17} aria-hidden="true" /> Yanıtla ve devam et</button>
-        <button type="button" className="button secondary" disabled={busy} onClick={onCancel}><X size={17} aria-hidden="true" /> Çalıştırmayı iptal et</button>
+      <div className="decision-actions">
+        <DecisionChoice type="submit" tone="primary" icon={<Check size={17} aria-hidden="true" />} label="Yanıtla ve devam et" disabled={busy || !ready}
+          consequence={consequence} />
+        <DecisionChoice tone="secondary" icon={<X size={17} aria-hidden="true" />} label="Çalıştırmayı iptal et" disabled={busy} onClick={onCancel}
+          consequence="Çalıştırma iptal edilir. Tamamlanan adımlar geçmişte kalır." />
       </div>
-    </form> : <p className="muted">Yalnızca proje sahipleri yanıt verebilir.</p>}
-  </section>
+    </form>}
+  </DecisionCard>
 }
 
 /** Answered questions of one coder step, oldest first. */
