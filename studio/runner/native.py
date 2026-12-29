@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 
 sys.path[:0] = ["/opt/studio", "/usr/local/share/devbox-agent-toolkit"]
 
@@ -182,6 +183,91 @@ def call_usage(cli, stdout, millis):
     return usage
 
 
+REASON_LIMIT = 300
+_TOKEN_LIKE = re.compile(
+    r"(?i)\b(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}|\b(?:sk|pk|rk|ghp|gho|ghu|ghs|github_pat|xox[a-z]|AKIA)[A-Za-z0-9_-]{8,}"
+    r"|\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_.-]+|\b[A-Za-z0-9_+/=-]{32,}")
+
+
+_ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_ERROR_LINE = re.compile(r"(?i)\b(?:error|failed|failure|denied|forbidden|unauthori[sz]ed|limit|quota|exceeded|timed? ?out|timeout"
+                         r"|unavailable|refused|reset|overloaded|rate|billing|credit|network|connect\w*|ETIMEDOUT|ECONN\w*)\b")
+_TIMEOUT = re.compile(r"timed out(?: after (\d+(?:\.\d+)?)\s*s)?", re.I)
+
+
+def clean_reason(message):
+    message = _ANSI.sub("", message)
+    message = "".join("\ufffd" if unicodedata.category(ch) == "Cs" else " " if ch in "\t\n\r" else ch for ch in message
+                      if ch in "\t\n\r" or unicodedata.category(ch) not in ("Cc", "Cf"))
+    return " ".join(message.split())
+
+
+def _events(output):
+    for line in output.splitlines():
+        try:
+            event = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(event, dict):
+            yield event
+
+
+def failure_reason(cli, exc, outputs, diagnostics, secrets):
+    """Short, redacted cause taken from the CLI's own output, or None; never raises."""
+    try:
+        return _failure_reason(cli, exc, outputs, diagnostics, secrets)
+    except Exception:
+        return None
+
+
+def _failure_reason(cli, exc, outputs, diagnostics, secrets):
+    if cli not in ("codex", "claude"):
+        return None
+    message = None
+    for output in outputs:
+        for event in reversed(list(_events(output))):
+            error = event.get("error")
+            if cli == "codex" and event.get("type") == "turn.failed" and isinstance(error, dict):
+                candidate = error.get("message")
+            elif cli == "codex" and event.get("type") == "error":
+                candidate = event.get("message")
+            elif cli == "claude" and event.get("type") == "result" and event.get("is_error") is True:
+                candidate = event.get("result") if isinstance(event.get("result"), str) else error
+                if isinstance(candidate, dict):
+                    candidate = candidate.get("message")
+            else:
+                continue
+            if isinstance(candidate, str) and candidate.strip():
+                message = candidate
+                break
+        if message:
+            break
+    if message is None:
+        timeout = exc.timeout if isinstance(exc, subprocess.TimeoutExpired) else None
+        found = _TIMEOUT.search(str(exc)) if timeout is None else None
+        if timeout is not None or found:
+            seconds = timeout if timeout is not None else found.group(1)
+            message = f"timed out after {seconds}s" if seconds is not None else "timed out"
+    if message is None:
+        lines = [line.strip() for text in diagnostics for line in text.splitlines() if _ERROR_LINE.search(line)]
+        message = lines[-1] if lines else None
+    if message is None:
+        return None
+    try:
+        nested = json.loads(message)
+        inner = nested.get("error", nested) if isinstance(nested, dict) else None
+        inner = inner.get("message") if isinstance(inner, dict) else inner
+        if isinstance(inner, str) and inner.strip():
+            message = inner
+    except (ValueError, RecursionError):
+        pass
+    message = clean_reason(redact(message, secrets))
+    message = _TOKEN_LIKE.sub("[redacted]", redact(message, secrets))
+    if len(message) > REASON_LIMIT:
+        message = message[:REASON_LIMIT - 1].rstrip() + "\u2026"
+    return message or None
+
+
 def native_turn(cli, payload, usage=None):
     conn = payload["connection"]
     model = payload.get("model")
@@ -199,6 +285,7 @@ def native_turn(cli, payload, usage=None):
         os.chdir(home)
         os.environ.update(HOME=str(home), XDG_CONFIG_HOME=str(home / ".config"), XDG_CACHE_HOME=str(home / ".cache"))
         auth_rejected = False
+        failure = None
         try:
             setup(cli, conn, model, home, account)
             if cli == "copilot" and not conn.get("endpoint"):
@@ -223,7 +310,9 @@ def native_turn(cli, payload, usage=None):
                     raise MissingConnection("copilot rejected the selected connection.") from None
             if not any(path.exists() for path in transcript) and "manual" in str(exc).lower():
                 raise JobError(f"{cli} could not verify its isolated profile. Check the installed CLI and connection settings.") from None
-            raise JobError(f"{cli} did not complete its native turn. Check the CLI connection and model.") from None
+            stderr_logs = [path.read_bytes()[-65_536:].decode(errors="replace") for path in transcript[1::2]
+                           if path.is_file() and (not codex_advisory or path.stat().st_size <= 65_536)]
+            failure = (exc, outputs, stderr_logs)
         finally:
             if account:
                 try:
@@ -236,6 +325,12 @@ def native_turn(cli, payload, usage=None):
                     if codex_advisory and not auth_rejected:
                         raise JobError("The device account could not be verified after the native turn. Its outcome is uncertain.") from None
                     raise MissingConnection(f"Reconnect the personal {cli} device account.") from None
+        if failure is not None:
+            # Built after the refresh so rotated device-account secrets are redacted too.
+            reason = failure_reason(cli, *failure, redaction_values([conn] + [{"secret": v} for v in private_secrets]))
+            if reason:
+                raise JobError(f"{cli} did not complete its native turn: {reason}")
+            raise JobError(f"{cli} did not complete its native turn. Check the CLI connection and model.")
         if len(reply.encode()) > ARTIFACT_LIMIT:
             raise JobError(f"{cli} returned more text than Studio can retain.")
         secrets = redaction_values([conn] + [{"secret": value} for value in private_secrets])
