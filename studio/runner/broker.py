@@ -21,6 +21,7 @@ from urllib.parse import urlsplit
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import packages
 from accounts import Accounts
 from common import (
     CODEX_ONLY_COUNCIL, JOB_NODES, MCP_DEFAULT_TARGETS, MCP_PROVIDERS, NATIVE, PROFILE_NODES, REQUEST_LIMIT, RESULT_LIMIT,
@@ -256,7 +257,8 @@ def agent_context(value):
     return files
 
 
-def job_arguments(name, namespace, network, *, volume=None, writable=False, account_mount=None, agent=False):
+def job_arguments(name, namespace, network, *, volume=None, writable=False, account_mount=None, agent=False,
+                  package_volume=None, package_writable=False):
     args = ["create", "--rm", "--interactive", "--init", "--name", name, "--network", network, *HARDENING,
             "--pids-limit", "512" if agent else "256", "--cpus", "2", "--memory", "4g" if agent else "3g",
             "--memory-swap", "4g" if agent else "3g", "--log-driver", "none",
@@ -268,6 +270,8 @@ def job_arguments(name, namespace, network, *, volume=None, writable=False, acco
         args.extend(("--mount", f"type=volume,source={volume},target=/state" + ("" if writable else ",readonly")))
     if account_mount:
         args.extend(("--mount", account_mount))
+    if package_volume:
+        args.extend(("--mount", f"type=volume,source={package_volume},target=/packages" + ("" if package_writable else ",readonly")))
     return args
 
 
@@ -292,6 +296,7 @@ class Broker:
         self.imports = os.environ.get("STUDIO_LOCAL_SOURCE_ROOT", "/imports")
         self.git_origins = allowed_origins(os.environ.get("STUDIO_GIT_TARGETS", "https://github.com,https://dev.azure.com"))
         self.http_origins = allowed_origins(os.environ.get("STUDIO_HTTP_TARGETS", ""))
+        self.registries = packages.parse_registries(os.environ.get("STUDIO_PACKAGE_REGISTRIES", packages.DEFAULT_REGISTRIES))
         self.mcp_origins = self.http_origins | allowed_origins(os.environ.get("STUDIO_MCP_TARGETS", MCP_DEFAULT_TARGETS))
         self.timeout = int(os.environ.get("STUDIO_JOB_TIMEOUT_SECONDS", "1200"))
         if not 10 <= self.timeout <= 3600:
@@ -303,6 +308,7 @@ class Broker:
         self.stopping = threading.Event()
         self.agent_check = threading.Lock()
         self.agent_ready = False
+        self.networks_ready = False
         self.accounts = Accounts(docker, DOCKER, self.image, self.namespace)
         self.reconcile()
         self.accounts.reconcile()
@@ -331,6 +337,9 @@ class Broker:
     def volume_name(self, project, run):
         return f"studio-run-{self.storage_key(project, run)[:48]}"
 
+    def package_volume_name(self, project, run):
+        return f"studio-packages-{self.storage_key(project, run)[:48]}"
+
     def volume_lock(self, project, run):
         digest = self.storage_key(project, run)
         return self.locks[int(digest[:2], 16) % len(self.locks)]
@@ -340,15 +349,21 @@ class Broker:
         return f"{run}\0staging\0{cycle}"
 
     def run_volume_exists(self, volume):
+        return self.volume_exists(volume, "devbox.studio.run", "run")
+
+    def package_volume_exists(self, volume):
+        return self.volume_exists(volume, "devbox.studio.packages", "package")
+
+    def volume_exists(self, volume, label, kind):
         existing = docker("volume", "inspect", "--format", "{{json .Labels}}", volume, check=False, timeout=10)
         if existing.returncode:
             if existing.stderr.strip().endswith(f"get {volume}: no such volume".encode()):
                 return False
             existing.check_returncode()
         labels = json.loads(existing.stdout)
-        if (not isinstance(labels, dict) or labels.get("devbox.studio.run") != "true" or
+        if (not isinstance(labels, dict) or labels.get(label) != "true" or
                 labels.get("devbox.studio.deployment") != self.namespace):
-            raise JobError("The run volume does not belong to this deployment.")
+            raise JobError(f"The {kind} volume does not belong to this deployment.")
         return True
 
     def release_run_volumes(self, request, disconnected=lambda: False):
@@ -360,12 +375,13 @@ class Broker:
         cancelled = lambda: self.stopping.is_set() or disconnected()
         for storage_run in (run, self.staging_storage_run(run, 1), self.staging_storage_run(run, 2)):
             with acquired(self.volume_lock(project, storage_run), cancelled):
-                volume = self.volume_name(project, storage_run)
-                if not self.run_volume_exists(volume):
-                    continue
-                check_active(cancelled)
-                # Docker refuses to remove a volume referenced by a container, including one from another broker process.
-                docker("volume", "rm", volume, timeout=10)
+                for volume, exists in ((self.volume_name(project, storage_run), self.run_volume_exists),
+                                       (self.package_volume_name(project, storage_run), self.package_volume_exists)):
+                    if not exists(volume):
+                        continue
+                    check_active(cancelled)
+                    # Docker refuses to remove a volume referenced by a container, including one from another broker process.
+                    docker("volume", "rm", volume, timeout=10)
 
     def authorize(self, header):
         return hmac.compare_digest(header.encode(), b"Bearer " + self.token.encode())
@@ -517,6 +533,8 @@ class Broker:
                 raise JobError("A delivery cannot carry both a GitHub issue and a tracker task.")
             payload["trackerTask"] = {"provider": "jira", "key": tracker_task_key(request["trackerTask"])}
         payload |= forwarded_context(request, node_type)
+        if node_type == "coder" and self.registries:
+            payload["packageRegistries"] = list(self.registries)
         if repair is not None:
             payload["repair"] = repair
         if expected_local_revision is not None:
@@ -580,13 +598,31 @@ class Broker:
                 if initialized is not None:
                     return initialized
                 offline_test = node_type == "test" and config.get("recipe") == "project"
-                if agent_mode:
+                restored = package_volume = None
+                if node_type == "test" and config.get("recipe") in packages.RESTORE_RECIPES and self.registries:
+                    restored = self.restore_packages(source, volume, project, storage_run, cancelled)
+                    if restored["status"] == "succeeded" and restored["output"]["packageRestore"]["status"] == "restored":
+                        # Tests consume the restored cache offline and read-only.
+                        package_volume = self.package_volume_name(project, storage_run)
+                        payload["packageCache"] = True
+                if restored is not None and restored["status"] != "succeeded":
+                    result = restored
+                    if isinstance(result["output"].get("packageRestore"), dict):
+                        result["output"]["packageRestore"]["testsOffline"] = False
+                elif agent_mode:
                     result = self.agent_coder(request, payload, config, grants, volume, mount, repair, cancelled)
                 else:
                     result = self.job(payload, volume=volume, writable=merge_delivery and not recheck_merge or node_type in {"council", "coder", "reviewer"},
-                                      account_mount=mount, network="none" if offline_test else "bridge", cancelled=cancelled)
-                if node_type == "test" and config.get("recipe") == "weatherforecast" and result["status"] == "succeeded":
-                    result = self.supplement_weatherforecast(result, payload, volume, cancelled)
+                                      account_mount=mount, network="none" if offline_test else "bridge", cancelled=cancelled,
+                                      package_volume=package_volume)
+                if (node_type == "test" and config.get("recipe") == "weatherforecast" and result["status"] == "succeeded"
+                        and result is not restored):
+                    result = self.supplement_weatherforecast(result, payload, volume, cancelled, package_volume)
+                if restored is not None and result is not restored and "packageRestore" in restored["output"]:
+                    # The cache is consumed offline only by a project test (network none).
+                    result["output"]["packageRestore"] = dict(restored["output"]["packageRestore"], testsOffline=offline_test)
+                    if restored["output"]["packageRestore"]["status"] == "restored":
+                        result["output"]["artifacts"] = result["output"]["artifacts"] + restored["output"]["artifacts"]
             if profile_role and result["status"] == "waiting_connection":
                 result["output"]["connectionScope"] = "profile"
             if node_type == "test" and result["status"] in {"succeeded", "failed"} and result["output"].get("snapshot"):
@@ -606,14 +642,11 @@ class Broker:
         conn = {key: grants[0][key] for key in ("id", "name", "provider", "endpoint", "secret", "authMode", "scope")
                 if key in grants[0]}
         limits = agent_limits(config)
-        hosts = agent_hosts(cli, conn, self.http_origins)
+        hosts = agent_hosts(cli, conn, self.http_origins) + packages.registry_hosts(self.registries)
         session = {"operation": "agent_session", "cli": cli, "connection": conn, "model": config.get("model"),
                    "limits": limits, "expectedSnapshot": repair["expectedSnapshot"] if repair else None,
                    "context": agent_context(request.get("agentContext")), "proxy": AGENT_PROXY,
                    "task": {key: value for key, value in payload.items() if key != "connections"}}
-        key = uuid.uuid4().hex
-        network, sidecar = f"studio-agent-{key}", f"studio-egress-{key}"
-        label = ["--label", AGENT_LABEL, "--label", f"devbox.studio.deployment={self.namespace}"]
         secrets = redaction_values([conn])
         account_key = identity = tampered = None
         if mount:
@@ -627,17 +660,10 @@ class Broker:
             if not connected or identity is None:
                 raise MissingConnection(f"Reconnect the personal {cli} device account.")
         try:
-            check_active(cancelled)
-            docker("network", "create", "--internal", "--driver", "bridge", *label, network)
-            options, command = egress_arguments(sidecar, self.namespace, hosts)
-            docker(*options, self.image, *command)
-            docker("network", "connect", "--alias", AGENT_PROXY["host"], network, sidecar)
-            docker("start", sidecar)
-            session_result = self.job(session, volume=volume, writable=False, network=network, account_mount=mount,
-                                      cancelled=cancelled, agent_seconds=limits["timeoutSeconds"])
+            with self.egress_network(hosts, cancelled) as network:
+                session_result = self.job(session, volume=volume, writable=False, network=network, account_mount=mount,
+                                          cancelled=cancelled, agent_seconds=limits["timeoutSeconds"])
         finally:
-            docker("container", "rm", "--force", sidecar, check=False)
-            docker("network", "rm", network, check=False)
             if account_key is not None:
                 tampered = self.check_account_after_session(account_key, cli, identity)
         if tampered:
@@ -648,6 +674,38 @@ class Broker:
         # The trusted importer reads the same account read-only so it can withhold the real device tokens.
         return self.job(dict(payload, agentResult=output["agentResult"]), volume=volume, writable=True, network="none",
                         account_mount=f"{mount},readonly" if mount else None, cancelled=cancelled)
+
+    @contextmanager
+    def egress_network(self, hosts, cancelled):
+        """An internal network whose only exit is a CONNECT-only sidecar for hosts; both are removed on exit."""
+        key = uuid.uuid4().hex
+        network, sidecar = f"studio-agent-{key}", f"studio-egress-{key}"
+        label = ["--label", AGENT_LABEL, "--label", f"devbox.studio.deployment={self.namespace}"]
+        try:
+            check_active(cancelled)
+            docker("network", "create", "--internal", "--driver", "bridge", *label, network)
+            options, command = egress_arguments(sidecar, self.namespace, hosts)
+            docker(*options, self.image, *command)
+            docker("network", "connect", "--alias", AGENT_PROXY["host"], network, sidecar)
+            docker("start", sidecar)
+            yield network
+        finally:
+            docker("container", "rm", "--force", sidecar, check=False)
+            docker("network", "rm", network, check=False)
+
+    def restore_packages(self, source, volume, project, storage_run, cancelled):
+        """Fenced restore phase: registry-only egress, read-only /state, the run's package volume writable, no credentials."""
+        self.require_internal_networks()
+        package = self.package_volume_name(project, storage_run)
+        if not self.package_volume_exists(package):
+            check_active(cancelled)
+            docker("volume", "create", "--driver", "local", "--label", "devbox.studio.packages=true",
+                   "--label", f"devbox.studio.deployment={self.namespace}", package)
+        request = {"operation": "restore_packages", "source": source, "registries": list(self.registries),
+                   "proxy": AGENT_PROXY, "connections": []}
+        with self.egress_network(packages.registry_hosts(self.registries), cancelled) as network:
+            return self.job(request, volume=volume, writable=False, network=network, cancelled=cancelled,
+                            package_volume=package, package_writable=True)
 
     def check_account_after_session(self, key, provider, identity):
         """None when the account is as before. The volume is dropped (the owner reconnects) only on positive evidence of
@@ -662,27 +720,38 @@ class Broker:
         self.accounts.invalidate(key)
         return f"The agent session changed the personal {provider} device account. Reconnect it and run the step again."
 
+    def check_internal_networks(self, purpose):
+        if self.networks_ready:
+            return
+        version = docker("version", "--format", "{{.Server.Version}}").stdout.decode()
+        if not docker_version_allows_internal_networks(version):
+            raise JobError(f"{purpose} requires Docker Engine 26.0.0, 25.0.4 or 23.0.11 or later (CVE-2024-29018).")
+        self.networks_ready = True
+
+    def require_internal_networks(self):
+        """Once per broker start: a Docker engine whose internal networks are safe (package restore needs no importer)."""
+        with self.agent_check:
+            self.check_internal_networks("Package restore")
+
     def require_agent_support(self):
         """Once per broker start: a Docker engine whose internal networks are safe, and a job image with the importer."""
         with self.agent_check:
             if self.agent_ready:
                 return
-            version = docker("version", "--format", "{{.Server.Version}}").stdout.decode()
-            if not docker_version_allows_internal_networks(version):
-                raise JobError("Agent execution requires Docker Engine 26.0.0, 25.0.4 or 23.0.11 or later (CVE-2024-29018).")
+            self.check_internal_networks("Agent execution")
             probe = docker("run", "--rm", "--network", "none", "--entrypoint", "/usr/bin/python3", self.image,
                            "-IB", "-c", IMPORTER_CHECK, check=False, timeout=120)
             if probe.returncode:
                 raise JobError("This Studio build cannot import agent results yet.")
             self.agent_ready = True
 
-    def supplement_weatherforecast(self, baseline, payload, volume, cancelled):
+    def supplement_weatherforecast(self, baseline, payload, volume, cancelled, package_volume=None):
         initial = baseline["output"]
         revision = initial.get("snapshot")
         if not isinstance(revision, str) or not SNAPSHOT_ID.fullmatch(revision):
             return outcome("failed", "The WeatherForecast check did not identify its Git snapshot.")
         supplemental = self.job(dict(payload, operation="supplement_weatherforecast"),
-                                volume=volume, network="none", cancelled=cancelled)
+                                volume=volume, network="none", cancelled=cancelled, package_volume=package_volume)
         extra = supplemental["output"]
         if extra.get("snapshot") != revision:
             return outcome("failed", "The supplemental WeatherForecast test did not verify the same Git snapshot.")
@@ -779,7 +848,8 @@ class Broker:
         return None
 
     def job(self, payload, *, volume=None, writable=False, transfer=None, network="bridge",
-            account_mount=None, cancelled=lambda: False, deadline=None, agent_seconds=None):
+            account_mount=None, cancelled=lambda: False, deadline=None, agent_seconds=None,
+            package_volume=None, package_writable=False):
         """agent_seconds marks an agent session container: its own entrypoint, limits and time budget, raw result."""
         if transfer is None:
             with tempfile.TemporaryFile() as source:
@@ -787,7 +857,8 @@ class Broker:
                 source.seek(0)
                 result = self.job(payload, volume=volume, writable=writable, transfer=source, network=network,
                                   account_mount=account_mount, cancelled=cancelled, deadline=deadline,
-                                  agent_seconds=agent_seconds)
+                                  agent_seconds=agent_seconds, package_volume=package_volume,
+                                  package_writable=package_writable)
             if agent_seconds is not None:
                 # The patch is compared with credentials by the trusted importer; redacting here would rewrite it.
                 return result
@@ -795,7 +866,8 @@ class Broker:
 
         name = f"studio-job-{uuid.uuid4().hex}"
         args = job_arguments(name, self.namespace, network, volume=volume, writable=writable,
-                             account_mount=account_mount, agent=agent_seconds is not None)
+                             account_mount=account_mount, agent=agent_seconds is not None,
+                             package_volume=package_volume, package_writable=package_writable)
         command = ["-IB", "/opt/studio/agent_job.py"] if agent_seconds is not None else []
         try:
             check_active(cancelled)

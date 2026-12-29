@@ -42,8 +42,9 @@ BASE_ENVIRONMENT = {
     "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
 }
 # The job image's .NET SDK lives in /opt/dotnet, like in prompt-mode verification (roles.ENVIRONMENT); the other
-# toolchains (node, npm, python3, cargo) are on the PATH above. Restore needs a package source: only the model host is
-# reachable, so packages that are not in the SDK itself cannot be restored.
+# toolchains (node, npm, python3, cargo) are on the PATH above. NuGet packages restore through the proxy when the
+# runner allows the nuget registry (STUDIO_PACKAGE_REGISTRIES, hosts in packages.py); otherwise only the model host is
+# reachable and packages that are not in the SDK itself cannot be restored.
 DOTNET_ENVIRONMENT = {"DOTNET_ROOT": "/opt/dotnet", "DOTNET_CLI_TELEMETRY_OPTOUT": "1", "DOTNET_NOLOGO": "1",
                       "DOTNET_SKIP_FIRST_TIME_EXPERIENCE": "1",
                       "DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE": "1",

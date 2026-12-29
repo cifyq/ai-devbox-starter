@@ -53,6 +53,13 @@ class Allowlist(unittest.TestCase):
         self.assertEqual({"fd00::5": {"port": 8443, "private": True}, "fd00::6": {"port": 443, "private": True}}, allowed)
         self.assertEqual(("fd00::5", 8443), egress.parse_target("CONNECT [fd00::5]:8443 HTTP/1.1"))
 
+    def test_registry_hosts_are_443_only_public_only_and_exact(self):
+        registry = egress.parse_allowlist(["api.nuget.org", "globalcdn.nuget.org"])
+        self.assertEqual([PUBLIC], self.authorize("api.nuget.org", 443, [PUBLIC], registry))
+        self.refused("api.nuget.org", 443, ["10.0.0.8"], 403, registry)
+        self.refused("api.nuget.org", 80, [PUBLIC], 403, registry)
+        self.refused("registry.npmjs.org", 443, [PUBLIC], 403, registry)
+
     def test_an_unresolvable_host_is_a_bad_gateway(self):
         with patch("egress.socket.getaddrinfo", side_effect=socket.gaierror):
             with self.assertRaises(egress.Refused) as caught:

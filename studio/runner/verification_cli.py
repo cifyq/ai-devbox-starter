@@ -6,6 +6,7 @@ trusted coder job uses, so a passing result here predicts the preflight; the tru
 
 import argparse
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -16,6 +17,9 @@ sys.path[:0] = ["/opt/studio"]
 import verification
 from common import JobError
 
+# The agent session's own home, cache and proxy settings; the fixed job environment has none of them.
+SESSION_VARIABLES = ("HOME", "TMPDIR", "DOTNET_CLI_HOME", "NUGET_PACKAGES", "CARGO_HOME",
+                     "HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy")
 CHECK_SECONDS = 300
 TOTAL_SECONDS = 900
 
@@ -26,6 +30,8 @@ def validate(directory):
 
 def run_checks(directory, checks, deadline=None):
     from job import run_command, tail
+    from roles import ENVIRONMENT
+    env = dict(ENVIRONMENT, **{name: os.environ[name] for name in SESSION_VARIABLES if name in os.environ})
     deadline = deadline or time.monotonic() + TOTAL_SECONDS
     results = []
     for check in checks:
@@ -35,14 +41,14 @@ def run_checks(directory, checks, deadline=None):
             help_text = ""
             if check["kind"] == "dotnet-test":
                 with tempfile.TemporaryFile() as help_log:
-                    run_command(["dotnet", "test", "--help"], directory, help_log, 15)
+                    run_command(["dotnet", "test", "--help"], directory, help_log, 15, env)
                     help_text = tail(help_log)
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise JobError("Verification exceeded its time limit.")
             try:
                 code = run_command(verification.arguments(check, target, reports, help_text), directory, log,
-                                   min(CHECK_SECONDS, remaining))
+                                   min(CHECK_SECONDS, remaining), env)
             except JobError as exc:
                 results.append({"id": check["id"], "passed": False, "exitCode": None, "detail": str(exc)})
                 continue

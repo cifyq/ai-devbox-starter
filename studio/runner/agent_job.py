@@ -11,7 +11,6 @@ from pathlib import Path
 import re
 import shutil
 import signal
-import socket
 import subprocess
 import sys
 import tempfile
@@ -22,7 +21,8 @@ import unicodedata
 sys.path[:0] = ["/opt/studio", "/usr/local/share/devbox-agent-toolkit"]
 
 import agent_cli
-from common import ARTIFACT_LIMIT, RESULT_LIMIT, JobError, MissingConnection, outcome, redact, redaction_values
+from common import (ARTIFACT_LIMIT, RESULT_LIMIT, JobError, MissingConnection, outcome, redact, redaction_values,
+                    wait_for_proxy)
 
 STATE = Path("/state")
 HEAD_REF = "refs/heads/studio"
@@ -130,18 +130,6 @@ def collect_diff(state, checkout, base, scratch):
         return target.read_bytes().decode("utf-8"), None, size
     except UnicodeDecodeError:
         return None, "not_utf8", size
-
-
-def wait_for_proxy(address, seconds=10):
-    deadline = time.monotonic() + seconds
-    while True:
-        try:
-            socket.create_connection(address, timeout=2).close()
-            return
-        except OSError:
-            if time.monotonic() >= deadline:
-                raise JobError("The egress sidecar did not become ready.") from None
-            time.sleep(0.2)
 
 
 CAPTURE_HEAD_BYTES, CAPTURE_TAIL_BYTES = 256 * 1024, 768 * 1024

@@ -123,6 +123,12 @@ STUDIO_MCP_TARGETS=https://learn.microsoft.com,https://api.githubcopilot.com,htt
 
 Studio, profillerde uzak Streamable HTTP MCP sunucularına anonim veya Bearer anahtarı ile bağlanır. Profilde seçili araçlar yalnızca o adımın çalışma ortamına açılır. Terminaldeki yerel MCP süreçleri ve OAuth tabanlı CLI bağlantıları ilgili CLI’dan yönetilir.
 
+### NuGet paketleri
+
+Ajan oturumu ve proje test adımı `STUDIO_PACKAGE_REGISTRIES` ile yönetilen paket kayıtlarına erişebilir. Değişken tanımlı değilse `nuget` kullanılır ve yalnızca `api.nuget.org` ile `globalcdn.nuget.org` adreslerine 443 üzerinden CONNECT açılır. Şimdilik yalnızca `nuget` kabul edilir; `npm`, `pypi` ve `crates` sonraya bırakılmıştır ve başlangıçta reddedilir. `STUDIO_PACKAGE_REGISTRIES=` ile özellik kapatılır ve önceki davranış korunur. Varsayılan (`nuget`) iç ağ düzeltmesini içeren bir Docker Engine gerektirir (26.0.0, 25.0.4 veya 23.0.11 ve üzeri); eski bir motorda proje test adımları geri yükleme aşamasında başarısız olur. Bu durumda Docker'ı güncelleyin veya `.env` dosyasında `STUDIO_PACKAGE_REGISTRIES=` (boş değer) ile özelliği kapatın. Değişikliği `docker compose up -d --wait studio-runner studio` ile uygulayın; job imajı ile runner birlikte yeniden oluşturulmalıdır.
+
+Test adımı iki aşamada çalışır. Önce yalnızca bu kayıt adreslerine çıkabilen, kimlik bilgisi içermeyen ve `/state` alanını salt okunur gören bir geri yükleme konteyneri `.studio/verification.json` içindeki `dotnet-run` ve `dotnet-test` projeleri için paketleri çalıştırmaya özel bir `/packages` birimine indirir (en çok 2 GiB ve 200.000 dosya). Ardından testler `network none` ile ve bu birim salt okunur bağlanarak çalışır. Paket birimi çalıştırmayla birlikte silinir. Paket bulunamazsa adım `package_restore_failed` ile başarısız olur ve kodlayıcı günlüğü görür; kayıt erişim sorunları `verification_unavailable` olarak raporlanır.
+
 ## .NET WeatherForecast akışı
 
 1. GitHub’da taslak çekme isteği almak için en az bir commit içeren bir [GitHub deposu seçin](#github-deposunu-bağlama). Taslak oluştururken proje varsayılanını kullanabilir veya **Akış deposu → Değiştir** ile bu akışın deposunu belirleyebilirsiniz. Yerelde denemek için `mkdir -p workspace/weatherforecast` çalıştırıp **Proje oluştur → Yerel çalışma alanı** üzerinden `weatherforecast` klasörünü kaydedin.

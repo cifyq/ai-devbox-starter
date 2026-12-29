@@ -106,6 +106,7 @@ services:
       STUDIO_GIT_TARGETS: ${STUDIO_GIT_TARGETS:-https://github.com,https://dev.azure.com}
       STUDIO_HTTP_TARGETS: ${STUDIO_HTTP_TARGETS:-}
       STUDIO_MCP_TARGETS: ${STUDIO_MCP_TARGETS-https://learn.microsoft.com,https://api.githubcopilot.com}
+      STUDIO_PACKAGE_REGISTRIES: ${STUDIO_PACKAGE_REGISTRIES-nuget}
       STUDIO_JOB_TIMEOUT_SECONDS: ${STUDIO_JOB_TIMEOUT_SECONDS:-1200}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock

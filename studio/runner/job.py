@@ -20,6 +20,7 @@ from common import (
 )
 from connectors import api_chat, deliver, http_node, http_response, query
 from plans import propose
+import packages
 import repository
 from roles import ENVIRONMENT, coder, council, mcp_discover, model_usage, profile_test, reviewer, staff
 from staging import verify_staging
@@ -57,8 +58,8 @@ def terminate(process):
     process.wait()
 
 
-def run_command(argv, directory, log, timeout):
-    with subprocess.Popen(argv, cwd=directory, env=ENVIRONMENT, stdin=subprocess.DEVNULL,
+def run_command(argv, directory, log, timeout, env=None):
+    with subprocess.Popen(argv, cwd=directory, env=ENVIRONMENT if env is None else env, stdin=subprocess.DEVNULL,
                           stdout=log, stderr=subprocess.STDOUT, start_new_session=True) as child:
         try:
             return child.wait(timeout=timeout)
@@ -168,7 +169,7 @@ def remaining_check_time(deadline):
     return remaining
 
 
-def execute_verification(checks, work, revision, deadline):
+def execute_verification(checks, work, revision, deadline, env=None):
     evidence = []
     logs = []
     try:
@@ -183,12 +184,12 @@ def execute_verification(checks, work, revision, deadline):
                 if check["kind"] == "dotnet-test":
                     with tempfile.TemporaryFile() as help_log:
                         code = run_command(["dotnet", "test", "--help"], directory, help_log,
-                                           min(15, remaining_check_time(deadline)))
+                                           min(15, remaining_check_time(deadline)), env)
                         dotnet_help = tail(help_log)
                         if code:
                             raise JobError(f"The .NET test runner could not start. {dotnet_help[-720:]}")
                 code = run_command(verification.arguments(check, target, reports, dotnet_help),
-                                   directory, log, remaining_check_time(deadline))
+                                   directory, log, remaining_check_time(deadline), env)
                 output = tail(log, 24_000)
                 logs.append(f"[{check['id']}] {check['kind']} {check['path']}\n{output}")
                 if code < 0:
@@ -206,10 +207,10 @@ def execute_verification(checks, work, revision, deadline):
     return evidence, artifact("logs", "verification.log", "\n\n".join(logs)), None
 
 
-def verification_outcome(checks, work, revision, deadline):
+def verification_outcome(checks, work, revision, deadline, env=None):
     if not checks:
         return outcome("succeeded", "No supplemental project verifier is registered.", snapshot=revision)
-    evidence, log, error = execute_verification(checks, work, revision, deadline)
+    evidence, log, error = execute_verification(checks, work, revision, deadline, env)
     data = {"verification": evidence, "snapshot": revision}
     if error is not None:
         return outcome("failed", error, [log], errorCode="verification_unavailable", **data)
@@ -234,7 +235,9 @@ def test_node(payload, work):
             if recipe == "project" or payload.get("operation") == "supplement_weatherforecast":
                 deadline = time.monotonic() + 540
                 checks = verification.definitions(directory, allow_legacy=recipe == "weatherforecast")
-                return verification_outcome(checks, work, revision, deadline)
+                # A restored package cache (read-only /packages) is consumed offline through NuGet fallback folders.
+                env = dict(ENVIRONMENT, **packages.offline_environment()) if payload.get("packageCache") else None
+                return verification_outcome(checks, work, revision, deadline, env)
             if recipe == "weatherforecast":
                 try:
                     checks = verification.definitions(directory, allow_legacy=True)
@@ -293,6 +296,8 @@ def dispatch(payload, transfer, work):
         repository.ensure_source(payload["source"])
         repository.record_test(payload["nodeId"], payload["snapshot"], payload["status"])
         return outcome("succeeded", "Recorded the test outcome for the pinned snapshot.")
+    if payload.get("operation") == "restore_packages":
+        return packages.restore(payload, work, ENVIRONMENT)
     node_type = payload["node"]["type"]
     if "verificationMode" in payload:
         verification_mode(payload["verificationMode"], node_type)

@@ -216,5 +216,146 @@ class AgentCoder(unittest.TestCase):
                 self.execute(request)
 
 
+class PackageRestore(unittest.TestCase):
+    def broker(self, registries=None):
+        env = {"STUDIO_RUNNER_TOKEN": "x" * 32, "STUDIO_JOB_IMAGE": "fixture"}
+        if registries is not None:
+            env["STUDIO_PACKAGE_REGISTRIES"] = registries
+        with patch.dict(os.environ, env, clear=True), patch("broker.docker", Docker()):
+            return Broker()
+
+    def setUp(self):
+        self.docker = Docker()
+        self.broker_ = self.broker()
+        self.jobs = []
+        self.request = {"projectId": str(uuid.uuid4()), "runId": str(uuid.uuid4()), "source": {"kind": "empty", "location": ""},
+                        "node": {"id": "test", "type": "test", "config": {"recipe": "project"}}, "connections": []}
+        self.restore = outcome("succeeded", "Restored", [{"type": "logs", "name": "package-restore.log", "content": "log"}],
+                               snapshot="a" * 40, packageRestore={"status": "restored", "packages": 2})
+
+    def execute(self, restore=None, broker=None, restore_error=None):
+        def job(payload, **kwargs):
+            self.jobs.append((payload, kwargs))
+            if payload.get("operation") == "restore_packages":
+                if restore_error:
+                    raise restore_error
+                return restore or self.restore
+            if payload.get("operation") == "record_test":
+                return outcome("succeeded", "recorded")
+            return outcome("succeeded", "tested", snapshot="a" * 40)
+        broker = broker or self.broker_
+        with patch("broker.docker", self.docker), patch.object(Broker, "job", side_effect=job), \
+                patch.object(Broker, "run_volume_exists", return_value=True), \
+                patch.object(Broker, "package_volume_exists", return_value=False):
+            return broker.execute(self.request)
+
+    def test_restore_is_fenced_then_the_tests_run_offline_on_a_read_only_cache(self):
+        result = self.execute()
+        restore, test, record = self.jobs
+        package = self.broker_.package_volume_name(self.request["projectId"], self.request["runId"])
+        self.assertEqual(["nuget"], restore[0]["registries"])
+        self.assertEqual([], restore[0]["connections"])
+        self.assertTrue(restore[1]["network"].startswith("studio-agent-"))
+        self.assertEqual((False, package, True), (restore[1]["writable"], restore[1]["package_volume"], restore[1]["package_writable"]))
+        create, = self.names("volume", "create")
+        self.assertIn("devbox.studio.packages=true", create)
+        sidecar = next(call for call in self.names("create") if "studio-egress-" in " ".join(call))
+        self.assertEqual(["api.nuget.org", "globalcdn.nuget.org"],
+                         [sidecar[index + 1] for index, item in enumerate(sidecar) if item == "--allow"])
+        self.assertTrue(test[0]["packageCache"])
+        self.assertEqual(("none", package, False), (test[1]["network"], test[1]["package_volume"], test[1].get("package_writable", False)))
+        self.assertEqual("record_test", record[0]["operation"])
+        self.assertEqual({"status": "restored", "packages": 2, "testsOffline": True}, result["output"]["packageRestore"])
+        self.assertEqual(["package-restore.log"], [item["name"] for item in result["output"]["artifacts"]])
+        self.assertIn(("container", "rm", "--force", sidecar[sidecar.index("--name") + 1]), self.docker.calls)
+
+    def names(self, *prefix):
+        return [call for call in self.docker.calls if call[:len(prefix)] == prefix]
+
+    def test_sidecar_and_network_are_removed_when_the_restore_job_raises(self):
+        with self.assertRaises(JobError):
+            self.execute(restore_error=JobError("boom"))
+        network = self.names("network", "create")[0][-1]
+        self.assertIn(("network", "rm", network), self.docker.calls)
+        self.assertEqual(1, len(self.jobs))
+
+    def test_a_failed_restore_skips_the_test_job_but_records_the_snapshot(self):
+        failed = outcome("failed", "NuGet restore failed", snapshot="a" * 40, errorCode="package_restore_failed", exitCode=1,
+                         packageRestore={"status": "failed"})
+        result = self.execute(failed)
+        self.assertEqual(["restore_packages", "record_test"], [payload["operation"] for payload, _ in self.jobs])
+        self.assertEqual(("failed", "package_restore_failed"), (result["status"], result["output"]["errorCode"]))
+
+    def test_weatherforecast_restores_too_but_its_tests_are_not_offline(self):
+        self.request["node"]["config"] = {"recipe": "weatherforecast"}
+        supplements = []
+        with patch.object(Broker, "supplement_weatherforecast",
+                          side_effect=lambda baseline, *args: supplements.append(args) or baseline):
+            result = self.execute()
+        package = self.broker_.package_volume_name(self.request["projectId"], self.request["runId"])
+        self.assertEqual(package, self.jobs[1][1]["package_volume"])
+        self.assertEqual("bridge", self.jobs[1][1]["network"])
+        self.assertEqual(package, supplements[0][-1])
+        self.assertFalse(result["output"]["packageRestore"]["testsOffline"])
+
+    def test_a_skipped_restore_mounts_nothing(self):
+        skipped = outcome("succeeded", "none", snapshot="a" * 40, packageRestore={"status": "skipped"})
+        result = self.execute(skipped)
+        test = self.jobs[1]
+        self.assertNotIn("packageCache", test[0])
+        self.assertIsNone(test[1]["package_volume"])
+        self.assertEqual("skipped", result["output"]["packageRestore"]["status"])
+        self.assertEqual([], result["output"]["artifacts"])
+
+    def test_disabled_registries_restore_nothing_and_leave_the_agent_allowlist_alone(self):
+        off = self.broker("")
+        self.execute(broker=off)
+        self.assertEqual(["test", "record_test"], [payload.get("operation", "test") for payload, _ in self.jobs])
+        self.assertEqual({None}, {kwargs.get("package_volume") for _, kwargs in self.jobs})
+        self.assertEqual([], self.names("volume", "create"))
+        self.assertEqual((), off.registries)
+
+    def test_the_agent_sidecar_allows_the_registries_only_when_enabled(self):
+        for registries, expected in (("nuget", ["api.nuget.org", "globalcdn.nuget.org"]), ("", [])):
+            with self.subTest(registries=registries):
+                broker = self.broker(registries)
+                self.docker.calls.clear()
+                with patch("broker.docker", self.docker), patch.object(Broker, "job", return_value=outcome("failed", "x")), \
+                        patch.object(Broker, "run_volume_exists", return_value=True):
+                    broker.execute({"projectId": str(uuid.uuid4()), "runId": str(uuid.uuid4()), "source": {"kind": "empty", "location": ""},
+                                    "node": {"id": "coder", "type": "coder", "config": {"agent": "codex", "execution": "agent", "prompt": "p"}},
+                                    "connections": [{"id": "a", "name": "model", "provider": "codex", "secret": MODEL, "endpoint": None,
+                                                     "authMode": "key", "scope": "project"}]})
+                sidecar = next(call for call in self.names("create") if "studio-egress-" in " ".join(call))
+                allowed = [sidecar[index + 1] for index, item in enumerate(sidecar) if item == "--allow"]
+                self.assertEqual(["api.openai.com", "chatgpt.com", "auth.openai.com"] + expected, allowed)
+
+    def test_release_removes_the_package_volumes_of_all_three_storage_runs(self):
+        project, run = str(uuid.uuid4()), str(uuid.uuid4())
+        labels = {"devbox.studio.run": "true", "devbox.studio.packages": "true", "devbox.studio.deployment": self.broker_.namespace}
+        existing = subprocess.CompletedProcess([], 0, json.dumps(labels).encode(), b"")
+        with patch("broker.docker", return_value=existing) as runtime:
+            self.broker_.release_run_volumes({"projectId": project, "runId": run})
+        removed = [call.args[2] for call in runtime.call_args_list if call.args[:2] == ("volume", "rm")]
+        runs = (run, Broker.staging_storage_run(run, 1), Broker.staging_storage_run(run, 2))
+        self.assertEqual({self.broker_.package_volume_name(project, item) for item in runs}
+                         | {self.broker_.volume_name(project, item) for item in runs}, set(removed))
+        off = self.broker("")
+        with patch("broker.docker", return_value=existing) as runtime:
+            off.release_run_volumes({"projectId": project, "runId": run})
+        # Turning the feature off later must not orphan the package volumes.
+        self.assertEqual({off.volume_name(project, item) for item in runs} | {off.package_volume_name(project, item) for item in runs},
+                         {call.args[2] for call in runtime.call_args_list if call.args[:2] == ("volume", "rm")})
+        foreign = subprocess.CompletedProcess([], 0, json.dumps(dict(labels, **{"devbox.studio.deployment": "other"})).encode(), b"")
+        with patch("broker.docker", return_value=foreign), self.assertRaisesRegex(JobError, "does not belong"):
+            self.broker_.release_run_volumes({"projectId": project, "runId": run})
+
+    def test_package_mounts_are_read_write_only_for_restore(self):
+        for writable, suffix in ((True, ""), (False, ",readonly")):
+            args = job_arguments("job", "ns", "none", volume="vol", package_volume="pkg", package_writable=writable)
+            self.assertIn(f"type=volume,source=pkg,target=/packages{suffix}", args)
+        self.assertFalse([item for item in job_arguments("job", "ns", "none", volume="vol") if "/packages" in item])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -91,7 +91,7 @@ class VerificationDispatch(unittest.TestCase):
         extra = result("Project check failed", revision, status="failed", verification=[{"exitCode": 7}])
         recorded = result("Recorded", revision)
         with tempfile.TemporaryDirectory() as imports, patch.dict(
-            "os.environ", STUDIO_RUNNER_TOKEN="fixture-" + "x" * 40, STUDIO_JOB_IMAGE="fixture-job",
+            "os.environ", STUDIO_RUNNER_TOKEN="fixture-" + "x" * 40, STUDIO_JOB_IMAGE="fixture-job", STUDIO_PACKAGE_REGISTRIES="",
             STUDIO_LOCAL_SOURCE_ROOT=imports,
         ), patch("broker.docker", return_value=SimpleNamespace(stdout=b"sha256:" + b"f" * 64)), patch.object(
             Broker, "ensure_source", return_value=None,

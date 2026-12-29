@@ -3,6 +3,8 @@
 import base64
 import json
 import re
+import socket
+import time
 import unicodedata
 from urllib.parse import quote, unquote, urlsplit
 from uuid import UUID
@@ -336,3 +338,16 @@ def redact(value, secrets):
 
 def json_line(value, *, ensure_ascii=True):
     return json.dumps(value, ensure_ascii=ensure_ascii, separators=(",", ":")).encode() + b"\n"
+
+
+def wait_for_proxy(address, seconds=10):
+    """Block until the egress sidecar accepts connections; JobError when it does not within the time limit."""
+    deadline = time.monotonic() + seconds
+    while True:
+        try:
+            socket.create_connection(address, timeout=2).close()
+            return
+        except OSError:
+            if time.monotonic() >= deadline:
+                raise JobError("The egress sidecar did not become ready.") from None
+            time.sleep(0.2)
