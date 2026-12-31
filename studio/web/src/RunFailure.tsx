@@ -129,7 +129,7 @@ export function RunFailure({ run, graph, gitFailure, project, user, onSourceSett
     return <section className="run-diagnostic mb-5 rounded-lg border border-amber-200 bg-amber-50 p-4 text-amber-950" aria-labelledby="run-diagnostic-title">
       <header className="mb-2 flex items-center gap-2"><FolderGit2 size={19} aria-hidden="true" /><h2 id="run-diagnostic-title">{guidance.title}</h2></header>
       <p className="max-w-[78ch] text-sm">{help}</p>
-      {location && <dl className="my-3 grid gap-2 rounded-md border border-amber-200 bg-white/60 px-3 py-2 text-sm">
+      {location && <dl className="my-3 grid gap-2 rounded-md border border-amber-200 bg-card/60 px-3 py-2 text-sm">
         <div><dt className="text-xs font-medium text-amber-900">Denenen depo</dt><dd className="wrap-anywhere">{location}</dd></div>
         {(!source?.ref || ref) && <div><dt className="text-xs font-medium text-amber-900">Referans</dt><dd>{ref ?? 'Varsayılan dal (HEAD)'}</dd></div>}
       </dl>}

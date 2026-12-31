@@ -82,9 +82,9 @@ export function Auth({ onLogin, serverError }: { onLogin: (user: User) => void; 
             onLogin(user)
           })
         }}>
-          {acceptInvite ? <label>Davet kodu<Input className="bg-white" autoComplete="off" required value={credentials.token} onChange={event => setCredentials({ ...credentials, token: event.target.value })} /></label>
-            : <label>Kullanıcı adı<Input className="bg-white" autoComplete="username" required value={credentials.username} onChange={event => setCredentials({ ...credentials, username: event.target.value })} /></label>}
-          <label>{acceptInvite ? 'Parola (en az 12 karakter)' : 'Parola'}<Input className="bg-white" type="password" autoComplete={acceptInvite ? 'new-password' : 'current-password'} required minLength={acceptInvite ? 12 : undefined} maxLength={1024} value={credentials.password} onChange={event => setCredentials({ ...credentials, password: event.target.value })} /></label>
+          {acceptInvite ? <label>Davet kodu<Input className="bg-card" autoComplete="off" required value={credentials.token} onChange={event => setCredentials({ ...credentials, token: event.target.value })} /></label>
+            : <label>Kullanıcı adı<Input className="bg-card" autoComplete="username" required value={credentials.username} onChange={event => setCredentials({ ...credentials, username: event.target.value })} /></label>}
+          <label>{acceptInvite ? 'Parola (en az 12 karakter)' : 'Parola'}<Input className="bg-card" type="password" autoComplete={acceptInvite ? 'new-password' : 'current-password'} required minLength={acceptInvite ? 12 : undefined} maxLength={1024} value={credentials.password} onChange={event => setCredentials({ ...credentials, password: event.target.value })} /></label>
           <Button type="submit" size="lg" className="mt-1 w-full justify-between" disabled={action.busy}>
             {action.busy ? (acceptInvite ? 'Hesap oluşturuluyor…' : 'Giriş yapılıyor…') : (acceptInvite ? 'Hesabı oluştur' : 'Giriş yap')}
             <ArrowRight aria-hidden="true" />
