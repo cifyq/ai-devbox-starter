@@ -100,3 +100,66 @@ jobs:
           cache-dependency-path: studio/web/package-lock.json
       - run: npm ci
       - run: npm run check
+
+  studio-web-smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: studio/web
+    env:
+      # Pinned so a Playwright release cannot break CI. 1.63.0 fails the isDisabled() checks on <option>.
+      PLAYWRIGHT_VERSION: 1.66.1
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: studio/web/package-lock.json
+      - run: npm ci
+      # The tests load Playwright from the global npm root, as in the devbox image.
+      - name: Install Playwright and Chromium
+        run: |
+          npm install --global "playwright@$PLAYWRIGHT_VERSION"
+          playwright install --with-deps chromium
+      # workflow-smoke.cjs runs every other smoke file. The Studio API is mocked, so no server or secret is needed.
+      - name: Browser smoke tests
+        run: |
+          npm run dev -- --host 127.0.0.1 --port 4176 --strictPort > "$RUNNER_TEMP/vite.log" 2>&1 &
+          curl --silent --show-error --fail --output /dev/null --retry 30 --retry-delay 1 --retry-connrefused http://127.0.0.1:4176/
+          npm run smoke
+      - name: Dev server log
+        if: failure()
+        run: cat "$RUNNER_TEMP/vite.log"
+
+  # One job, because the end-to-end images reuse the layers of the image build.
+  docker-images-e2e:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    env:
+      # Reuse layers between the Compose build and the end-to-end build below.
+      DEVBOX_FRESH_BUILD: "false"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Free disk space for the devbox images
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h /
+      - name: Build the Compose images
+        run: docker compose --progress plain build
+      - name: SQLite in the job image
+        run: sh studio/runner/tests/smoke_job_sqlite.sh "$(docker compose config --images studio-job | grep studio-job)"
+      # run.py rebuilds this target from cache; building it here keeps the build log visible.
+      - name: Build the end-to-end job image
+        run: docker build --progress plain --target studio-job-fake .
+      - name: Pull the service images
+        run: |
+          docker pull postgres:17-alpine
+          docker pull redis:7.2-alpine
+      # Scripted stand-ins replace the model CLIs, so no API key is needed. --online adds the nuget.org and RabbitMQ cases.
+      - name: End-to-end tests
+        run: /usr/bin/python3 -B studio/e2e/run.py --online
+      - name: Disk usage
+        if: always()
+        run: df -h /
