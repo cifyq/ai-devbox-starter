@@ -17,6 +17,8 @@ export type FlowDraft = {
   jiraResourceId?: string
   deliveryId: string
   writeGrantId: string
+  /** The open step of the creation dialog, so returning from another page resumes there. */
+  step?: string
 }
 
 const lifetime = 60 * 60 * 1000
@@ -88,7 +90,7 @@ function safeDraft(value: unknown): FlowDraft | undefined {
     manualDelivery: manualDelivery === 'diff' || manualDelivery === 'draft-pr' || manualDelivery === 'merge-pr' ? manualDelivery : undefined,
     jiraDelivery: typeof saved.jiraDelivery === 'string' && Object.hasOwn(jiraDeliveries, saved.jiraDelivery) ? saved.jiraDelivery as JiraDelivery : undefined,
     jiraResourceId: id(saved.jiraResourceId) || undefined,
-    deliveryId: id(saved.deliveryId) ?? '', writeGrantId: id(saved.writeGrantId) ?? '',
+    deliveryId: id(saved.deliveryId) ?? '', writeGrantId: id(saved.writeGrantId) ?? '', step: id(saved.step),
   }
   return saved.linked !== undefined && !linkedRepository ? resetDelivery(draft) : draft
 }

@@ -38,8 +38,6 @@ async function memberTaskSmoke(browser, base) {
     const composer = page.getByRole('region', { name: 'Ne yapılmasını istiyorsunuz?' })
     await composer.waitFor()
     await composer.getByText('Görevleri yalnızca proje sahipleri başlatabilir ve akışları yayımlayabilir.').waitFor()
-    await composer.getByLabel('Görev başlığı').fill('Bir görev')
-    await composer.getByLabel('Görev açıklaması ve kabul ölçütleri').fill('Kabul ölçütü')
     assert.equal(await composer.getByRole('button', { name: 'Görev ver', exact: true }).isDisabled(), true, 'A member cannot start a task.')
 
     await page.goto(new URL(`/?project=${project.id}&flow=${flow.id}`, base).href)

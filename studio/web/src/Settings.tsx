@@ -7,6 +7,7 @@ import { usesGitHubIssueTask, workflowRepository } from '@/lib/workflow-source'
 import type { Connection, Flow, Project, Source, Trigger, TriggerFilter } from './api'
 import { projectPath, request } from './api'
 import { ProviderIcon } from './ProviderIcon'
+import { StepForm } from './StepForm'
 import { agents, connectionProviders, providerNames, pullRequestConnection } from './catalog'
 import { GitHubAutomation } from './GitHubAutomation'
 import { GitHubLastEvent } from './GitHubIssueReadiness'
@@ -418,8 +419,7 @@ function TriggerDialog({ project, flows, resources, connections, onEditFlow, onC
       <Button type="button" onClick={() => onSetUpAutomation(form.flowId)}>GitHub otomasyonunu aç</Button>
     </div>
   </Modal>
-  return <Modal title="Tetikleyici ekle" onClose={onClose}><form onSubmit={event => {
-    event.preventDefault()
+  function save() {
     void action.act(async () => {
       if (!published.value || published.pending || issueProblem) return
       const selected = issueTask ? { event: 'opened', repository: repositoryName, label: filter.label?.trim() || undefined }
@@ -429,38 +429,45 @@ function TriggerDialog({ project, flows, resources, connections, onEditFlow, onC
       })
       onAdded()
     })
-  }}>
-    <label>Tetikleyici adı<input required value={name} onChange={event => setForm({ ...form, name: event.target.value })} /></label>
-    {chooseFlow}
-    {published.pending && <Loading />}
-    {graph && <label>Kaynak<select value={provider} disabled={issueTask}
-      onChange={event => { setForm({ ...form, provider: event.target.value, taskResourceId: '' }); setFilter({}) }}>
-      {(issueTask ? ['github'] : ['generic', 'task', 'github', 'jira', 'azure']).map(provider => <option value={provider} key={provider}>{providerNames[provider]}</option>)}
-    </select></label>}
-    {destinations.length > 0 && <label>Görev kaynağı (isteğe bağlı)<select value={form.taskResourceId} onChange={event => setForm({ ...form, taskResourceId: event.target.value })}>
-      <option value="">Sağlayıcı göreviyle eşleme yapma</option>
-      {destinations.map(item => <option value={item.id} key={item.id}>{item.name}</option>)}
-    </select></label>}
-    {issueTask ? <>
-      <p className="muted wrap-anywhere">Depo <strong>{repositoryName}</strong> · Olay <strong>Issue açıldı</strong></p>
-      <p className="muted">Tetikleyiciyi kaydettikten sonra Tetikleyiciler sayfasındaki GitHub kurulum adımlarını izleyin.</p>
-      <label>Etiket (isteğe bağlı)<input value={filter.label ?? ''} maxLength={200} onChange={event => setFilter({ label: event.target.value })} /></label>
-      {issueProblem && <><Feedback error={issueProblem} /><button type="button" className="text-button justify-self-start"
-        onClick={() => onEditFlow(form.flowId)}>Akış düzenleyicisini aç</button></>}
-    </> : graph && <details><summary>Olay filtreleri</summary><div className="stack-compact mt-2">
-      <p className="muted">Doldurduğunuz alanlar olay verisiyle birebir eşleşmelidir.</p>
-      {triggerFieldNames.map(field => <label key={field}>{triggerFieldLabel(field, form.provider)}{field === 'event' && events
-        ? <select value={filter.event ?? ''} onChange={event => setFilter({ ...filter, event: event.target.value })}>
-          <option value="">{events[0][1]} (varsayılan)</option>
-          {events.map(([id, name]) => <option key={id} value={id}>{name}</option>)}
-        </select>
-        : <input value={filter[field] ?? ''} maxLength={200} onChange={event => setFilter({ ...filter, [field]: event.target.value })} />}</label>)}
-    </div></details>}
-    <label>Webhook anahtarı<input required minLength={16} type="password" autoComplete="off" value={form.secret} onChange={event => setForm({ ...form, secret: event.target.value })} /></label>
-    <p className="muted">En az 16 karakter kullanın ve aynı anahtarı olay kaynağına tanımlayın.</p>
-    <Feedback error={action.error || published.error} /><button type="submit" className="button primary"
-      disabled={action.busy || !published.value || published.pending || Boolean(issueProblem)}>Tetikleyiciyi kaydet</button>
-  </form></Modal>
+  }
+
+  return <Modal title="Tetikleyici ekle" onClose={onClose} canClose={!action.busy}>
+    <StepForm busy={action.busy} onSubmit={save} submit="Tetikleyiciyi kaydet" submitDisabled={!published.value || published.pending || Boolean(issueProblem)}
+      footer={<Feedback error={action.error || published.error} />} steps={[
+        { id: 'flow', title: 'Akış ve kaynak', blocked: !published.value || published.pending, content: <>
+          <label>Tetikleyici adı<input required value={name} onChange={event => setForm({ ...form, name: event.target.value })} /></label>
+          {chooseFlow}
+          {published.pending && <Loading />}
+          {graph && <label>Kaynak<select value={provider} disabled={issueTask}
+            onChange={event => { setForm({ ...form, provider: event.target.value, taskResourceId: '' }); setFilter({}) }}>
+            {(issueTask ? ['github'] : ['generic', 'task', 'github', 'jira', 'azure']).map(provider => <option value={provider} key={provider}>{providerNames[provider]}</option>)}
+          </select></label>}
+          {destinations.length > 0 && <label>Görev kaynağı (isteğe bağlı)<select value={form.taskResourceId} onChange={event => setForm({ ...form, taskResourceId: event.target.value })}>
+            <option value="">Sağlayıcı göreviyle eşleme yapma</option>
+            {destinations.map(item => <option value={item.id} key={item.id}>{item.name}</option>)}
+          </select></label>}
+        </> },
+        { id: 'event', title: 'Olay ve anahtar', content: <>
+          {issueTask ? <>
+            <p className="muted wrap-anywhere">Depo <strong>{repositoryName}</strong> · Olay <strong>Issue açıldı</strong></p>
+            <p className="muted">Tetikleyiciyi kaydettikten sonra Tetikleyiciler sayfasındaki GitHub kurulum adımlarını izleyin.</p>
+            <label>Etiket (isteğe bağlı)<input value={filter.label ?? ''} maxLength={200} onChange={event => setFilter({ label: event.target.value })} /></label>
+            {issueProblem && <><Feedback error={issueProblem} /><button type="button" className="text-button justify-self-start"
+              onClick={() => onEditFlow(form.flowId)}>Akış düzenleyicisini aç</button></>}
+          </> : graph && <details><summary>Olay filtreleri</summary><div className="stack-compact mt-2">
+            <p className="muted">Doldurduğunuz alanlar olay verisiyle birebir eşleşmelidir.</p>
+            {triggerFieldNames.map(field => <label key={field}>{triggerFieldLabel(field, form.provider)}{field === 'event' && events
+              ? <select value={filter.event ?? ''} onChange={event => setFilter({ ...filter, event: event.target.value })}>
+                <option value="">{events[0][1]} (varsayılan)</option>
+                {events.map(([id, name]) => <option key={id} value={id}>{name}</option>)}
+              </select>
+              : <input value={filter[field] ?? ''} maxLength={200} onChange={event => setFilter({ ...filter, [field]: event.target.value })} />}</label>)}
+          </div></details>}
+          <label>Webhook anahtarı<input required minLength={16} type="password" autoComplete="off" value={form.secret} onChange={event => setForm({ ...form, secret: event.target.value })} /></label>
+          <p className="muted">En az 16 karakter kullanın ve aynı anahtarı olay kaynağına tanımlayın.</p>
+        </> },
+      ]} />
+  </Modal>
 }
 
 function TaskTriggerDialog({ project, trigger, onClose, onRun }: { project: Project; trigger: Trigger; onClose: () => void; onRun: (id: string) => void }) {

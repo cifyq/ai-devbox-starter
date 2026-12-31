@@ -55,11 +55,6 @@
   white-space: normal;
   text-align: center;
 }
-.project-settings-source-editor {
-  padding-top: var(--space-4);
-  border-top: 1px solid var(--line);
-  max-width: 650px;
-}
 .project-settings-page .panel > .stack-compact > h3, .project-settings-source-editor h3 { font-size: .95rem; }
 .project-settings-source .feedback { margin: 0; }
 .project-settings-advanced { padding: var(--space-2) 0 0; border-top: 1px solid var(--line); }

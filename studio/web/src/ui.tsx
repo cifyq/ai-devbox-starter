@@ -91,7 +91,7 @@ export function CompactSelectValue({ children }: { children: string }) {
   return <button type="button" className="select-current-value">{children}</button>
 }
 
-export function Modal({ title, onClose, children, canClose = true }: { title: string; onClose: () => void; children: ReactNode; canClose?: boolean }) {
+export function Modal({ title, onClose, children, canClose = true, wide }: { title: string; onClose: () => void; children: ReactNode; canClose?: boolean; wide?: boolean }) {
   const [returnFocus] = useState(() => document.activeElement)
   const content = useRef<HTMLDivElement>(null)
   useEffect(() => {
@@ -105,7 +105,7 @@ export function Modal({ title, onClose, children, canClose = true }: { title: st
     return () => window.removeEventListener('keydown', keepPickerEscape, true)
   }, [])
   return <Dialog open onOpenChange={open => { if (!open && canClose) onClose() }}>
-    <DialogContent ref={content} className="studio-dialog bg-card" aria-describedby={undefined} showCloseButton={false}
+    <DialogContent ref={content} className={`studio-dialog bg-card${wide ? ' sm:max-w-2xl' : ''}`} aria-describedby={undefined} showCloseButton={false}
       onInteractOutside={event => event.preventDefault()}
       onEscapeKeyDown={event => { if (!canClose) event.preventDefault() }}
       onCloseAutoFocus={event => {

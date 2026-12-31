@@ -1,4 +1,5 @@
 const assert = require('node:assert/strict')
+const { nextStep } = require('./steps.cjs')
 
 async function runConfigurationSmoke(browser, base) {
   const page = await browser.newPage({ viewport: { width: 390, height: 844 } })
@@ -202,6 +203,7 @@ async function runConfigurationSmoke(browser, base) {
       connectionIds: { coding: device.id, delivery: projectWriter.id } }
     sharedView = { ...published, connectionIds: { delivery: projectWriter.id } }
     await openWebhook()
+    await nextStep(webhook)
     await webhook.getByRole('alert').getByText(/proje kapsamlı bir Codex bağlantısı ekleyin/).waitFor()
     await webhook.getByText('team/published', { exact: true }).waitFor()
     const saveWebhook = webhook.getByRole('button', { name: 'Tetikleyiciyi kaydet' })
@@ -209,10 +211,12 @@ async function runConfigurationSmoke(browser, base) {
     sharedView.connectionIds.coding = model.id
     sharedView.repositoryGrantRequired = [{ nodeId: 'deliver', purpose: 'checkout', provider: 'github' }]
     await openWebhook()
+    await nextStep(webhook)
     await webhook.getByRole('alert').getByText(/depo okuma izni kullanılamıyor/).waitFor()
     assert.equal(await saveWebhook.isDisabled(), true)
     sharedView.repositoryGrantRequired = []
     await openWebhook()
+    await nextStep(webhook)
     await webhook.getByLabel('Webhook anahtarı').fill('fixture-webhook-key')
     await saveWebhook.click()
     await page.getByRole('heading', { name: 'GitHub görevi açıldı' }).waitFor()

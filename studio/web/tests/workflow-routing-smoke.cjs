@@ -1,4 +1,5 @@
 const assert = require('node:assert/strict')
+const { openStep, nextStep } = require('./steps.cjs')
 
 async function workflowRoutingSmoke(browser, base) {
   const project = { id: 'routing', name: 'Akış projesi', role: 'owner', source: { kind: 'empty', location: '' } }
@@ -164,6 +165,7 @@ async function workflowRoutingSmoke(browser, base) {
     await button('Akış oluştur').click()
     const create = page.getByRole('dialog', { name: 'Akış oluştur' })
     await create.getByLabel('Başlangıç şablonu').selectOption('weather')
+    await openStep(create, 'Ayarlar')
     await useReader(create)
     await create.getByText('team/workflow', { exact: true }).last().waitFor()
     assert.equal(await create.getByLabel('GitHub yazma bağlantısı (isteğe bağlı)').getByRole('option', { name: /Depo okuyucu|uygulaması/ }).count(), 0)
@@ -184,6 +186,8 @@ async function workflowRoutingSmoke(browser, base) {
     await page.getByLabel('Rol adı').fill('Muhasebeci')
     await page.getByLabel('Rol talimatı (isteğe bağlı)').fill('Toplamları incele.')
     await page.getByRole('combobox', { name: 'Model bağlantısı', exact: true }).selectOption(model.id)
+    const profileEditor = page.getByRole('dialog', { name: 'Ajan oluştur' })
+    await openStep(profileEditor, 'MCP araçları')
     await button('Profili kaydet').click()
     await page.getByRole('heading', { name: 'Muhasebe uzmanı', exact: true }).waitFor()
     assert.deepEqual([profiles[0].role, profiles[0].roleTitle, profiles[0].instructions], ['staff', 'Muhasebeci', 'Toplamları incele.'])
@@ -312,9 +316,12 @@ async function workflowRoutingSmoke(browser, base) {
     assert.deepEqual(await triggerFlow.getByRole('option').allTextContents(), [published.name])
     await trigger.getByLabel('Tetikleyici adı').fill('Görev filtresi')
     await trigger.getByRole('combobox', { name: 'Kaynak', exact: true }).selectOption('github')
+    await nextStep(trigger)
     await trigger.getByText('Olay filtreleri', { exact: true }).click()
     await trigger.getByRole('combobox', { name: 'Olay', exact: true }).selectOption('labeled')
+    await openStep(trigger, 'Akış ve kaynak')
     await trigger.getByRole('combobox', { name: 'Kaynak', exact: true }).selectOption('task')
+    await nextStep(trigger)
     await trigger.getByLabel('Olay', { exact: true }).fill('ready')
     await trigger.getByLabel('Etiket', { exact: true }).fill('doğrula')
     await trigger.getByLabel('Webhook anahtarı').fill('fixture-trigger-key')

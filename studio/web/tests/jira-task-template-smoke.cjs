@@ -1,5 +1,6 @@
 const assert = require('node:assert/strict')
 const catalog = require('../../engine/actions.json')
+const { openStep } = require('./steps.cjs')
 
 async function jiraTaskTemplateSmoke(browser, base) {
   const name = 'Jira görevi → PR'
@@ -76,6 +77,7 @@ async function jiraTaskTemplateSmoke(browser, base) {
     const openDialog = async () => {
       await page.getByRole('button', { name: 'Akış oluştur', exact: true }).click()
       await template().selectOption('jira-task')
+      await openStep(dialog, 'Ayarlar')
     }
 
     // Without a Jira task resource (or without the task actions) the template is panel-only and explains why.
@@ -213,6 +215,7 @@ async function jiraTaskTemplateSmoke(browser, base) {
     await page.addInitScript(() => sessionStorage.setItem('studio-flow-draft/v1/fixture-user/jira-project', JSON.stringify({
       formId: '11-22', savedAt: Date.now(), draft: { template: 'jira-task', name: 'Jira görevi → PR', jiraDelivery: 'deploy', deliveryId: '', writeGrantId: '' } })))
     await page.goto(new URL('/?project=jira-project&form=11-22', base).href)
+    await openStep(dialog, 'Ayarlar')
     await dialog.getByRole('combobox', { name: 'Teslimat' }).waitFor()
     assert.equal(await dialog.getByRole('combobox', { name: 'Teslimat' }).inputValue(), 'merge-pr')
 
@@ -224,6 +227,8 @@ async function jiraTaskTemplateSmoke(browser, base) {
     listed = [flowFor('jira-flow-1', 'Jira taslak PR', created[0]), flowFor('jira-flow-2', 'Jira birleştir', created[1]),
       flowFor('jira-flow-3', 'Jira dağıt', created[2]), flowFor('life', 'Yaşam döngüsü', lifecycleLike), flowFor('gh', 'GitHub görevi', githubIssue)]
     await open(withJira)
+    await page.getByRole('button', { name: 'Görev ver', exact: true }).click()
+    const composer = page.getByRole('dialog', { name: 'Görev ver', exact: true })
     await page.getByRole('combobox', { name: 'Görev akışı' }).waitFor()
     // With published task flows the composer opens on one of them instead of the new-flow settings.
     assert.equal(await page.getByRole('combobox', { name: 'Görev akışı' }).inputValue(), 'jira-flow-1')
@@ -231,6 +236,9 @@ async function jiraTaskTemplateSmoke(browser, base) {
     assert.deepEqual(offered.filter(text => text !== 'Yeni görev akışı'), ['Jira taslak PR · v1', 'Jira birleştir · v1', 'Jira dağıt · v1'])
     // Choosing the merge variant loads a snapshot that can be prepared for launch.
     await page.getByRole('combobox', { name: 'Görev akışı' }).selectOption('jira-flow-2')
+    await composer.getByLabel('Görev başlığı').fill('Kupon alanı')
+    await composer.getByLabel('Görev açıklaması ve kabul ölçütleri').fill('Kupon uygulanır.')
+    await openStep(composer, 'Onay')
     await page.getByRole('button', { name: 'Çalıştırmayı hazırla', exact: true }).waitFor()
     assert.equal(await page.getByRole('button', { name: 'Çalıştırmayı hazırla', exact: true }).isEnabled(), true)
     assert.ok(publishedReads.includes('jira-flow-2'))

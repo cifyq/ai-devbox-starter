@@ -1,4 +1,4 @@
-import { useId, useRef, useState } from 'react'
+import { useRef, useState } from 'react'
 import { FolderGit2, Pencil } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { githubRepository, sameSource } from '@/lib/github-source'
@@ -14,7 +14,7 @@ import type { IntegrationResource } from './LifecycleActions'
 import { ProjectMembers } from './ProjectMembers'
 import { RepositoryGrantField, repositoryGrants, repositoryLabel } from './RepositoryGrants'
 import { ConnectionDialog, SourceFields } from './Settings'
-import { Feedback, Loading, PageTitle, useAction, useResource } from './ui'
+import { Feedback, Modal, Loading, PageTitle, useAction, useResource } from './ui'
 import './project-settings.css'
 
 type Props = {
@@ -55,7 +55,6 @@ function ProjectSourceSettings({ project, user, section, connections, connection
   const [preparingGrant, setPreparingGrant] = useState(false)
   const [verification, setVerification] = useState<Verification>()
   const [addingGitHub, setAddingGitHub] = useState<{ select: (connection: Connection) => void }>()
-  const editorId = useId()
   const sourceHeading = useRef<HTMLHeadingElement>(null)
   const sourceAction = useAction()
   const resources = useResource<IntegrationResource[]>(canEdit || project.source.repositoryGrantId ? projectPath(project.id, '/integrations/resources') : null)
@@ -95,9 +94,8 @@ function ProjectSourceSettings({ project, user, section, connections, connection
             <p className="project-settings-repository">{repositoryLabel(current) || sourceNames[current.kind]}</p>
           </div>
         </div>
-        {canEdit && <Button type="button" variant={editing ? 'outline' : 'default'} aria-expanded={editing} aria-controls={editorId}
-          disabled={busy || preparingGrant} onClick={() => setEditing(previous => !previous)}>
-          {!editing && <Pencil aria-hidden="true" />}{editing ? 'Düzenlemeyi kapat' : 'Kaynağı değiştir'}
+        {canEdit && <Button type="button" disabled={busy || preparingGrant} onClick={() => setEditing(true)}>
+          <Pencil aria-hidden="true" /> Kaynağı değiştir
         </Button>}
       </header>
       <dl className="project-settings-source-meta">
@@ -122,13 +120,13 @@ function ProjectSourceSettings({ project, user, section, connections, connection
             void verify(verification.target)
           }}>GitHub erişimini yeniden doğrula</Button>
       </div>}
-      {canEdit && <div id={editorId} hidden={!editing}>
-        {editing && <SourceEditor project={project} draft={draft} onDraft={setDraft} resources={resources}
+      {canEdit && editing && <Modal title="Kod kaynağını değiştir" wide onClose={() => setEditing(false)} canClose={!busy && !preparingGrant}>
+        <SourceEditor project={project} draft={draft} onDraft={setDraft} resources={resources}
           connections={connections} connectionsError={connectionsError} onConnections={onConnections}
           openManual={section === 'source' && current.kind === 'git' && !current.repositoryGrantId}
           busy={busy} preparingGrant={preparingGrant} onGrantPendingChange={setPreparingGrant} saving={sourceAction.busy} error={sourceAction.error}
-          onSave={() => { if (!busy && !preparingGrant) void sourceAction.act(saveSource, 'Kod kaynağı güncellendi.') }} />}
-      </div>}
+          onSave={() => { if (!busy && !preparingGrant) void sourceAction.act(saveSource, 'Kod kaynağı güncellendi.') }} />
+      </Modal>}
     </section>
     {legacy && !editing && verification?.phase !== 'pending' && <GitHubSourceAccess key={JSON.stringify([current.location, current.ref])}
       project={project} userId={user.id} reloadConnections={reloadConnections} initiallyOpen={section === 'github' || window.location.hash === '#github-source-heading'}

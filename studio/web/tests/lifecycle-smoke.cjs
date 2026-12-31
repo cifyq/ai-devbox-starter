@@ -1,5 +1,6 @@
 const assert = require('node:assert/strict')
 const catalog = require('../../engine/actions.json')
+const { openStep, nextStep } = require('./steps.cjs')
 
 async function actionSearchSmoke(browser, base) {
   const project = { id: 'action-search', name: 'Servis eylemleri', role: 'owner', source: { kind: 'empty' } }
@@ -241,6 +242,7 @@ async function lifecycleSmoke(browser, base) {
     const openLifecycle = async () => {
       await button('Akış oluştur').click()
       await create.getByRole('combobox', { name: 'Başlangıç şablonu' }).selectOption('lifecycle')
+      await openStep(create, 'Ayarlar')
     }
 
     await page.goto(new URL(`/?project=${github.id}`, base).href)
@@ -317,6 +319,7 @@ async function lifecycleSmoke(browser, base) {
     await select('Kaynak türü').selectOption('pipeline')
     await select('Sağlayıcı').selectOption('azure-devops')
     await select('Bağlantı').selectOption('az')
+    await nextStep(resource)
     await resource.getByLabel('Azure DevOps kuruluşu').fill('studio')
     await resource.getByLabel('Azure DevOps projesi').fill('first')
     await button('İşlem hattını bul').click()
@@ -329,8 +332,10 @@ async function lifecycleSmoke(browser, base) {
     await resource.getByLabel('Azure DevOps kuruluşu').fill('another-unit')
     assert.equal(await resource.getByLabel('Azure DevOps projesi').inputValue(), '')
     assert.equal(await pipeline.inputValue(), '')
+    await openStep(resource, 'Kaynak')
     await select('Sağlayıcı').selectOption('github')
     await select('Bağlantı').selectOption('gh')
+    await nextStep(resource)
     await resource.getByLabel('Depo', { exact: true }).fill('studio/first')
     await button('GitHub iş akışını bul').click()
     await select('GitHub iş akışını bul').selectOption('build')

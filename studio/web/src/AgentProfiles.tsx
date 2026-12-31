@@ -1,5 +1,5 @@
 import { useRef, useState } from 'react'
-import { ArrowLeft, BookOpen, ChevronDown, CircleCheck, Cable, Play, Plus, Sparkles, Trash2 } from 'lucide-react'
+import { BookOpen, ChevronDown, CircleCheck, Cable, Play, Plus, Sparkles, Trash2 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import type { AgentProfile, AgentProfileInput, AgentSkill, AgentTest, Connection, McpSelection, NativeAgent, Project } from './api'
@@ -8,6 +8,7 @@ import { agents, providerNames } from './catalog'
 import { profileRevisionKey } from './profileState'
 import { ProviderIcon } from './ProviderIcon'
 import { ConnectionDialog } from './Settings'
+import { StepForm } from './StepForm'
 import { Empty, Feedback, Loading, Modal, PageTitle, useAction } from './ui'
 import './profiles.css'
 
@@ -36,11 +37,6 @@ export function AgentProfiles({ project, profiles, connections, error, pending, 
   const owner = project.role === 'owner'
   const testKeys = new Set(tested)
   const connectionsById = new Map(connections.map(connection => [connection.id, connection]))
-  if (editing && owner) {
-    return <ProfileEditor key={editing === 'new' ? 'new' : profileRevisionKey(editing)} project={project} connections={connections}
-      profile={editing === 'new' ? undefined : editing}
-      onClose={() => setEditing(undefined)} onSaved={() => { setEditing(undefined); onUpdate() }} onConnection={onConnection} />
-  }
   return <section className="page agent-profiles">
     <PageTitle title="Ajanlarım" detail="Akışlarda kullanacağınız ajan rollerini, modelleri ve araçları yönetin."
       action={<>
@@ -56,6 +52,9 @@ export function AgentProfiles({ project, profiles, connections, error, pending, 
       : profiles ? <Empty icon={<Sparkles size={28} aria-hidden="true" />} title="Henüz bir ajan profili yok">
         {owner ? 'İlk profiliniz için Codex, Claude Code veya GitHub Copilot’u seçin.' : 'Proje sahibinin oluşturduğu profiller burada görünür.'}
       </Empty> : !error && <Loading label="Ajan profilleri yükleniyor…" />}
+    {editing && owner && <ProfileEditor key={editing === 'new' ? 'new' : profileRevisionKey(editing)} project={project} connections={connections}
+      profile={editing === 'new' ? undefined : editing}
+      onClose={() => setEditing(undefined)} onSaved={() => { setEditing(undefined); onUpdate() }} onConnection={onConnection} />}
     {deleting && <Modal title="Ajan profilini kaldır" onClose={() => setDeleting(undefined)}>
       <p><strong>{deleting.name}</strong> yeni akışlar için listeden kaldırılacak. Yayımlanmış sürümler kayıtlı ayarlarını kullanır.</p>
       <Feedback error={action.error} />
@@ -180,83 +179,81 @@ function ProfileEditor({ profile, project, connections, onClose, onSaved, onConn
     return `new-${nextRowId.current++}`
   }
 
-  return <section className="page profile-editor">
-    <button className="text-button back-link" type="button" onClick={onClose}><ArrowLeft size={17} aria-hidden="true" /> Ajanlarıma dön</button>
-    <PageTitle title={profile ? 'Ajan profilini düzenle' : 'Ajan oluştur'} detail="Ajanın rolünü ve görevlerinde kullanabileceği araçları belirleyin." />
-    <form className="profile-form" onSubmit={event => {
-      event.preventDefault()
-      void action.act(async () => {
-        if (!canSave) throw new Error('Bu ajan için bir proje bağlantısı seçin.')
-        const skillSizes = skills.map(({ skill }) => new TextEncoder().encode(skill.content).length)
-        if (skills.some(({ skill }) => !skill.name.trim() || !skill.content.trim()))
-          throw new Error('Her skill için bir ad ve yönerge girin.')
-        if (skillSizes.some(size => size > 8192) || skillSizes.reduce((sum, size) => sum + size, 0) > 32768)
-          throw new Error('Her skill en fazla 8 KiB, tüm skill metinleri toplam 32 KiB olabilir.')
-        if (servers.some(({ server }) => !server.name.trim() || !server.url.trim() || !server.tools.length))
-          throw new Error('Her MCP sunucusu için bir ad, adres ve en az bir araç seçin.')
-        const body = { ...fields, revision: profile?.revision, name: fields.name.trim(), model: fields.model?.trim() ?? '',
-          roleTitle: fields.role === 'staff' ? fields.roleTitle?.trim() : undefined,
-          skills: skills.map(({ skill }) => ({ ...skill, name: skill.name.trim() })),
-          mcpServers: servers.map(({ server }) => ({ ...server, name: server.name.trim(), url: server.url.trim() })) }
-        await request(profile ? `${path}/${profile.id}` : path, profile ? 'PUT' : 'POST', body)
-        onSaved()
-      })
-    }}>
-      <fieldset className="profile-block profile-basics" disabled={action.busy}>
-        <legend><span className="node-icon blue"><Sparkles size={17} aria-hidden="true" /></span> Ajan ayarları</legend>
-        <label>Profil adı<Input required maxLength={120} placeholder="Örn. API Reviewer" value={fields.name} onChange={event => setFields({ ...fields, name: event.target.value })} /></label>
-        <div className="two-fields">
-          <label>Ajan<select value={fields.agent} onChange={event => setFields({ ...fields, agent: event.target.value as NativeAgent, connectionId: '', model: '' })}>
-            {agents.filter(agent => agent.active).map(agent => <option key={agent.id} value={agent.id}>{agent.name}</option>)}
-          </select></label>
-          <label>Rol<select value={fields.role} onChange={event => setFields({ ...fields, role: event.target.value as AgentProfileInput['role'] })}>
-            {Object.entries(roleNames).map(([role, name]) => <option key={role} value={role}>{name}</option>)}
-          </select></label>
-        </div>
-        {fields.role === 'staff' && <label>Rol adı<Input required maxLength={120} placeholder="Örn. Muhasebeci" value={fields.roleTitle ?? ''}
-          onChange={event => setFields({ ...fields, roleTitle: event.target.value })} /></label>}
-        <div className="profile-connection-field">
-          <label>Model bağlantısı<select required value={fields.connectionId} onChange={event => setFields({ ...fields, connectionId: event.target.value })}>
-            <option value="">Proje bağlantısı seçin</option>
-            {fields.connectionId && !canSave && <option value={fields.connectionId} disabled>Bağlantı bulunamadı</option>}
-            {modelConnections.map(connection => <option key={connection.id} value={connection.id}>{connection.name}</option>)}
-          </select></label>
-          <Button type="button" variant="outline" onClick={() => setConnectionTarget({ provider: fields.agent })}>
-            <Plus size={16} aria-hidden="true" /> Bağlantı ekle</Button>
-        </div>
-        <label>Model (isteğe bağlı)<Input maxLength={160} value={fields.model ?? ''} placeholder="Sağlayıcının varsayılan modeli" onChange={event => setFields({ ...fields, model: event.target.value })} /></label>
-        <label>Rol talimatı (isteğe bağlı)<textarea rows={3} maxLength={16_384} value={fields.instructions} placeholder="Örn. Her bulguda dosya konumunu ve doğrulama adımını belirt." onChange={event => setFields({ ...fields, instructions: event.target.value })} /></label>
-      </fieldset>
-      <fieldset className="profile-block profile-skills" disabled={action.busy}>
-        <legend><span className="node-icon violet"><BookOpen size={17} aria-hidden="true" /></span> Skill’ler</legend>
-        <p className="muted">Ajanın görevi sırasında okuyacağı Markdown yönergeleri. Bir <code>SKILL.md</code> dosyasını metin olarak içe aktarabilirsiniz.</p>
-        {skills.map(({ id, skill }, index) => <SkillEditor key={id} skill={skill} role={fields.role} index={index} open={openSkill === id}
-          toggle={() => setOpenSkill(openSkill === id ? undefined : id)}
-          onChange={value => setSkills(previous => previous.map(entry => entry.id === id ? { id, skill: value } : entry))}
-          onRemove={() => setSkills(previous => previous.filter(entry => entry.id !== id))} />)}
-        <Button type="button" variant="outline" className="profile-add" disabled={skills.length >= 8} onClick={() => {
-          const rowId = reserveRowId()
-          setSkills([...skills, { id: rowId, skill: { name: '', content: '' } }])
-          setOpenSkill(rowId)
-        }}><Plus size={16} aria-hidden="true" /> Skill ekle</Button>
-      </fieldset>
-      <fieldset className="profile-block profile-mcp" disabled={action.busy}>
-        <legend><span className="node-icon green"><Cable size={17} aria-hidden="true" /></span> MCP sunucuları</legend>
-        <p className="muted">Bir sunucunun adresini girin, araçları keşfedin ve ajan için kullanılabilecek araçları seçin.</p>
-        {servers.map(({ id, server }, index) => <McpEditor key={id} projectId={project.id} server={server} connections={shared}
-          index={index} open={openServer === id} toggle={() => setOpenServer(openServer === id ? undefined : id)}
-          onChange={value => changeServer(id, value)} onRemove={() => setServers(previous => previous.filter(entry => entry.id !== id))}
-          onConnection={() => setConnectionTarget({ provider: 'mcp', serverId: id, endpoint: server.url })} />)}
-        <Button type="button" variant="outline" className="profile-add" disabled={servers.length >= 4} onClick={() => {
-          const rowId = reserveRowId()
-          setServers([...servers, { id: rowId, server: { name: '', url: '', tools: [] } }])
-          setOpenServer(rowId)
-        }}><Plus size={16} aria-hidden="true" /> MCP bağla</Button>
-      </fieldset>
-      <Feedback error={action.error} />
-      <div className="profile-submit button-row"><Button type="submit" disabled={action.busy}>{action.busy ? 'Kaydediliyor…' : 'Profili kaydet'}</Button>
-        <Button variant="outline" type="button" onClick={onClose}>Vazgeç</Button></div>
-    </form>
+  function checkSkills() {
+    const sizes = skills.map(({ skill }) => new TextEncoder().encode(skill.content).length)
+    if (skills.some(({ skill }) => !skill.name.trim() || !skill.content.trim())) return 'Her skill için bir ad ve yönerge girin.'
+    if (sizes.some(size => size > 8192) || sizes.reduce((sum, size) => sum + size, 0) > 32768)
+      return 'Her skill en fazla 8 KiB, tüm skill metinleri toplam 32 KiB olabilir.'
+  }
+
+  function save() {
+    void action.act(async () => {
+      const body = { ...fields, revision: profile?.revision, name: fields.name.trim(), model: fields.model?.trim() ?? '',
+        roleTitle: fields.role === 'staff' ? fields.roleTitle?.trim() : undefined,
+        skills: skills.map(({ skill }) => ({ ...skill, name: skill.name.trim() })),
+        mcpServers: servers.map(({ server }) => ({ ...server, name: server.name.trim(), url: server.url.trim() })) }
+      await request(profile ? `${path}/${profile.id}` : path, profile ? 'PUT' : 'POST', body)
+      onSaved()
+    })
+  }
+
+  return <>
+    <Modal title={profile ? 'Ajan profilini düzenle' : 'Ajan oluştur'} wide onClose={onClose} canClose={!action.busy}>
+      <StepForm busy={action.busy} onSubmit={save} submit={action.busy ? 'Kaydediliyor…' : 'Profili kaydet'} footer={<Feedback error={action.error} />} steps={[
+        { id: 'agent', title: 'Ajan', check: () => canSave ? undefined : 'Bu ajan için bir proje bağlantısı seçin.', content:
+          <fieldset className="profile-block" disabled={action.busy}>
+            <label>Profil adı<Input required maxLength={120} placeholder="Örn. API Reviewer" value={fields.name} onChange={event => setFields({ ...fields, name: event.target.value })} /></label>
+            <div className="two-fields">
+              <label>Ajan<select value={fields.agent} onChange={event => setFields({ ...fields, agent: event.target.value as NativeAgent, connectionId: '', model: '' })}>
+                {agents.filter(agent => agent.active).map(agent => <option key={agent.id} value={agent.id}>{agent.name}</option>)}
+              </select></label>
+              <label>Rol<select value={fields.role} onChange={event => setFields({ ...fields, role: event.target.value as AgentProfileInput['role'] })}>
+                {Object.entries(roleNames).map(([role, name]) => <option key={role} value={role}>{name}</option>)}
+              </select></label>
+            </div>
+            {fields.role === 'staff' && <label>Rol adı<Input required maxLength={120} placeholder="Örn. Muhasebeci" value={fields.roleTitle ?? ''}
+              onChange={event => setFields({ ...fields, roleTitle: event.target.value })} /></label>}
+            <div className="profile-connection-field">
+              <label>Model bağlantısı<select required value={fields.connectionId} onChange={event => setFields({ ...fields, connectionId: event.target.value })}>
+                <option value="">Proje bağlantısı seçin</option>
+                {fields.connectionId && !canSave && <option value={fields.connectionId} disabled>Bağlantı bulunamadı</option>}
+                {modelConnections.map(connection => <option key={connection.id} value={connection.id}>{connection.name}</option>)}
+              </select></label>
+              <Button type="button" variant="outline" onClick={() => setConnectionTarget({ provider: fields.agent })}>
+                <Plus size={16} aria-hidden="true" /> Bağlantı ekle</Button>
+            </div>
+            <label>Model (isteğe bağlı)<Input maxLength={160} value={fields.model ?? ''} placeholder="Sağlayıcının varsayılan modeli" onChange={event => setFields({ ...fields, model: event.target.value })} /></label>
+            <label>Rol talimatı (isteğe bağlı)<textarea rows={3} maxLength={16_384} value={fields.instructions} placeholder="Örn. Her bulguda dosya konumunu ve doğrulama adımını belirt." onChange={event => setFields({ ...fields, instructions: event.target.value })} /></label>
+          </fieldset> },
+        { id: 'skills', title: 'Skill’ler', check: checkSkills, content:
+          <fieldset className="profile-block" disabled={action.busy}>
+            <p className="muted">Ajanın görevi sırasında okuyacağı Markdown yönergeleri. Bir <code>SKILL.md</code> dosyasını metin olarak içe aktarabilirsiniz.</p>
+            {skills.map(({ id, skill }, index) => <SkillEditor key={id} skill={skill} role={fields.role} index={index} open={openSkill === id}
+              toggle={() => setOpenSkill(openSkill === id ? undefined : id)}
+              onChange={value => setSkills(previous => previous.map(entry => entry.id === id ? { id, skill: value } : entry))}
+              onRemove={() => setSkills(previous => previous.filter(entry => entry.id !== id))} />)}
+            <Button type="button" variant="outline" className="profile-add" disabled={skills.length >= 8} onClick={() => {
+              const rowId = reserveRowId()
+              setSkills([...skills, { id: rowId, skill: { name: '', content: '' } }])
+              setOpenSkill(rowId)
+            }}><Plus size={16} aria-hidden="true" /> Skill ekle</Button>
+          </fieldset> },
+        { id: 'mcp', title: 'MCP araçları', check: () => servers.some(({ server }) => !server.name.trim() || !server.url.trim() || !server.tools.length)
+          ? 'Her MCP sunucusu için bir ad, adres ve en az bir araç seçin.' : undefined, content:
+          <fieldset className="profile-block" disabled={action.busy}>
+            <p className="muted">Bir sunucunun adresini girin, araçları keşfedin ve ajan için kullanılabilecek araçları seçin.</p>
+            {servers.map(({ id, server }, index) => <McpEditor key={id} projectId={project.id} server={server} connections={shared}
+              index={index} open={openServer === id} toggle={() => setOpenServer(openServer === id ? undefined : id)}
+              onChange={value => changeServer(id, value)} onRemove={() => setServers(previous => previous.filter(entry => entry.id !== id))}
+              onConnection={() => setConnectionTarget({ provider: 'mcp', serverId: id, endpoint: server.url })} />)}
+            <Button type="button" variant="outline" className="profile-add" disabled={servers.length >= 4} onClick={() => {
+              const rowId = reserveRowId()
+              setServers([...servers, { id: rowId, server: { name: '', url: '', tools: [] } }])
+              setOpenServer(rowId)
+            }}><Plus size={16} aria-hidden="true" /> MCP bağla</Button>
+          </fieldset> },
+      ]} />
+    </Modal>
     {connectionTarget && <ConnectionDialog project={project} forAgent={connectionTarget} onClose={() => setConnectionTarget(undefined)}
       onAdded={connection => {
         setAdded(previous => [...previous, connection])
@@ -267,7 +264,7 @@ function ProfileEditor({ profile, project, connections, onClose, onSaved, onConn
         setConnectionTarget(undefined)
         onConnection()
       }} />}
-  </section>
+  </>
 }
 
 type ItemEditor<T> = {

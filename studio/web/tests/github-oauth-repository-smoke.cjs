@@ -1,4 +1,5 @@
 const assert = require('node:assert/strict')
+const { openStep } = require('./steps.cjs')
 
 async function githubOAuthRepositorySmoke(browser, base) {
   const project = { id: 'github-oauth-picker', name: 'Depo seçimi', role: 'owner', source: { kind: 'empty', location: '' } }
@@ -65,6 +66,8 @@ async function githubOAuthRepositorySmoke(browser, base) {
       await page.goto(new URL(`/?project=${project.id}`, base).href)
       await page.getByRole('button', { name: 'Akış oluştur', exact: true }).click()
       await page.getByLabel('Başlangıç şablonu').selectOption(templateId)
+      if (templateId === 'empty') await page.getByLabel('Akış adı').fill('Boş akış')
+      await openStep(page.getByRole('dialog', { name: 'Akış oluştur' }), 'Ayarlar')
     }
     const dialog = page.getByRole('dialog', { name: 'Akış oluştur' })
     const sourceField = dialog.getByRole('region', { name: 'Akış deposu', exact: true })

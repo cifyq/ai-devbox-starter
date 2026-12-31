@@ -136,6 +136,7 @@ async function githubSourceSmoke(browser, base) {
     await github.waitForURL(createUrl.href)
     assert.equal(page.url(), settings.href)
     await github.close()
+    await page.getByRole('dialog', { name: 'Kod kaynağını değiştir', exact: true }).getByRole('button', { name: 'Pencereyi kapat' }).click()
     await button('Proje oluştur').click()
     const projectDialog = page.getByRole('dialog', { name: 'Proje oluştur', exact: true })
     const createFromDialog = projectDialog.getByRole('link', { name: 'GitHub’da depo oluştur', exact: true })

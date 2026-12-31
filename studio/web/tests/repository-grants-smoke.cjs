@@ -1,4 +1,5 @@
 const assert = require('node:assert/strict')
+const { openStep, nextStep } = require('./steps.cjs')
 
 async function repositoryGrantsSmoke(browser, base) {
   const project = { id: 'grants', name: 'Depo izinleri', role: 'owner', source: { kind: 'empty', location: '' } }
@@ -54,6 +55,7 @@ async function repositoryGrantsSmoke(browser, base) {
     const chooseWeather = async () => {
       await button('Akış oluştur').click()
       await page.getByRole('combobox', { name: 'Başlangıç şablonu' }).selectOption('weather')
+      await openStep(page.getByRole('dialog', { name: 'Akış oluştur' }), 'Ayarlar')
     }
     await page.goto(new URL(`/?project=${project.id}&view=resources`, base).href)
     const form = page.getByRole('dialog', { name: 'Proje kaynağı ekle' })
@@ -66,6 +68,7 @@ async function repositoryGrantsSmoke(browser, base) {
       await button('Kaynak ekle').click()
       await select('Kaynak türü').selectOption('repository')
       await select('Bağlantı').selectOption(oauth.id)
+      await nextStep(form)
     }
     await openGrant()
     await button('GitHub deposu bul').click()
@@ -73,11 +76,15 @@ async function repositoryGrantsSmoke(browser, base) {
     assert.equal(await name.inputValue(), catalog)
     await picker.selectOption(longRepository)
     assert.equal(await name.inputValue(), longRepository.slice(0, 120))
+    await openStep(form, 'Kaynak')
     await select('Bağlantı').selectOption(secondAccount.id)
+    await nextStep(form)
     assert.equal(await name.inputValue(), '')
     assert.equal(await repository.inputValue(), '')
     assert.equal(await picker.count(), 0)
+    await openStep(form, 'Kaynak')
     await select('Bağlantı').selectOption(oauth.id)
+    await nextStep(form)
     await button('GitHub deposu bul').click()
     await picker.selectOption(catalog)
     await repository.fill('Fixture/Manual')
@@ -106,11 +113,15 @@ async function repositoryGrantsSmoke(browser, base) {
 
     await openGrant()
     await repository.fill('Fixture/Manual')
+    await openStep(form, 'Kaynak')
     await select('Sağlayıcı').selectOption('azure-devops')
-    assert.equal(await name.inputValue(), '')
-    assert.equal(await name.getAttribute('required'), '')
+    // The name is on the next step, which stays closed until a connection is chosen.
+    const hiddenName = form.getByLabel('Kaynak adı', { exact: true })
+    assert.equal(await hiddenName.inputValue(), '')
+    assert.equal(await hiddenName.getAttribute('required'), '')
     await select('Sağlayıcı').selectOption('github')
     await select('Bağlantı').selectOption(oauth.id)
+    await nextStep(form)
     await name.fill('Elle girilen depo')
     await button('GitHub deposu bul').click()
     await picker.selectOption(catalog)

@@ -38,31 +38,9 @@
 .profile-actions .profile-test { color: var(--primary); }
 .profile-actions .danger-quiet { margin-inline-start: auto; }
 
-.profile-editor { max-width: 1140px; }
-.profile-form {
-  grid-template-columns: minmax(0, .9fr) minmax(0, 1.1fr);
-  grid-template-areas: "basics skills" "basics mcp";
-  gap: 15px;
-  align-items: start;
-}
 
-.profile-basics { grid-area: basics; }
-.profile-skills { grid-area: skills; }
-.profile-mcp { grid-area: mcp; }
+.profile-block { display: grid; gap: var(--space-4); min-width: 0; margin: 0; padding: 0; border: 0; }
 
-.profile-block {
-  display: grid;
-  gap: 13px;
-  min-width: 0;
-  margin: 0;
-  padding: 12px 17px 18px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-  background: var(--white);
-}
-
-.profile-block > legend { padding: 0 7px; font-size: 1.02rem; font-weight: 600; }
-.profile-block > legend .node-icon { display: inline-grid; width: 31px; height: 31px; margin-inline-end: 4px; vertical-align: middle; }
 .profile-add { justify-self: start; }
 .profile-connection-field { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; align-items: end; }
 
@@ -99,28 +77,12 @@
 .mcp-tool input { width: 17px; height: 17px; min-height: 0; margin: 0; flex: none; accent-color: var(--primary); }
 .mcp-tool small { display: block; font-size: .75rem; color: var(--muted); }
 
-.profile-form > .feedback, .profile-submit { grid-column: 1 / -1; }
-.profile-form :is(input, select, textarea, button):focus-visible { scroll-margin-bottom: 76px; }
-.profile-submit {
-  position: sticky;
-  bottom: 0;
-  z-index: 2;
-  align-self: end;
-  min-height: 62px;
-  padding-block: 9px;
-  border-top: 1px solid var(--line);
-  background: var(--paper);
-}
-
-@media (max-width: 1040px) {
+@media (max-width: 560px) {
   .profile-connection-field { grid-template-columns: minmax(0, 1fr); }
   .profile-connection-field > button { justify-self: start; }
 }
 
 @media (max-width: 740px) {
-  .profile-form { grid-template-columns: minmax(0, 1fr); grid-template-areas: "basics" "skills" "mcp"; }
-  .profile-block { padding: 9px 12px 14px; }
-  .profile-submit { padding-bottom: max(9px, env(safe-area-inset-bottom)); }
   .profile-card [data-slot="button"], .profile-block [data-slot="button"], .profile-card .icon-button, .profile-block .icon-button { min-height: 44px; }
-  .profile-form :is(input, select, textarea) { font-size: 1rem; }
+  .profile-block :is(input, select, textarea) { font-size: 1rem; }
 }

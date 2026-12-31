@@ -1,4 +1,5 @@
 const assert = require('node:assert/strict')
+const { openStep, nextStep } = require('./steps.cjs')
 
 async function jiraKeyPullSmoke(browser, base) {
   const source = { kind: 'git', location: 'https://github.com/Team/Pull-Repo.git', ref: 'refs/heads/main' }
@@ -81,22 +82,26 @@ async function jiraKeyPullSmoke(browser, base) {
       if (tail?.startsWith('/flows/')) return reply(flows.find(item => item.id === tail.split('/').at(-1)))
       return reply({ error: path }, 404)
     })
-    const composer = page.getByRole('region', { name: 'Ne yapılmasını istiyorsunuz?' })
+    const launcher = page.getByRole('region', { name: 'Ne yapılmasını istiyorsunuz?' })
+    const composer = page.getByRole('dialog', { name: 'Görev ver', exact: true })
     const dialog = page.getByRole('dialog', { name: 'Görevi çalıştır', exact: true })
     const open = async (target = project) => {
       await page.goto(new URL(`/?project=${target.id}`, base).href)
+      await launcher.getByRole('button', { name: 'Görev ver', exact: true }).click()
       await composer.waitFor()
     }
     const choose = async flowId => {
       await composer.getByRole('combobox', { name: 'Görev akışı' }).selectOption(flowId)
     }
     const jiraSource = () => composer.getByRole('radio', { name: 'Jira’dan al' })
+    const proceed = () => composer.getByRole('button', { name: 'Devam', exact: true })
     const start = () => composer.getByRole('button', { name: 'Jira görevini çalıştır', exact: true })
     const keyField = () => composer.getByRole('textbox', { name: 'Jira görev numarası' })
     const fetchPreview = () => composer.getByRole('button', { name: 'Görevi getir', exact: true })
 
     // The toggle exists only for a jira-task flow with a Jira resource.
     await open()
+    await choose('')
     assert.equal(await composer.getByRole('radio', { name: 'Panelde yaz' }).count(), 0)
     await choose('plain-flow')
     assert.equal(await composer.getByRole('radio', { name: 'Panelde yaz' }).count(), 0)
@@ -105,7 +110,7 @@ async function jiraKeyPullSmoke(browser, base) {
     resources = []
     await open()
     await choose('jira-flow')
-    await composer.getByRole('button', { name: 'Çalıştırmayı hazırla', exact: true }).waitFor()
+    await composer.getByText(/Bu görev şu akışla çalışacak:/).waitFor()
     assert.equal(await composer.getByRole('radio', { name: 'Panelde yaz' }).count(), 0)
     resources = [jiraResource]
 
@@ -114,7 +119,7 @@ async function jiraKeyPullSmoke(browser, base) {
     await choose('jira-flow')
     await jiraSource().check()
     assert.equal(await composer.getByRole('textbox', { name: 'Görev başlığı' }).count(), 0)
-    assert.equal(await start().isDisabled(), true)
+    assert.equal(await proceed().isDisabled(), true)
     await composer.getByText('Görev OPS projesinden alınır. Sonuç bu göreve yorum olarak eklenir ve durumu güncellenir.').waitFor()
     await keyField().fill('ops-400')
     assert.equal(await keyField().inputValue(), 'OPS-400')
@@ -122,28 +127,29 @@ async function jiraKeyPullSmoke(browser, base) {
       await keyField().fill(key.toLowerCase())
       await fetchPreview().click()
       await composer.getByText(text, { exact: true }).waitFor()
-      assert.equal(await start().isDisabled(), true)
+      assert.equal(await proceed().isDisabled(), true)
     }
     await keyField().fill('ops-7')
     await fetchPreview().click()
     await composer.getByText('OPS-7 · Sepet toplamını düzelt', { exact: true }).waitFor()
     await composer.getByText('Tür: Story · Durum: To Do').waitFor()
     assert.equal(await composer.getByRole('link', { name: 'Jira’da aç' }).getAttribute('href'), 'https://x.atlassian.net/browse/OPS-7')
-    assert.equal(await start().isEnabled(), true)
+    assert.equal(await proceed().isEnabled(), true)
     assert.deepEqual(previewCalls.at(-1), ['jira-flow', 'OPS-7'])
     await keyField().fill('OPS-70')
     assert.equal(await composer.getByTestId('jira-preview').count(), 0)
-    assert.equal(await start().isDisabled(), true)
+    assert.equal(await proceed().isDisabled(), true)
 
     // An active run needs explicit confirmation.
     await keyField().fill('OPS-8')
     await fetchPreview().click()
     await composer.getByText('OPS-8 için devam eden bir çalıştırma var (Çalışıyor).').waitFor()
-    assert.equal(await start().isDisabled(), true)
+    assert.equal(await proceed().isDisabled(), true)
     await composer.getByRole('checkbox', { name: 'Yine de yeni çalıştırma başlat' }).check()
-    assert.equal(await start().isEnabled(), true)
+    assert.equal(await proceed().isEnabled(), true)
 
     // The run dialog shows the preview read-only and reuses one request id for a repeated submit.
+    await nextStep(composer)
     await start().click()
     await dialog.waitFor()
     await dialog.getByText('OPS-8 · Kupon alanı', { exact: true }).waitFor()
@@ -168,6 +174,7 @@ async function jiraKeyPullSmoke(browser, base) {
     await jiraSource().check()
     await keyField().fill('OPS-7')
     await fetchPreview().click()
+    await nextStep(composer)
     await start().click()
     await dialog.getByRole('button', { name: 'Çalıştır', exact: true }).click()
     await page.waitForURL(url => url.searchParams.get('run') === 'pulled-run')
@@ -180,6 +187,7 @@ async function jiraKeyPullSmoke(browser, base) {
     await jiraSource().check()
     await keyField().fill('OPS-7')
     await fetchPreview().click()
+    await nextStep(composer)
     await start().click()
     await dialog.getByRole('button', { name: 'Çalıştır', exact: true }).waitFor()
     const staleText = 'Yayımlanan akış değişti. Güncel akışı yükleyip görevi yeniden başlatın.'
@@ -203,6 +211,9 @@ async function jiraKeyPullSmoke(browser, base) {
       await loaded
       // Let React render the loaded run list before a note is declared absent.
       await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+      await composer.getByRole('textbox', { name: 'Görev başlığı' }).fill('Not sonrası görev')
+      await composer.getByRole('textbox', { name: 'Görev açıklaması ve kabul ölçütleri' }).fill('Kabul ölçütü')
+      await openStep(composer, 'Onay')
       await composer.getByRole('button', { name: 'Çalıştırmayı hazırla', exact: true }).waitFor()
       return composer.getByTestId('draft-pr-note')
     }
@@ -211,8 +222,6 @@ async function jiraKeyPullSmoke(browser, base) {
     let note = await noteInComposer()
     await note.getByText(noteText, { exact: false }).waitFor()
     assert.equal(await note.getByRole('link', { name: '#12' }).getAttribute('href'), pr)
-    await composer.getByRole('textbox', { name: 'Görev başlığı' }).fill('Not sonrası görev')
-    await composer.getByRole('textbox', { name: 'Görev açıklaması ve kabul ölçütleri' }).fill('Kabul ölçütü')
     assert.equal(await composer.getByRole('button', { name: 'Çalıştırmayı hazırla', exact: true }).isEnabled(), true)
     await composer.getByRole('button', { name: 'Çalıştırmayı hazırla', exact: true }).click()
     await dialog.getByTestId('draft-pr-note').getByText(noteText, { exact: false }).waitFor()
