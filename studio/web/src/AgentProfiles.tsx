@@ -1,17 +1,17 @@
 import { useRef, useState } from 'react'
-import { ArrowLeft, BookOpen, ChevronDown, CircleCheck, Cable, GitFork, Play, Plus, Sparkles, Terminal, Trash2 } from 'lucide-react'
+import { ArrowLeft, BookOpen, ChevronDown, CircleCheck, Cable, Play, Plus, Sparkles, Trash2 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import type { AgentProfile, AgentProfileInput, AgentSkill, AgentTest, Connection, McpSelection, NativeAgent, Project } from './api'
 import { message, projectPath, request } from './api'
 import { agents, providerNames } from './catalog'
 import { profileRevisionKey } from './profileState'
+import { ProviderIcon } from './ProviderIcon'
 import { ConnectionDialog } from './Settings'
 import { Empty, Feedback, Loading, Modal, PageTitle, useAction } from './ui'
 import './profiles.css'
 
 const roleNames = { coder: 'Kodlayıcı', reviewer: 'İnceleyici', staff: 'Özel ajan' }
-const profileIcons = { codex: Terminal, claude: Sparkles, copilot: GitFork }
 
 function endpoint(projectId: string) {
   return projectPath(projectId, '/agent-profiles')
@@ -77,12 +77,11 @@ function ProfileCard({ projectId, profile, connection, tested, onTested, onEdit,
   onEdit?: () => void
   onDelete?: () => void
 }) {
-  const Icon = profileIcons[profile.agent]
   const [result, setResult] = useState<AgentTest>()
   const action = useAction()
   return <article className="profile-card">
     <header className="agent-card-heading">
-      <span className={`agent-mark ${profile.agent}`} aria-hidden="true"><Icon size={19} /></span>
+      <ProviderIcon provider={profile.agent} />
       <div><h2>{profile.name}</h2><p>{providerNames[profile.agent]} <span className="profile-role">{profile.roleTitle || roleNames[profile.role]}</span></p>
         {profile.model && <p className="profile-model">{profile.model}</p>}</div>
       {tested && connection && <span className="subtle-badge active-badge"><CircleCheck size={14} aria-hidden="true" /> Son sürüm test edildi</span>}

@@ -36,7 +36,8 @@ type CanvasEdge = Edge<{ when?: GraphEdge['when'] }>
 const canBranch = (type?: NodeType) => type === 'condition' || type === 'approval'
 const minZoom = 0.15
 const maxZoom = 1.8
-const fitOptions = { padding: 0.25, maxZoom: 1.12 }
+// Pixel padding keeps the steps readable on wide flows and clear of the floating toolbars.
+const fitOptions = { padding: { top: '72px', right: '36px', bottom: '72px', left: '36px' }, maxZoom: 1.12 } as const
 
 function CardNode({ data }: NodeProps<CanvasNode>) {
   const { label, type } = data.spec

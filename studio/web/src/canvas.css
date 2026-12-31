@@ -73,15 +73,15 @@
   color: var(--editor-ink);
   box-shadow: none;
   font-size: 1.13rem;
-  font-weight: 700;
+  font-weight: 600;
   letter-spacing: -.02em;
 }
 
 .flow-studio .flow-name:is(:hover, :focus) { border-color: var(--editor-line); background: var(--editor-field); }
-.flow-studio .version-line { display: flex; gap: 4px 10px; flex-wrap: wrap; margin: 2px 0 0 8px; min-height: 19px; font-size: .72rem; }
+.flow-studio .version-line { display: flex; gap: 4px 10px; flex-wrap: wrap; margin: 2px 0 0 8px; min-height: 19px; font-size: .75rem; }
 .flow-studio .version-line > span { display: inline-flex; align-items: center; gap: 6px; }
 .flow-studio .flow-version { color: var(--gold-ink); }
-.flow-studio .flow-version.published { color: var(--editor-accent); }
+.flow-studio .flow-version.published { color: var(--green-ink); }
 .flow-studio .flow-unsaved { color: var(--editor-muted); }
 .flow-studio .version-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
 .flow-studio .editor-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 6px; }
@@ -125,7 +125,7 @@
 .flow-studio :is(.canvas-add-actions, .canvas-step-tools) { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .flow-studio .canvas-tools button[data-variant="outline"] { background: var(--editor-surface); }
 .flow-studio .canvas-tools button[data-variant="outline"]:hover { background: var(--accent); }
-.flow-studio .palette-button { background: var(--editor-accent); color: var(--primary-foreground); font-weight: 750; }
+.flow-studio .palette-button { background: var(--editor-accent); color: var(--primary-foreground); font-weight: 600; }
 .flow-studio .palette-button:hover:not(:disabled) { background: var(--editor-accent-hover); }
 
 .flow-studio .canvas-step-selector { position: relative; max-width: 180px; }
@@ -140,7 +140,7 @@
   border-radius: 6px;
   text-overflow: ellipsis;
   font-size: .79rem;
-  font-weight: 650;
+  font-weight: 600;
 }
 
 .flow-studio .canvas-step-selector > svg { position: absolute; inset: 12px 8px auto auto; color: var(--editor-muted); pointer-events: none; }
@@ -173,7 +173,7 @@
 .flow-studio .step-palette-search input { min-height: 38px; padding-left: 34px; font-weight: 500; }
 .flow-studio .step-palette-results { overflow: auto; padding: 0 8px 10px; overscroll-behavior: contain; }
 .flow-studio .palette-group + .palette-group { margin-top: 7px; border-top: 1px solid var(--editor-line); }
-.flow-studio .palette-group h3 { color: var(--editor-muted); padding: 7px 6px 4px; font-weight: 650; font-size: .75rem; }
+.flow-studio .palette-group h3 { color: var(--editor-muted); padding: 7px 6px 4px; font-weight: 600; font-size: .75rem; }
 
 .flow-studio .palette-group button {
   display: flex;
@@ -211,18 +211,18 @@
 .flow-studio .flow-node {
   display: flex;
   align-items: center;
-  width: 208px;
-  min-height: 82px;
+  width: 216px;
+  min-height: 76px;
   gap: 9px;
-  padding: 9px;
+  padding: 12px;
   background: var(--white);
   border: 1px solid var(--graph-node-border);
-  border-radius: 9px;
-  box-shadow: 0 5px 10px var(--overlay-shadow);
+  border-radius: var(--radius);
+  box-shadow: 0 1px 3px var(--overlay-shadow);
 }
 
-.flow-studio .flow-node[data-kind="trigger"] { border-color: var(--gold-border); background: var(--gold-surface); }
-.flow-studio .flow-node .node-icon { width: 48px; height: 48px; }
+.flow-studio .flow-node[data-kind="trigger"] { border-color: var(--gold-border); }
+.flow-studio .flow-node .node-icon { width: 40px; height: 40px; }
 .flow-studio .node-copy { min-width: 0; }
 .flow-studio .node-copy strong {
   display: -webkit-box;
@@ -231,12 +231,12 @@
   overflow: hidden;
   overflow-wrap: anywhere;
   color: var(--editor-ink);
-  font-size: 13px;
-  font-weight: 720;
+  font-size: 14px;
+  font-weight: 600;
   line-height: 1.2;
 }
 
-.flow-studio .node-copy span { display: block; color: var(--editor-muted); margin-top: 4px; font-size: 11px; }
+.flow-studio .node-copy span { display: block; color: var(--editor-muted); margin-top: 3px; font-size: 12px; }
 
 .flow-studio .react-flow__node.selected .flow-node,
 .flow-studio .react-flow__node:focus-visible .flow-node {
@@ -288,8 +288,8 @@
   overflow: hidden;
   background: var(--editor-surface);
   border: 1px solid var(--control-border);
-  border-radius: 11px;
-  box-shadow: 0 12px 32px var(--overlay-shadow);
+  border-radius: var(--radius);
+  box-shadow: 0 8px 24px var(--overlay-shadow);
 }
 
 @media (min-width: 900px) {
@@ -306,7 +306,7 @@
 
 .flow-studio .inspector-heading { display: flex; align-items: center; gap: 8px; flex: none; padding: 9px 10px 9px 15px; border-bottom: 1px solid var(--editor-line); }
 .flow-studio .inspector-heading > svg { color: var(--editor-accent); }
-.flow-studio .inspector-heading h2 { flex: 1; font-size: .94rem; font-weight: 720; }
+.flow-studio .inspector-heading h2 { flex: 1; font-size: .94rem; font-weight: 600; }
 .flow-studio .inspector-content { overflow: auto; overscroll-behavior: contain; padding: 14px; }
 .flow-studio .inspector-content .stack-compact { gap: 13px; }
 .flow-studio :is(.inspector, .step-palette, .canvas-step-tools) :is(input, select, textarea) {
@@ -353,5 +353,5 @@
 
 @media (max-width: 355px) {
   .flow-studio .canvas-step-selector select { min-width: 84px; max-width: 84px; font-size: .75rem; }
-  .flow-studio .canvas-count { font-size: .68rem; }
+  .flow-studio .canvas-count { font-size: .75rem; }
 }

@@ -1,0 +1,5 @@
+.provider-icon { display: grid; flex: none; place-items: center; width: 36px; height: 36px; border-radius: var(--radius-sm); background: var(--accent-quiet); color: var(--ink); }
+.provider-icon-codex { background: var(--green-surface); color: var(--green-ink); }
+.provider-icon-claude { background: var(--gold-surface); color: var(--gold-ink); }
+.provider-icon-copilot { background: var(--violet-surface); color: var(--violet-ink); }
+.provider-icon:is(.provider-icon-jira, .provider-icon-azure, .provider-icon-azure-devops) { background: var(--blue-surface); color: var(--blue-ink); }

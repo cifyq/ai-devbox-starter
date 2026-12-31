@@ -16,7 +16,7 @@
   gap: 4px 12px;
   min-width: 0;
 }
-.run-configuration-summary { min-width: 0; color: var(--ink); font-size: 0.86rem; font-weight: 650; line-height: 1.45; overflow-wrap: anywhere; }
+.run-configuration-summary { min-width: 0; color: var(--ink); font-size: 0.86rem; font-weight: 600; line-height: 1.45; overflow-wrap: anywhere; }
 .run-configuration-toggle { flex: none; min-height: 44px; }
 .run-configuration-submit { grid-area: submit; min-height: 44px; }
 

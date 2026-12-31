@@ -23,8 +23,8 @@
   width: 42px;
   height: 42px;
   border-radius: var(--radius);
-  color: var(--green-ink);
-  background: var(--green-surface);
+  color: var(--ink);
+  background: var(--accent-quiet);
 }
 .project-settings-repository {
   font-size: 1.25rem;
@@ -37,7 +37,7 @@
 .project-settings-source-meta:empty { display: none; }
 .project-settings-source-meta > div { min-width: 0; }
 .project-settings-source-meta dt { color: var(--muted); font-size: .8rem; }
-.project-settings-source-meta dd { margin-top: 2px; overflow-wrap: anywhere; font-weight: 650; }
+.project-settings-source-meta dd { margin-top: 2px; overflow-wrap: anywhere; font-weight: 600; }
 .project-settings-workflow-note {
   display: flex;
   align-items: center;
@@ -68,7 +68,7 @@
   min-height: 54px;
   padding-block: 14px;
   font-size: 1rem;
-  font-weight: 700;
+  font-weight: 600;
 }
 .project-settings-page summary { min-height: 40px; padding-block: 8px; }
 .project-settings-page details[open] { padding-bottom: 16px; }

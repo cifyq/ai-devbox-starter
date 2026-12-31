@@ -1,11 +1,12 @@
 import { useState } from 'react'
-import { ArrowLeft, Cable, CircleDot, FolderGit2, Plus, Radio, Trash2, UserPlus } from 'lucide-react'
+import { ArrowLeft, CircleDot, FolderGit2, Plus, Radio, Trash2, UserPlus } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { githubRepository } from '@/lib/github-source'
 import { usesGitHubIssueTask, workflowRepository } from '@/lib/workflow-source'
 import type { Connection, Flow, Project, Source, Trigger, TriggerFilter } from './api'
 import { projectPath, request } from './api'
+import { ProviderIcon } from './ProviderIcon'
 import { agents, connectionProviders, providerNames, pullRequestConnection } from './catalog'
 import { GitHubAutomation } from './GitHubAutomation'
 import { GitHubLastEvent } from './GitHubIssueReadiness'
@@ -156,7 +157,7 @@ function SavedConnectionAccounts({ connections, loading, canRemoveShared, onRemo
         const githubApp = item.authMode === 'github_app'
         const browser = item.authMode === 'device' || item.authMode === 'oauth'
         return <li key={item.id}>
-          <span className="provider-connection-icon"><Cable size={17} aria-hidden="true" /></span>
+          <ProviderIcon provider={item.provider} />
           <div className="provider-connection-name">
             <strong>{item.name}</strong>
             <small>{githubApp ? 'GitHub depo erişimi' : providerNames[item.provider] ?? item.provider}{item.endpoint && ` · ${item.endpoint}`}</small>
