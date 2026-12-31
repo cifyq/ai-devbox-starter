@@ -5,6 +5,7 @@ import type { Connection, Project } from './api'
 import { projectPath, readObject, request } from './api'
 import { providerNames } from './catalog'
 import type { IntegrationResource } from './LifecycleActions'
+import { StepForm } from './StepForm'
 import { Empty, Feedback, Loading, Modal, PageTitle, useAction, useResource } from './ui'
 
 const kinds = {
@@ -179,8 +180,7 @@ function ResourceDialog({ path, connections, connectionsPending, connectionsErro
   const [jiraIssue, setJiraIssue] = useState('')
   const [jiraStatus, setJiraStatus] = useState('done')
 
-  return <Modal title="Proje kaynağı ekle" onClose={onClose}><form onSubmit={event => {
-    event.preventDefault()
+  function save() {
     void action.act(async () => {
       const config = Object.fromEntries(Object.entries(form.config).filter(([, item]) => typeof item === 'boolean' || item.trim()))
       const encoded: Record<string, unknown> = {}
@@ -198,96 +198,102 @@ function ResourceDialog({ path, connections, connectionsPending, connectionsErro
       await request(path, 'POST', { name, kind: form.kind, provider: form.provider, connectionId: form.connectionId || undefined, config: encoded })
       onSaved()
     })
-  }}>
-    <label>Kaynak adı<input required={githubRepository === undefined} maxLength={resourceNameLimit}
-      value={form.name ?? defaultName} placeholder={defaultName || undefined} onChange={event => setForm({ ...form, name: event.target.value })} /></label>
-    <label>Kaynak türü<select value={form.kind} onChange={event => {
-      const kind = event.target.value as Kind
-      setForm({ ...form, kind, provider: kinds[kind].providers[0], connectionId: '', config: {} })
-      setPurposes({ checkout: true, 'pull-request': false })
-    }}>{Object.entries(kinds).filter(([kind]) => owner || kind !== 'staging').map(([kind, item]) => <option key={kind} value={kind}>{item.label}</option>)}</select></label>
-    <label>Sağlayıcı<select value={form.provider} onChange={event => setForm({ ...form, provider: event.target.value, connectionId: '', config: {} })}>
-      {kinds[form.kind].providers.map(provider => <option key={provider} value={provider}>{providerNames[provider] ?? provider}</option>)}
-    </select></label>
-    {form.kind !== 'staging' && <label>Bağlantı<select value={form.connectionId} required onChange={event => setForm({ ...form, connectionId: event.target.value, config: {} })}>
-      <option value="">Bağlantı seçin</option>
-      {suitable.map(item => <option key={item.id} value={item.id}>{item.name} ({item.scope === 'project' ? 'Proje' : 'Kişisel'})</option>)}
-    </select></label>}
-    {form.kind !== 'staging' && <>
-      <Feedback error={connectionsError} onRetry={onRetryConnections} retrying={connectionsPending} />
-      {!connections && connectionsPending && !connectionsError && <Loading label="Bağlantılar yükleniyor…" />}
-      {connections && !suitable.length && <p className="muted">Önce Bağlantılar bölümünde bu sağlayıcıya yetkili bir bağlantı kaydedin.</p>}
-    </>}
-    {form.connectionId && discovery.map(step => {
-      const context = Object.fromEntries((step.needs ?? []).flatMap(key => value(key) ? [[key, value(key)]] : []))
-      if (Object.keys(context).length !== (step.needs?.length ?? 0)) return null
-      return <DiscoveryPicker key={JSON.stringify([form.connectionId, step.kind, context])}
-        path={path.replace(/\/resources$/, '/discover')} connectionId={form.connectionId} step={step} context={context}
-        selectedRepository={githubRepository}
-        onChoose={item => setValues(Object.fromEntries(step.keys.flatMap(key => {
-          const found = item.config[key]
-          return typeof found === 'string' || typeof found === 'number' ? [[key, String(found)]] : []
-        })))} />
-    })}
-    {form.provider === 'azure-devops' && <>{field('organization', 'Azure DevOps kuruluşu')}{field('project', 'Azure DevOps projesi')}</>}
-    {form.provider === 'jira' && <>{field('cloudId', 'Jira Cloud kimliği')}{field('projectKey', 'Jira proje anahtarı')}{field('siteUrl', 'Jira site adresi', false, 'url')}</>}
-    {needsRepository && field('repository', 'Depo', true, 'text', form.provider === 'github' ? 'sahip/depo' : 'depo adı')}
-    {form.kind === 'repository' && <>
-      <label className="flex items-center gap-2"><input type="checkbox" checked={purposes.checkout}
-        onChange={event => setPurposes({ ...purposes, checkout: event.target.checked })} /> Bu depoyu okumaya izin ver</label>
-      <label className="flex items-center gap-2"><input type="checkbox" checked={purposes['pull-request']}
-        onChange={event => setPurposes({ ...purposes, 'pull-request': event.target.checked })} /> Bu depoya çekme isteği yazmaya izin ver</label>
-    </>}
-    {form.kind === 'task' && <label>Durum ve geçiş eşlemeleri (JSON)<textarea required rows={4} value={value('statusMap')} placeholder={'{"in_progress":"In Progress","done":"Done"}'} onChange={event => setValue('statusMap', event.target.value)} /></label>}
-    {form.provider === 'jira' && form.connectionId && value('cloudId') && <details><summary>Örnek Jira işinin geçişlerini bul</summary><div className="stack-compact mt-2">
-      <label>Örnek Jira iş anahtarı<input value={jiraIssue} onChange={event => setJiraIssue(event.target.value)} placeholder="OPS-42" /></label>
-      <label>Akıştaki durum adı<input value={jiraStatus} onChange={event => setJiraStatus(event.target.value)} placeholder="done" /></label>
-      {jiraIssue.trim() && jiraStatus.trim() && <DiscoveryPicker key={JSON.stringify([form.connectionId, value('cloudId'), jiraIssue])}
-        path={path.replace(/\/resources$/, '/discover')} connectionId={form.connectionId}
-        step={{ kind: 'transitions', label: 'Jira geçişini bul', keys: ['status'] }} context={{ cloudId: value('cloudId'), issueKey: jiraIssue.trim() }}
-        onChoose={item => {
-          if (typeof item.config.status !== 'string') return
-          void action.act(async () => {
-            const current = readObject(value('statusMap'))
-            setValue('statusMap', JSON.stringify({ ...current, [jiraStatus.trim()]: item.config.status }, null, 2))
-          })
-        }} />}
-    </div></details>}
-    {form.kind === 'pipeline' && field(form.provider === 'github' ? 'workflow' : 'pipelineId',
-      form.provider === 'github' ? 'İş akışı dosyası veya kimliği' : 'İşlem hattı kimliği', true, form.provider === 'github' ? 'text' : 'number')}
-    {(form.kind === 'pipeline' || form.kind === 'deployment') && field('ref', 'Tam Git referansı', true, 'text', 'refs/heads/main')}
-    {form.kind === 'deployment' && <>
-      <label>Dağıtım yöntemi<select value={mode} onChange={event => setValue('mode', event.target.value)}>
-        {Object.entries(modes).map(([mode, label]) => <option key={mode} value={mode}>{label}</option>)}
-      </select></label>
-      {field('path', mode === 'ssh' ? 'Sunucudaki dağıtım betiğinin mutlak yolu' : 'Depodaki dağıtım dosyası')}
-      {field('runner', 'Sağlayıcı çalışma ortamı veya ajan havuzu')}
-      {mode === 'kubernetes' && <>{field('kubeContext', 'Kubernetes bağlamı')}{field('namespace', 'Kubernetes namespace')}</>}
-      {mode === 'compose' && <>{field('composeProject', 'Compose proje adı')}{field('composeService', 'Compose servisi', false)}</>}
-      {mode === 'ssh' && <>{field('sshHost', 'SSH sunucusu')}{field('sshUser', 'SSH kullanıcısı')}
-        {field('sshHostKey', 'Sunucunun açık SSH anahtarı')}{field('sshSecret', 'CI sistemindeki özel anahtar sırrının adı')}
-        {field('sshPort', 'SSH portu', false, 'number', '22')}</>}
-      <p className="muted">Dağıtımı kayıtlı sağlayıcının işlem hattı çalıştırır. Ortam erişimini o sağlayıcıda yapılandırın.</p>
-    </>}
-    {form.kind === 'staging' && <>
-      {field('url', 'Doğrulanacak adres', true, 'url', 'https://staging.example')}
-      {field('expectedStatus', 'Beklenen HTTP durum kodu', false, 'number', '200')}
-      {field('titleContains', 'Sayfa başlığında beklenen metin', false)}
-      {field('bodyContains', 'Sayfada beklenen metin', false)}
-      <label className="flex items-center gap-2"><input type="checkbox" checked={form.config.browser === true} onChange={event => setValue('browser', event.target.checked)} /> Sayfayı tarayıcıda doğrula</label>
-      <details><summary>Ek HTTP ve tarayıcı kontrolleri</summary><div className="stack-compact mt-2">
-        <label>HTTP kontrolleri (JSON)<textarea rows={3} value={value('checks')} placeholder={'[{"id":"health","path":"/health","method":"GET","status":200}]'} onChange={event => setValue('checks', event.target.value)} /></label>
-        <label>Tarayıcı kontrolleri (JSON)<textarea rows={4} value={value('browserChecks')} onChange={event => setValue('browserChecks', event.target.value)} /></label>
-      </div></details>
-    </>}
-    {form.kind === 'notification' && <>
-      {(!teams || !value('chatId')) && field('channelId', 'Kanal kimliği', !teams)}
-      {teams && !value('chatId') && field('teamId', 'Ekip kimliği', false)}
-      {teams && !value('channelId') && !value('teamId') && field('chatId', 'Sohbet kimliği', false)}
-    </>}
-    <Feedback error={action.error} />
-    <Button type="submit" disabled={action.busy}>Kaynağı kaydet</Button>
-  </form></Modal>
+  }
+
+  return <Modal title="Proje kaynağı ekle" wide onClose={onClose} canClose={!action.busy}>
+    <StepForm busy={action.busy} onSubmit={save} submit="Kaynağı kaydet" footer={<Feedback error={action.error} />} steps={[
+      { id: 'source', title: 'Kaynak', content: <>
+          <label>Kaynak türü<select value={form.kind} onChange={event => {
+            const kind = event.target.value as Kind
+            setForm({ ...form, kind, provider: kinds[kind].providers[0], connectionId: '', config: {} })
+            setPurposes({ checkout: true, 'pull-request': false })
+          }}>{Object.entries(kinds).filter(([kind]) => owner || kind !== 'staging').map(([kind, item]) => <option key={kind} value={kind}>{item.label}</option>)}</select></label>
+          <label>Sağlayıcı<select value={form.provider} onChange={event => setForm({ ...form, provider: event.target.value, connectionId: '', config: {} })}>
+            {kinds[form.kind].providers.map(provider => <option key={provider} value={provider}>{providerNames[provider] ?? provider}</option>)}
+          </select></label>
+          {form.kind !== 'staging' && <label>Bağlantı<select value={form.connectionId} required onChange={event => setForm({ ...form, connectionId: event.target.value, config: {} })}>
+            <option value="">Bağlantı seçin</option>
+            {suitable.map(item => <option key={item.id} value={item.id}>{item.name} ({item.scope === 'project' ? 'Proje' : 'Kişisel'})</option>)}
+          </select></label>}
+          {form.kind !== 'staging' && <>
+            <Feedback error={connectionsError} onRetry={onRetryConnections} retrying={connectionsPending} />
+            {!connections && connectionsPending && !connectionsError && <Loading label="Bağlantılar yükleniyor…" />}
+            {connections && !suitable.length && <p className="muted">Önce Bağlantılar bölümünde bu sağlayıcıya yetkili bir bağlantı kaydedin.</p>}
+          </>}
+      </> },
+      { id: 'details', title: 'Ayrıntılar', content: <>
+          {form.connectionId && discovery.map(step => {
+            const context = Object.fromEntries((step.needs ?? []).flatMap(key => value(key) ? [[key, value(key)]] : []))
+            if (Object.keys(context).length !== (step.needs?.length ?? 0)) return null
+            return <DiscoveryPicker key={JSON.stringify([form.connectionId, step.kind, context])}
+              path={path.replace(/\/resources$/, '/discover')} connectionId={form.connectionId} step={step} context={context}
+              selectedRepository={githubRepository}
+              onChoose={item => setValues(Object.fromEntries(step.keys.flatMap(key => {
+                const found = item.config[key]
+                return typeof found === 'string' || typeof found === 'number' ? [[key, String(found)]] : []
+              })))} />
+          })}
+          {form.provider === 'azure-devops' && <>{field('organization', 'Azure DevOps kuruluşu')}{field('project', 'Azure DevOps projesi')}</>}
+          {form.provider === 'jira' && <>{field('cloudId', 'Jira Cloud kimliği')}{field('projectKey', 'Jira proje anahtarı')}{field('siteUrl', 'Jira site adresi', false, 'url')}</>}
+          {needsRepository && field('repository', 'Depo', true, 'text', form.provider === 'github' ? 'sahip/depo' : 'depo adı')}
+          {form.kind === 'repository' && <>
+            <label className="flex items-center gap-2"><input type="checkbox" checked={purposes.checkout}
+              onChange={event => setPurposes({ ...purposes, checkout: event.target.checked })} /> Bu depoyu okumaya izin ver</label>
+            <label className="flex items-center gap-2"><input type="checkbox" checked={purposes['pull-request']}
+              onChange={event => setPurposes({ ...purposes, 'pull-request': event.target.checked })} /> Bu depoya çekme isteği yazmaya izin ver</label>
+          </>}
+          {form.kind === 'task' && <label>Durum ve geçiş eşlemeleri (JSON)<textarea required rows={4} value={value('statusMap')} placeholder={'{"in_progress":"In Progress","done":"Done"}'} onChange={event => setValue('statusMap', event.target.value)} /></label>}
+          {form.provider === 'jira' && form.connectionId && value('cloudId') && <details><summary>Örnek Jira işinin geçişlerini bul</summary><div className="stack-compact mt-2">
+            <label>Örnek Jira iş anahtarı<input value={jiraIssue} onChange={event => setJiraIssue(event.target.value)} placeholder="OPS-42" /></label>
+            <label>Akıştaki durum adı<input value={jiraStatus} onChange={event => setJiraStatus(event.target.value)} placeholder="done" /></label>
+            {jiraIssue.trim() && jiraStatus.trim() && <DiscoveryPicker key={JSON.stringify([form.connectionId, value('cloudId'), jiraIssue])}
+              path={path.replace(/\/resources$/, '/discover')} connectionId={form.connectionId}
+              step={{ kind: 'transitions', label: 'Jira geçişini bul', keys: ['status'] }} context={{ cloudId: value('cloudId'), issueKey: jiraIssue.trim() }}
+              onChoose={item => {
+                if (typeof item.config.status !== 'string') return
+                void action.act(async () => {
+                  const current = readObject(value('statusMap'))
+                  setValue('statusMap', JSON.stringify({ ...current, [jiraStatus.trim()]: item.config.status }, null, 2))
+                })
+              }} />}
+          </div></details>}
+          {form.kind === 'pipeline' && field(form.provider === 'github' ? 'workflow' : 'pipelineId',
+            form.provider === 'github' ? 'İş akışı dosyası veya kimliği' : 'İşlem hattı kimliği', true, form.provider === 'github' ? 'text' : 'number')}
+          {(form.kind === 'pipeline' || form.kind === 'deployment') && field('ref', 'Tam Git referansı', true, 'text', 'refs/heads/main')}
+          {form.kind === 'deployment' && <>
+            <label>Dağıtım yöntemi<select value={mode} onChange={event => setValue('mode', event.target.value)}>
+              {Object.entries(modes).map(([mode, label]) => <option key={mode} value={mode}>{label}</option>)}
+            </select></label>
+            {field('path', mode === 'ssh' ? 'Sunucudaki dağıtım betiğinin mutlak yolu' : 'Depodaki dağıtım dosyası')}
+            {field('runner', 'Sağlayıcı çalışma ortamı veya ajan havuzu')}
+            {mode === 'kubernetes' && <>{field('kubeContext', 'Kubernetes bağlamı')}{field('namespace', 'Kubernetes namespace')}</>}
+            {mode === 'compose' && <>{field('composeProject', 'Compose proje adı')}{field('composeService', 'Compose servisi', false)}</>}
+            {mode === 'ssh' && <>{field('sshHost', 'SSH sunucusu')}{field('sshUser', 'SSH kullanıcısı')}
+              {field('sshHostKey', 'Sunucunun açık SSH anahtarı')}{field('sshSecret', 'CI sistemindeki özel anahtar sırrının adı')}
+              {field('sshPort', 'SSH portu', false, 'number', '22')}</>}
+            <p className="muted">Dağıtımı kayıtlı sağlayıcının işlem hattı çalıştırır. Ortam erişimini o sağlayıcıda yapılandırın.</p>
+          </>}
+          {form.kind === 'staging' && <>
+            {field('url', 'Doğrulanacak adres', true, 'url', 'https://staging.example')}
+            {field('expectedStatus', 'Beklenen HTTP durum kodu', false, 'number', '200')}
+            {field('titleContains', 'Sayfa başlığında beklenen metin', false)}
+            {field('bodyContains', 'Sayfada beklenen metin', false)}
+            <label className="flex items-center gap-2"><input type="checkbox" checked={form.config.browser === true} onChange={event => setValue('browser', event.target.checked)} /> Sayfayı tarayıcıda doğrula</label>
+            <details><summary>Ek HTTP ve tarayıcı kontrolleri</summary><div className="stack-compact mt-2">
+              <label>HTTP kontrolleri (JSON)<textarea rows={3} value={value('checks')} placeholder={'[{"id":"health","path":"/health","method":"GET","status":200}]'} onChange={event => setValue('checks', event.target.value)} /></label>
+              <label>Tarayıcı kontrolleri (JSON)<textarea rows={4} value={value('browserChecks')} onChange={event => setValue('browserChecks', event.target.value)} /></label>
+            </div></details>
+          </>}
+          {form.kind === 'notification' && <>
+            {(!teams || !value('chatId')) && field('channelId', 'Kanal kimliği', !teams)}
+            {teams && !value('chatId') && field('teamId', 'Ekip kimliği', false)}
+            {teams && !value('channelId') && !value('teamId') && field('chatId', 'Sohbet kimliği', false)}
+          </>}
+          <label>Kaynak adı<input required={githubRepository === undefined} maxLength={resourceNameLimit}
+            value={form.name ?? defaultName} placeholder={defaultName || undefined} onChange={event => setForm({ ...form, name: event.target.value })} /></label>
+      </> },
+    ]} />
+  </Modal>
 }
 
 function DiscoveryPicker({ path, connectionId, step, context, selectedRepository, onChoose }: {

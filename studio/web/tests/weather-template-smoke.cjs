@@ -1,4 +1,5 @@
 const assert = require('node:assert/strict')
+const { openStep } = require('./steps.cjs')
 
 async function weatherTemplateSmoke(browser, base) {
   const name = 'WeatherForecast .NET'
@@ -57,6 +58,7 @@ async function weatherTemplateSmoke(browser, base) {
     const openDialog = async () => {
       await page.getByRole('button', { name: 'Akış oluştur', exact: true }).click()
       await chooser.selectOption({ label: name })
+      await openStep(dialog, 'Ayarlar')
     }
     const submit = async (project, mode, config, binding) => {
       const drafts = submissions.get(project.id)
@@ -82,6 +84,7 @@ async function weatherTemplateSmoke(browser, base) {
     const templateCard = page.getByRole('button', { name: /WeatherForecast .NET.*GitHub’da taslak çekme isteği açar/ })
     await templateCard.click()
     await dialog.getByText(/GitHub’da taslak çekme isteği açar/).waitFor()
+    await openStep(dialog, 'Ayarlar')
     assert.equal(await writeConnection.inputValue(), '')
     assert.ok((await writeConnection.getByRole('option').allTextContents()).includes('GitHub ekip anahtarı (Proje)'))
     assert.equal(await writeConnection.getByRole('option', { name: /depo erişimi|Azure DevOps/ }).count(), 0)
@@ -93,6 +96,7 @@ async function weatherTemplateSmoke(browser, base) {
     await page.getByText('Başlangıç şablonları', { exact: true }).click()
     await templateCard.click()
     assert.equal(await chooser.inputValue(), 'weather')
+    await openStep(dialog, 'Ayarlar')
     await writeConnection.selectOption('shared-write')
     await submit(owner, 'draft-pr', { connection: 'delivery', base: 'release/weather' }, 'shared-write')
 
@@ -121,6 +125,7 @@ async function weatherTemplateSmoke(browser, base) {
     await chooseProject(local)
     await page.getByRole('button', { name: /WeatherForecast .NET.*indirilebilir kod farkı üretir/ }).click()
     await dialog.getByText(/indirilebilir kod farkı üretir/).waitFor()
+    await openStep(dialog, 'Ayarlar')
     assert.equal(await writeConnection.count(), 0)
     await submit(local, 'diff')
 
@@ -128,12 +133,13 @@ async function weatherTemplateSmoke(browser, base) {
     await openDialog()
     await dialog.getByRole('button', { name: 'Proje ayarları', exact: true }).click()
     await page.waitForURL(url => url.searchParams.get('view') === 'settings' && url.searchParams.get('settings') === 'source')
-    const source = page.getByRole('region', { name: 'Varsayılan kod kaynağı', exact: true })
-    await source.getByRole('paragraph').and(source.getByText('Boş proje', { exact: true })).waitFor()
-    assert.equal(await source.getByRole('button', { name: 'Düzenlemeyi kapat' }).getAttribute('aria-expanded'), 'true')
+    const source = page.getByRole('dialog', { name: 'Kod kaynağını değiştir', exact: true })
     await source.getByText('HTTPS adresi, yerel klasör veya eski GitHub bağlantısı', { exact: true }).click()
     assert.equal(await source.getByRole('combobox', { name: 'Kaynak türü', exact: true }).inputValue(), 'empty')
     assert.equal(await dialog.count(), 0)
+    await source.getByRole('button', { name: 'Pencereyi kapat' }).click()
+    const summary = page.getByRole('region', { name: 'Varsayılan kod kaynağı', exact: true })
+    await summary.getByRole('paragraph').and(summary.getByText('Boş proje', { exact: true })).waitFor()
     await library.click()
     await openDialog()
     await submit(empty, 'diff')

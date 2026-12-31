@@ -1,4 +1,5 @@
 const assert = require('node:assert/strict')
+const { openStep } = require('./steps.cjs')
 
 async function soloCouncilSmoke(browser, base) {
   const page = await browser.newPage({ viewport: { width: 390, height: 844 } })
@@ -91,6 +92,7 @@ async function soloCouncilSmoke(browser, base) {
     await page.goto(new URL(`/?project=${project.id}`, base).href)
     await page.getByRole('button', { name: 'Akış oluştur', exact: true }).click()
     await page.getByLabel('Başlangıç şablonu').selectOption('weather')
+    await openStep(page.getByRole('dialog', { name: 'Akış oluştur' }), 'Ayarlar')
     await button('Taslak oluştur').click()
     await choose('Tasarım konseyi')
     assert.equal(await participant.inputValue(), 'pair')

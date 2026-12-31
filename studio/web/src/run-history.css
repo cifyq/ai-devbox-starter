@@ -32,6 +32,7 @@
 }
 
 .run-list-result > small, .run-list-link {
+  font-weight: 400;
   color: var(--muted);
   font-size: .8rem;
 }

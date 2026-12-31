@@ -44,6 +44,7 @@ import { Brand, CompactSelectValue, Empty, Feedback, Loading, Modal, PageTitle, 
 import { WorkflowLibrary } from './Workspace'
 import { WorkflowRepositoryField, workflowCheckoutGrants, workflowSourceLabel } from './WorkflowRepositoryField'
 import './shell.css'
+import { StepForm } from './StepForm'
 
 const Editor = lazy(async () => ({ default: (await import('./Editor')).Editor }))
 const GenerateFlowDialog = lazy(async () => ({ default: (await import('./GenerateFlow')).GenerateFlowDialog }))
@@ -327,6 +328,8 @@ type TaskJourney = {
   refreshVersion?: number
   pending?: boolean
   error?: string
+  open?: boolean
+  step?: string
 }
 
 const noJiraIntake = { intake: undefined, jiraKey: undefined, jiraPreview: undefined, allowActive: undefined }
@@ -724,7 +727,8 @@ function ProjectWorkspace({ project, user, route, navigate, onProject, onDirtyCh
           flowsError={loadedFlows === undefined ? flows.error : checkFailed ? checkFailure?.message : undefined}
           onReloadFlows={loadedFlows === undefined ? flows.reload : retryPublishedCheck}
           onTaskChange={change => editTask(current => ({ ...current, launch: { ...current.launch, ...change }, error: undefined }))}
-          onResetTask={() => editTask(() => emptyTask(project))} onOpenRun={id => go('runs', id)} onEditFlow={id => go('flows', id)}
+          onResetTask={() => editTask(() => ({ ...emptyTask(project), open: true }))}
+          onTaskDialog={change => editTask(current => ({ ...current, ...change }))} onOpenRun={id => go('runs', id)} onEditFlow={id => go('flows', id)}
           onSelectTaskFlow={selectedId => editTask(current => ({ ...current, selectedId, error: undefined, launchTarget: undefined,
             launch: { ...current.launch, ...noJiraIntake, bindings: {} } }))}
           onDraftChange={changes => editTask(current => ({ ...current, settings: { ...reconcileFlowDraft(current.settings, project.source), ...changes } }))}
@@ -851,7 +855,7 @@ const nativeAgents: NativeAgent[] = ['codex', 'claude', 'copilot']
 function FlowDialog({ project, draft, repositoryChanged, busy, submitError, onDraftChange: edit, coders, readyCoder,
   connections: loadedConnections, connectionsError, profilesPending, onReloadConnections, actions, resources, lifecycleAvailable,
   onClose, onSourceSettings, onConnections, onResources, onRepositoryGrant, onSubmit, task, savedFlows = [],
-  onTaskChange, onSelectTaskFlow, onPrepare, onResetTask, onOpenRun, onEditFlow, taskPreviewPaused, flowsReady, flowsError, onReloadFlows }: {
+  onTaskChange, onSelectTaskFlow, onPrepare, onResetTask, onTaskDialog, onOpenRun, onEditFlow, taskPreviewPaused, flowsReady, flowsError, onReloadFlows }: {
   project: Project; draft: FlowDraft; repositoryChanged: boolean; busy: boolean; submitError?: string
   onDraftChange: (changes: Partial<FlowDraft>) => void; profilesPending: boolean
   coders: AgentProfile[]; readyCoder?: AgentProfile; connections?: Connection[]; connectionsError?: string; onReloadConnections: () => void
@@ -866,6 +870,7 @@ function FlowDialog({ project, draft, repositoryChanged, busy, submitError, onDr
   onSelectTaskFlow?: (id: string) => void
   onPrepare?: (selected?: Flow) => void
   onResetTask?: () => void
+  onTaskDialog?: (change: Pick<TaskJourney, 'open' | 'step'>) => void
   flowsReady?: boolean; flowsError?: string; onReloadFlows?: () => void
 }) {
   const { template, name, linked, targetBranch, deliveryId, writeGrantId } = draft
@@ -1021,7 +1026,6 @@ function FlowDialog({ project, draft, repositoryChanged, busy, submitError, onDr
   }
 
   const templateFields = <>
-    {repositoryChanged && <p className="muted text-sm" role="status">Proje deposu değişti. Teslimat ayarlarını yeniden seçebilirsiniz.</p>}
     <label>Başlangıç şablonu<select value={template} disabled={busy} onChange={event => {
       const value = event.target.value
       if (value === template) return
@@ -1119,7 +1123,7 @@ function FlowDialog({ project, draft, repositoryChanged, busy, submitError, onDr
     {template === 'lifecycle' && <p className="muted text-sm">Yayımlamadan önce görev kimliği eşlemesini ve işlem hattı kaynaklarını kontrol edin.</p>}
   </>
 
-  if (task && onTaskChange && onSelectTaskFlow) {
+  if (task && onTaskChange && onSelectTaskFlow && onTaskDialog) {
     const savedSetup = snapshot && describeRun(snapshot, project, {}, loadedConnections)
     const createdSetup = task.created && describeRun({
       version: 0, graph: task.created.graph, connectionIds: task.created.connectionIds ?? {},
@@ -1182,6 +1186,9 @@ function FlowDialog({ project, draft, repositoryChanged, busy, submitError, onDr
     return <TaskComposer jira={jiraState} notice={publishedFlow ? <DraftPullRequestNote project={project} flowId={publishedFlow.id} /> : undefined}
       title={task.launch.title} description={task.launch.description} onTaskChange={onTaskChange}
       onSubmit={submit} busy={busy} disabled={Boolean(ownerOnly || !flowsReady || savedError || unavailable || jiraBlocked || (!task.created && !publishedFlow && !modelReady))}
+      canStart={!ownerOnly} open={Boolean(task.open && !taskPreviewPaused)} step={task.step}
+      onOpen={() => onTaskDialog({ open: true })} onClose={() => onTaskDialog({ open: false })} onStep={step => onTaskDialog({ step })}
+      blocked={Boolean(!flowsReady || savedError || unavailable || jiraBlocked)}
       action={jiraIntake === 'jira' ? 'Jira görevini çalıştır' : action} detail={detail} error={flowsError || savedError || submitError || (!task.created && !publishedFlow ? modelConnectionsError : undefined)}
       repository={unavailable ? '—' : actual?.repository ?? workflowSourceLabel(source)}
       branch={branchSummary}
@@ -1196,21 +1203,21 @@ function FlowDialog({ project, draft, repositoryChanged, busy, submitError, onDr
     </TaskComposer>
   }
 
-  return <Modal title="Akış oluştur" onClose={() => onClose?.()} canClose={!busy}>
-    <form className="flow-creation-form" aria-busy={busy} onSubmit={submit}>
-      <div className="flow-creation-fields">
-        {templateFields}
-        {settings}
-        <label>Akış adı<Input required maxLength={120} value={name} disabled={busy} onChange={event => edit({ name: event.target.value })} /></label>
-      </div>
-      <div className="flow-creation-footer">
-        <Feedback error={submitError} />
-        <Button type="submit" className="justify-self-start"
-          disabled={busy || !modelReady || (issueTask && !github) || (template === 'lifecycle' && !lifecycleAvailable) || (jiraTask && jiraNeedsResource)}>
-          <Plus aria-hidden="true" /> {busy ? 'Taslak oluşturuluyor…' : 'Taslak oluştur'}
-        </Button>
-      </div>
-    </form>
+  return <Modal title="Akış oluştur" wide onClose={() => onClose?.()} canClose={!busy}>
+    <StepForm step={draft.step ?? 'template'} onStep={step => edit({ step })} busy={busy} onSubmit={submit} footer={<Feedback error={submitError} />}
+      submit={<><Plus aria-hidden="true" /> {busy ? 'Taslak oluşturuluyor…' : 'Taslak oluştur'}</>}
+      submitDisabled={!modelReady || (issueTask && !github) || (template === 'lifecycle' && !lifecycleAvailable) || (jiraTask && jiraNeedsResource)}
+      steps={[
+        { id: 'template', title: 'Şablon', content: <>
+          {templateFields}
+          <label>Akış adı<Input required maxLength={120} value={name} disabled={busy} onChange={event => edit({ name: event.target.value })} /></label>
+        </> },
+        // The HTTP template has nothing else to choose.
+        ...(template !== 'http' ? [{ id: 'settings', title: 'Ayarlar', content: <>
+          {repositoryChanged && <p className="muted text-sm" role="status">Proje deposu değişti. Teslimat ayarlarını yeniden seçebilirsiniz.</p>}
+          {settings}
+        </> }] : []),
+      ]} />
   </Modal>
 }
 

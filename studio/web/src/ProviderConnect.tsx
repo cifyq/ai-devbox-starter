@@ -1,10 +1,11 @@
 import { useEffect, useEffectEvent, useRef, useState } from 'react'
-import { ArrowUpRight, CodeXml, Copy, GitPullRequest, RefreshCw, Sparkles, Terminal } from 'lucide-react'
+import { ArrowUpRight, Copy, RefreshCw, Terminal } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { ApiError, message, projectPath, request } from './api'
 import type { Connection, Project } from './api'
 import { providerNames } from './catalog'
+import { ProviderIcon } from './ProviderIcon'
 import { Feedback, Modal, useAction } from './ui'
 import './provider-connect.css'
 
@@ -62,17 +63,17 @@ export function AgentProviderChoices({ onDevice, onKey }: {
     <h3 id="native-providers-heading">Ajan hesapları</h3>
     <div className="provider-choice-grid">
       <article className="provider-choice">
-        <span className="provider-icon provider-icon-codex"><CodeXml size={21} aria-hidden="true" /></span>
+        <ProviderIcon provider="codex" size={20} />
         <h4>Codex</h4>
         <Button type="button" variant="outline" onClick={() => onDevice('codex')}>ChatGPT ile bağlan</Button>
       </article>
       <article className="provider-choice">
-        <span className="provider-icon provider-icon-copilot"><GitPullRequest size={21} aria-hidden="true" /></span>
+        <ProviderIcon provider="copilot" size={20} />
         <h4>GitHub Copilot</h4>
         <Button type="button" variant="outline" onClick={() => onDevice('copilot')}>Copilot hesabını bağla</Button>
       </article>
       <article className="provider-choice">
-        <span className="provider-icon provider-icon-claude"><Sparkles size={21} aria-hidden="true" /></span>
+        <ProviderIcon provider="claude" size={20} />
         <h4>Claude Code</h4>
         <Button type="button" variant="outline" onClick={() => onKey('claude')}>Claude API anahtarı ekle</Button>
       </article>

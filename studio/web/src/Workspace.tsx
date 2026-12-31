@@ -124,20 +124,22 @@ export function WorkflowLibrary({ flows, weather, lifecycleAvailable, error, qui
   return <div className="page flows-page flow-library">
     <h1 className="sr-only">Akışlar</h1>
     {composer}
-    <div className="flow-library-tools" role="group" aria-label="Akış işlemleri">
-      <Button type="button" variant="ghost" onClick={onNew}><Plus aria-hidden="true" /> Akış oluştur</Button>
-      <Button type="button" variant="ghost" onClick={onGenerate}><Sparkles aria-hidden="true" /> Ajanla akış oluştur</Button>
-      <Button type="button" variant="ghost" onClick={onRefresh} disabled={pending} aria-busy={pending}>
-        <RefreshCw aria-hidden="true" /> Akışları yenile
-      </Button>
+    <div className="flow-library-header">
+      {!!flows?.length && <div className="workflow-list-title"><h2 id="flow-list-title">Tüm akışlar</h2>
+        <span className="flow-library-count" aria-live="polite">{results?.length ?? 0} akış</span>
+      </div>}
+      <div className="flow-library-tools" role="group" aria-label="Akış işlemleri">
+        <Button type="button" variant="ghost" onClick={onRefresh} disabled={pending} aria-busy={pending}>
+          <RefreshCw aria-hidden="true" /> Akışları yenile
+        </Button>
+        <Button type="button" variant="outline" onClick={onGenerate}><Sparkles aria-hidden="true" /> Ajanla akış oluştur</Button>
+        <Button type="button" variant="outline" onClick={onNew}><Plus aria-hidden="true" /> Akış oluştur</Button>
+      </div>
     </div>
     <Feedback error={quietError ? undefined : error} />
     {flows ? <>
       {flows.length ? <section className="flow-library-results" aria-labelledby="flow-list-title">
         <div className="flow-library-filters">
-          <div className="workflow-list-title"><h2 id="flow-list-title">Tüm akışlar</h2>
-            <span className="flow-library-count" aria-live="polite">{results?.length ?? 0} akış</span>
-          </div>
           <label className="flow-library-search">
             <span className="sr-only">Akış ara</span>
             <Search size={16} aria-hidden="true" />

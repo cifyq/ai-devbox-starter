@@ -52,13 +52,13 @@
   border: 0;
   background: var(--white);
   font-size: .79rem;
-  font-weight: 720;
+  font-weight: 600;
 }
 .studio-shell-project-chevron { color: var(--muted); }
 .studio-shell-add-project { margin-left: 4px; }
 .studio-shell-menu-toggle[data-slot='button'] { display: none; }
 .studio-shell-nav { display: grid; gap: 3px; }
-.studio-shell-nav-label { font-size: .72rem; font-weight: 650; margin: 0 8px 4px; color: var(--muted); }
+.studio-shell-nav-label { font-size: .75rem; font-weight: 600; margin: 0 8px 4px; color: var(--muted); }
 .studio-shell-link[data-slot='button'] {
   justify-content: flex-start;
   min-height: 36px;
@@ -66,9 +66,9 @@
   padding-inline: 8px;
   color: var(--muted);
   font-size: .83rem;
-  font-weight: 650;
+  font-weight: 500;
 }
-.studio-shell-link[data-active='true'] { color: var(--primary); background: var(--accent-quiet); font-weight: 730; }
+.studio-shell-link[data-active='true'] { color: var(--ink); background: var(--accent-quiet); font-weight: 600; }
 .studio-shell-secondary { flex: 1; display: flex; flex-direction: column; gap: 12px; }
 .studio-shell-footer { display: grid; gap: 8px; margin-top: auto; }
 .studio-shell-invite[data-slot='button'] { justify-content: start; padding-inline: 8px; font-size: .75rem; color: var(--muted); }
@@ -89,11 +89,11 @@
   background: var(--accent-quiet);
   border-radius: 50%;
   font-size: .79rem;
-  font-weight: 750;
+  font-weight: 600;
 }
 .studio-shell-account-name > * { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .studio-shell-account-name strong { font-size: .8rem; }
-.studio-shell-account-name small { font-size: .68rem; color: var(--muted); }
+.studio-shell-account-name small { font-size: .75rem; color: var(--muted); }
 .studio-shell-context {
   display: flex;
   justify-content: space-between;
@@ -109,7 +109,7 @@
 .studio-shell-crumb { display: flex; gap: 8px; align-items: center; min-width: 0; }
 .studio-shell-crumb > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .studio-shell-crumb > strong { color: var(--ink); overflow-wrap: anywhere; }
-.studio-shell-source { flex: none; font-size: .73rem; }
+.studio-shell-source { flex: none; font-size: .75rem; }
 .studio-form-return {
   padding: 12px max(var(--page-gutter), calc((100% - var(--page-width)) / 2 + var(--page-gutter))) 0;
 }

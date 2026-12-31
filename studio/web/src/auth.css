@@ -12,9 +12,10 @@
   gap: clamp(28px, 8vh, 72px);
   padding: clamp(20px, 4.2vw, 66px);
 }
+.auth-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .auth-header .brand { font-size: 1.12rem; }
 .auth-form { width: min(100%, 350px); margin: 0 auto; align-self: center; padding-bottom: clamp(16px, 8vh, 78px); }
-.auth-form h1 { font-size: clamp(1.85rem, 3vw, 2.55rem); text-wrap: balance; margin-bottom: 26px; }
+.auth-form h1 { font-size: 1.75rem; text-wrap: balance; margin-bottom: 26px; }
 .auth-form > p { margin: -14px 0 19px; color: var(--muted); }
 .auth-form form { gap: 16px; }
 .auth-form input { min-height: 43px; }
@@ -41,7 +42,8 @@
   --auth-node: var(--white);
   --auth-active: var(--primary);
   --auth-wires: var(--graph-wire);
-  background: var(--graph-background);
+  border-inline-start: 1px solid var(--line);
+  background: var(--secondary);
   color: var(--auth-ink);
   display: grid;
   place-items: center;
@@ -54,10 +56,10 @@
   width: min(100%, 830px);
   min-width: 0;
   border: 1px solid var(--line);
-  border-radius: 11px;
+  border-radius: var(--radius);
   overflow: hidden;
   background: var(--auth-paper);
-  box-shadow: 0 16px 48px var(--overlay-shadow);
+  box-shadow: 0 12px 32px var(--overlay-shadow);
 }
 .auth-board-caption {
   display: flex;
@@ -68,14 +70,14 @@
   background: var(--graph-toolbar);
   border-bottom: 1px solid var(--line);
   font-size: .88rem;
-  font-weight: 680;
+  font-weight: 600;
 }
 .auth-board-caption svg { color: var(--auth-active); }
 .auth-example-label {
   margin-left: auto;
   color: var(--auth-muted);
   white-space: nowrap;
-  font-size: .73rem;
+  font-size: .75rem;
   font-weight: 550;
 }
 .sample-graph {
@@ -121,8 +123,8 @@
 .auth-preview-pane .node-icon.violet { color: var(--violet-ink); background: var(--violet-surface); }
 .auth-preview-pane .node-icon.green { color: var(--green-ink); background: var(--green-surface); }
 .sample-node strong, .sample-node small { display: block; overflow-wrap: anywhere; }
-.sample-node strong { font-size: .78rem; line-height: 1.24; font-weight: 700; }
-.sample-node small { font-size: .67rem; color: var(--auth-muted); margin-top: 4px; }
+.sample-node strong { font-size: .78rem; line-height: 1.24; font-weight: 600; }
+.sample-node small { font-size: .75rem; color: var(--auth-muted); margin-top: 4px; }
 .sample-node:not(:last-child)::after {
   content: '';
   position: absolute;
@@ -153,14 +155,14 @@
 .auth-step-name h2 { font-size: .9rem; }
 .auth-step-name p { font-size: .75rem; margin-top: 2px; color: var(--auth-muted); }
 .auth-step-detail dl { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 15px; }
-.auth-step-detail dt { color: var(--auth-muted); font-size: .68rem; font-weight: 640; }
+.auth-step-detail dt { color: var(--auth-muted); font-size: .75rem; font-weight: 600; }
 .auth-step-detail dd { font-size: .78rem; margin-top: 4px; }
 
 @media (max-width: 960px) {
   .auth-layout { grid-template-columns: minmax(0, 1fr); }
   .auth-access { padding: 23px 23px 32px; gap: 25px; }
   .auth-form { padding-bottom: 0; }
-  .auth-form h1 { font-size: 1.9rem; margin-bottom: 20px; }
+  .auth-form h1 { margin-bottom: 20px; }
   .auth-preview-pane { padding-block: 34px; }
 }
 @media (max-width: 540px) {

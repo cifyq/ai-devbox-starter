@@ -4,7 +4,7 @@
 .agent-trace { min-width: 0; max-width: 100%; border: 1px solid var(--line); border-radius: 6px; background: var(--white); }
 .agent-trace > summary { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; padding: 8px 10px; overflow-wrap: anywhere; }
 .trace-summary-text { min-width: 0; font-weight: 600; font-size: .88rem; }
-.trace-badge { display: inline-flex; align-items: center; gap: 4px; padding: 1px 8px; border: 1px solid var(--error-border); border-radius: 999px; background: var(--error-surface); color: var(--error-ink); font-size: .75rem; font-weight: 700; }
+.trace-badge { display: inline-flex; align-items: center; gap: 4px; padding: 1px 8px; border: 1px solid var(--error-border); border-radius: 999px; background: var(--error-surface); color: var(--error-ink); font-size: .75rem; font-weight: 600; }
 .trace-body { display: grid; gap: 10px; min-width: 0; padding: 0 10px 10px; }
 .trace-stats { display: flex; flex-wrap: wrap; gap: 4px 16px; font-size: .8rem; }
 .trace-stats > div { display: flex; gap: 5px; min-width: 0; }
@@ -20,7 +20,7 @@
 .trace-head { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; min-width: 0; }
 .trace-offset { color: var(--muted); font-variant-numeric: tabular-nums; font-size: .78rem; }
 .trace-event[data-severity="warning"] .trace-offset, .trace-event[data-severity="error"] .trace-offset { color: inherit; }
-.trace-label { font-weight: 700; overflow-wrap: anywhere; }
+.trace-label { font-weight: 600; overflow-wrap: anywhere; }
 .trace-content { display: flex; flex-wrap: wrap; align-items: baseline; gap: 3px 8px; min-width: 0; }
 .trace-content > * { max-width: 100%; min-width: 0; }
 .trace-code { overflow-wrap: anywhere; white-space: pre-wrap; }

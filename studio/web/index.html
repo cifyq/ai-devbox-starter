@@ -4,14 +4,14 @@
     <meta charset="UTF-8" />
     <meta name="referrer" content="no-referrer" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="theme-color" content="#f5f6f3" />
+    <meta name="theme-color" content="#ffffff" />
     <script>
       (() => {
         let theme
         try { theme = localStorage.getItem('studio-theme') } catch {}
         const dark = theme === 'dark' || (theme !== 'light' && matchMedia('(prefers-color-scheme: dark)').matches)
         document.documentElement.classList.toggle('dark', dark)
-        if (dark) document.querySelector('meta[name="theme-color"]').content = '#151d21'
+        if (dark) document.querySelector('meta[name="theme-color"]').content = '#0f0f11'
       })()
     </script>
     <title>Devbox Studio</title>

@@ -1,5 +1,6 @@
 const assert = require('node:assert/strict')
 const { assertOpenPicker, supportsSelectPicker } = require('./select-picker.cjs')
+const { openStep } = require('./steps.cjs')
 
 async function workspaceSmoke(browser, base) {
   const sources = { kind: 'git', location: 'https://example.test/repo' }
@@ -145,7 +146,8 @@ async function workspaceSmoke(browser, base) {
     await openExample.click()
     const dialog = page.getByRole('dialog', { name: 'Akış oluştur' })
     const createDraft = dialog.getByRole('button', { name: 'Taslak oluştur', exact: true })
-    const createBounds = await createDraft.boundingBox()
+    const continueButton = dialog.getByRole('button', { name: 'Devam', exact: true })
+    const createBounds = await continueButton.boundingBox()
     assert.ok(createBounds && createBounds.y + createBounds.height <= 844, 'Creation action fits the initial mobile dialog viewport')
     const template = dialog.getByLabel('Başlangıç şablonu')
     assert.equal(await template.inputValue(), 'manual-task')
@@ -166,7 +168,8 @@ async function workspaceSmoke(browser, base) {
     }
     await template.selectOption('sample')
     assert.equal(await page.getByLabel('Kodlayıcı profili').inputValue(), profile.id)
-    await page.getByRole('button', { name: 'Taslak oluştur' }).click()
+    await openStep(dialog, 'Ayarlar')
+    await createDraft.click()
     await page.waitForURL(url => url.searchParams.get('flow') === 'sample')
     assert.equal(created.graph.nodes.find(node => node.type === 'coder').config.profileRevision, 3)
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true)
@@ -180,7 +183,8 @@ async function workspaceSmoke(browser, base) {
     await page.getByRole('link', { name: 'Akışlar', exact: true }).click()
     await starter.getByRole('button', { name: 'Şablonu kullan' }).click()
     await template.selectOption('weather')
-    await page.getByRole('button', { name: 'Taslak oluştur' }).click()
+    await openStep(dialog, 'Ayarlar')
+    await createDraft.click()
     await page.waitForURL(url => url.searchParams.get('flow') === 'weather')
     assert.deepEqual(fromTemplate.graph.nodes.map(node => node.type), ['trigger', 'council', 'coder', 'test', 'reviewer', 'deliver'])
     assert.deepEqual(fromTemplate.graph.nodes.find(node => node.type === 'test').config, { recipe: 'project' })
